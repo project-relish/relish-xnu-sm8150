@@ -1173,9 +1173,43 @@ hard_reset_received(void)
 	}
 }
 
+/*
+ * 2026-12-11 (Relish, kernel_task CPU): the loop no longer runs every 1 ms when the port is quiet. A pass reads the PD
+ * PHY and up to three Type-C registers over SPMI (each read spins until the PMIC answers), so 1 ms passes were ~1,000
+ * wakeups and thousands of spinning reads a second for as long as a charger or dock was attached. Fast passes stay
+ * wherever timing matters: negotiation states, 50 us passes for 30 ms after any message (v50), DP alt-mode steps,
+ * pending deadlines. A settled contract sleeps sweet_pd_idle_ms between passes; an attached-state detach check
+ * sweet_pd_detach_ms. kern.sweet_pd_passes counts passes (read it twice, 10 s apart, for the rate).
+ */
+static uint32_t pd_idle_ms = 10, pd_detach_ms = 5;
+static uint64_t pd_passes;
+SYSCTL_UINT(_kern, OID_AUTO, sweet_pd_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &pd_idle_ms, 0,
+    "USB-PD: ms between passes with a settled contract and nothing pending (was 1)");
+SYSCTL_UINT(_kern, OID_AUTO, sweet_pd_detach_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &pd_detach_ms, 0,
+    "USB-PD: ms between Type-C detach checks while attached (was 1)");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_pd_passes, CTLFLAG_RD | CTLFLAG_LOCKED, &pd_passes, "USB-PD loop passes");
+
+static bool
+pd_settled(void)
+{
+	/* 2026-12-11 (relish6 test: 290 passes/s with a charger): a sink still waiting for Source_Capabilities from a
+	 * charger that does not speak PD sits in PD_SNK_WAIT_CAPS for good (deadline 30 s out), so that state is quiet
+	 * too while its deadline is far; a PD charger's capabilities are read within pd_idle_ms (the reply may take
+	 * tSenderResponse, 24-30 ms). */
+	if (pd.state != PD_SRC_READY && pd.state != PD_SNK_READY && pd.state != PD_SNK_WAIT_CAPS) {
+		return false;
+	}
+	if (pd.deadline2 || (pd.dp_step >= DP_IDENTITY && pd.dp_step <= DP_CONFIGURE)) {
+		return false;
+	}
+	uint64_t now = now_ms();
+	return pd.deadline == 0 || pd.deadline > now + 2u * pd_idle_ms;
+}
+
 static void
 step(void)
 {
+	pd_passes++;
 	/*
 	 * v50: the PD PHY has one receive buffer; a partner's next message 1-5 ms after the last one was discarded
 	 * (no GoodCRC, then its Soft_Reset) while this loop slept ~1-2 ms and read three Type-C registers first. Now:
@@ -1222,7 +1256,7 @@ step(void)
 			detach("Type-C detached");
 		}
 		tc_at = 0;                               /* re-read the Type-C state next pass */
-		IOSleep(1);
+		IOSleep(pd_detach_ms >= 1 && pd_detach_ms <= 20 ? pd_detach_ms : 5);   /* 2026-12-11: was 1 */
 		return;
 	}
 	if (pd.state == PD_OFF) {
@@ -1421,6 +1455,8 @@ step(void)
 	}
 	if (now_ms() - pd.last_activity < 30) {
 		delay(50);
+	} else if (pd_settled()) {
+		IOSleep(pd_idle_ms >= 1 && pd_idle_ms <= 50 ? pd_idle_ms : 10);        /* 2026-12-11: was 1 */
 	} else {
 		IOSleep(1);
 	}
