@@ -268,7 +268,7 @@ _cnputc(char c, bool poll)
 {
 	bool in_debugger = (kernel_debugger_entry_count > 0);
 
-#if defined(ARM64_BOARD_CONFIG_SWEET) && XNU_TARGET_OS_OSX
+#if defined(ARM64_BOARD_CONFIG_SWEET) /* 2026-12-11: iOS too (muted at the first GUI swap on both) */
 	/* Also covers PE_kputc / console_write_unbuffered, which bypass _cnputs. */
 	if (sweet_console_muted && !panic_active() && !console_is_serial()) {
 		return;

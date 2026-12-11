@@ -2374,11 +2374,18 @@ AppleCLCD::pauseConsole(void)
 	if (!fConsolePaused) {
 		fConsolePaused = true;
 		sweet_bootpic_stop();           /* the GUI draws from here on: the boot picture is not put back */
+		/*
+		 * 2026-12-11 (Relish): on both OSes the first GUI present owns scanout: the video console stops drawing
+		 * (verbose boot text stops at the GUI instead of painting over it); serial, the persistent log and panic
+		 * output stay. Boot-arg sweetconsole_gui=1 keeps drawing over the GUI (old iOS -v behaviour).
+		 */
+		uint32_t over_gui = 0;
+		(void)PE_parse_boot_argn("sweetconsole_gui", &over_gui, sizeof(over_gui));
+		if (!over_gui) {
+			sweet_console_muted = 1;
+			IOLog("SWEET FB: video console muted on first GUI swap\n");
+		}
 #if XNU_TARGET_OS_OSX
-		/* On macOS the first WindowServer present owns scanout; suppress video
-		 * console writes but leave serial and SWEETLOG output available. */
-		sweet_console_muted = 1;
-		IOLog("SWEET FB: macOS video console muted on first GUI swap\n");
 		if (fPixels != 0 && fRowBytes != 0 && fHeight != 0) {
 			/* Discard the boot console's last pixels before the first GUI swap. */
 			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
