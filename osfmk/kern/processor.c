@@ -2032,3 +2032,118 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
 }
 
 #endif /* defined(__arm64__) */
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * 2026-11-17 big cores first, take 2 (bsd/dev/sweet_cpufreq.c sweet_big_first). sched_perfcontrol_edge_cpu_rotation_
+ * bitmasks_set() is an empty stub here: CONFIG_SCHED_EDGE needs __AMP__, and SWEET is one SMP cluster (Clutch only).
+ * But choose_processor() reads the pset's perfcontrol_cpu_preferred_bitmask / _migration_bitmask in either build,
+ * so they are set directly: preferred = idle CPUs taken first, migration = idle CPUs avoided while a non-avoided one is
+ * idle. Returns what was set (masked with the pset's CPUs).
+ */
+void sweet_sched_cpu_masks(uint64_t preferred, uint64_t migrate, uint64_t *set_preferred, uint64_t *set_migrate);
+void
+sweet_sched_cpu_masks(uint64_t preferred, uint64_t migrate, uint64_t *set_preferred, uint64_t *set_migrate)
+{
+	processor_set_t pset = pset_array[0];
+	*set_preferred = *set_migrate = 0;
+	if (pset == PROCESSOR_SET_NULL) {
+		return;
+	}
+	spl_t s = splsched();
+	pset_lock(pset);
+	pset->perfcontrol_cpu_preferred_bitmask = preferred & pset->cpu_bitmask;
+	pset->perfcontrol_cpu_migration_bitmask = migrate & pset->cpu_bitmask & ~pset->perfcontrol_cpu_preferred_bitmask;
+	*set_preferred = pset->perfcontrol_cpu_preferred_bitmask;
+	*set_migrate = pset->perfcontrol_cpu_migration_bitmask;
+	pset_unlock(pset);
+	splx(s);
+}
+
+void
+sweet_sched_cpu_masks_get(uint64_t *preferred, uint64_t *migrate)
+{
+	processor_set_t pset = pset_array[0];
+	*preferred = *migrate = 0;
+	if (pset == PROCESSOR_SET_NULL) {
+		return;
+	}
+	spl_t s = splsched();
+	pset_lock(pset);
+	*preferred = pset->perfcontrol_cpu_preferred_bitmask;
+	*migrate = pset->perfcontrol_cpu_migration_bitmask;
+	pset_unlock(pset);
+	splx(s);
+}
+
+/* Snapshot one process's threads from BSD's root-only kern.sweet_sched_info sysctl. */
+int
+sweet_sched_task_threads(task_t task, char *buffer, size_t capacity)
+{
+	if (task == TASK_NULL || buffer == NULL || capacity == 0) {
+		return 0;
+	}
+	int used = 0;
+	task_lock(task);
+	thread_t thread;
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		if ((size_t)used >= capacity - 1) {
+			break;
+		}
+		spl_t s = splsched();
+		thread_lock(thread);
+		int cpu = thread->last_processor ? (int)thread->last_processor->cpu_id : -1;
+		int qos = thread->effective_policy.thep_qos;
+		uint64_t tid = thread_tid(thread);
+		int pri = thread->base_pri;
+		thread_unlock(thread);
+		splx(s);
+		const char *qos_name = "unspecified";
+		switch (qos) {
+		case 6: qos_name = "user-interactive"; break;
+		case 5: qos_name = "user-initiated"; break;
+		case 4: qos_name = "legacy"; break;
+		case 3: qos_name = "utility"; break;
+		case 2: qos_name = "background"; break;
+		case 1: qos_name = "maintenance"; break;
+		}
+		int wrote = snprintf(buffer + used, capacity - (size_t)used,
+		    "\nthread=%llu cpu=%d qos=%s(%d) base_pri=%d", tid, cpu, qos_name, qos, pri);
+		if (wrote < 0) break;
+		if ((size_t)wrote >= capacity - (size_t)used) {
+			used = (int)capacity - 1;
+			break;
+		}
+		used += wrote;
+	}
+	task_unlock(task);
+	return used;
+}
+
+/*
+ * 2026-11-26 (bsd/dev/sweet_cpufreq.c governor): each CPU's idle time so far, in mach units (recount, as
+ * processor_info's CPU_LOAD_INFO). 0 for a CPU that does not exist.
+ */
+void sweet_cpu_idle_mach(uint64_t *idle, unsigned n);
+void
+sweet_cpu_idle_mach(uint64_t *idle, unsigned n)
+{
+	for (unsigned i = 0; i < n; i++) {
+		processor_t p = i < MAX_CPUS ? processor_array[i] : PROCESSOR_NULL;
+		idle[i] = 0;
+		if (p != PROCESSOR_NULL) {
+			struct recount_usage usage = { 0 };
+			uint64_t idle_time = 0;
+			recount_processor_usage(&p->pr_recount, &usage, &idle_time);
+			idle[i] = idle_time;
+		}
+	}
+}
+
+/*
+ * 2026-11-26 QoS placement (sched_prim.c choose_processor, sched_clutch.c sweet_clutch_thread_avoid_processor):
+ * utility / background / maintenance threads (Clutch buckets SHARE_UT and SHARE_BG) take idle little cores first,
+ * leaving the big ones to the UI and default work. sysctl kern.sweet_sched_qos (bsd/dev/sweet_cpufreq.c): 0 = off.
+ */
+int sweet_sched_qos = 1;
+#endif /* ARM64_BOARD_CONFIG_SWEET */

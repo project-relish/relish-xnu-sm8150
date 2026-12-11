@@ -834,6 +834,16 @@ kernel_bootstrap_thread(void)
 	kernel_bootstrap_log("vnguard_policy_init");
 	vnguard_policy_init();
 #endif
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET: AMFI and Sandbox are built in (bsd/kern/sweet_amfi.c). On the iOS config mac_policy_list
+	 * is SECURITY_READ_ONLY_LATE, so policies must register before machine_lockdown(), as the AMFI and
+	 * Sandbox kexts do on iOS (the iOS 16 kernel, a macOS config, registered them from bsd_init).
+	 */
+	kernel_bootstrap_log("sweet_amfi_policy_register");
+	extern void sweet_amfi_policy_register(void);
+	sweet_amfi_policy_register();
+#endif
 #endif
 
 #if CONFIG_DTRACE

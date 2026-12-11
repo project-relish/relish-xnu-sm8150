@@ -552,6 +552,19 @@ PE_create_console(void)
 	 */
 	check_for_panic_log();
 
+#if defined(ARM64_BOARD_CONFIG_SWEET) && !XNU_TARGET_OS_OSX
+	/*
+	 * 2026-12-07: iBoot hands a verbose (-v) boot a text-mode console (Video.v_display 0); the SWEET shim always
+	 * passes 1, so the video console came up in graphics mode and drew no printf text at all (only the early
+	 * marks and the early panic screen, which draw themselves). Do what iBoot does.
+	 */
+	{
+		int verbose = 0;
+		if (PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
+			PE_state.video.v_display = 0;
+		}
+	}
+#endif
 	if (PE_state.video.v_display) {
 		PE_initialize_console(&PE_state.video, kPEGraphicsMode);
 	} else {

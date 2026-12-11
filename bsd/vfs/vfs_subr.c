@@ -100,6 +100,8 @@
 #include <sys/ubc_internal.h>
 #include <sys/vm.h>
 #include <sys/xattr.h>
+#include <sys/cprotect.h>
+#include <sys/content_protection.h>
 #include <sys/sysctl.h>
 #include <sys/filedesc.h>
 #include <sys/fcntl.h>
@@ -117,6 +119,159 @@
 
 #include <string.h>
 #include <machine/machine_routines.h>
+
+/*
+ * SWEET HFS is built with CONFIG_PROTECT disabled because this kernel has no
+ * AppleKeyStore. Keep the emulated protection-volume flag outside the HFS
+ * cprotect translation unit so VFS can report it without enabling encryption.
+ */
+#if defined(ARM64_BOARD_CONFIG_SWEET) && CONFIG_PROTECT
+uint32_t sweet_cp_emul_fs(mount_t mp);
+uint32_t
+sweet_cp_emul_visflags(mount_t mp)
+{
+	static int state;
+	uint32_t on = 1;
+	if (state == 0) {
+		(void)PE_parse_boot_argn("sweetcpemul", &on, sizeof(on));
+		state = on ? 2 : 1;
+	}
+	if (mp == NULL || state != 2 || (vfs_flags(mp) & MNT_CPROTECT) ||
+	    kauth_cred_getuid(kauth_cred_get()) == 0) {
+		return 0;
+	}
+	return sweet_cp_emul_fs(mp);
+}
+
+/* the emulation's volume test, for any caller: an hfs or apfs volume without real content protection */
+uint32_t
+sweet_cp_emul_fs(mount_t mp)
+{
+	uint32_t on = 1;
+	(void)PE_parse_boot_argn("sweetcpemul", &on, sizeof(on));
+	if (mp == NULL || !on || (vfs_flags(mp) & MNT_CPROTECT)) {
+		return 0;
+	}
+	char name[MFSNAMELEN];
+	vfs_name(mp, name);
+	/*
+	 * 2026-12-07: APFS too. The iOS APFS root is built on the Mac without content protection (no MNT_CPROTECT,
+	 * keybagd: "mount point (/private/var/) does not support Data Protection"), the same gap the HFS root had:
+	 * PosterBoard's data store validator wants NSURLFileProtectionNone on every store directory, could not get it,
+	 * never created the store, and Settings said "wallpaper limit reached".
+	 */
+	return (strncmp(name, "hfs", MFSNAMELEN) == 0 || strncmp(name, "apfs", MFSNAMELEN) == 0) ? MNT_CPROTECT : 0;
+}
+
+/*
+ * Per-file data protection classes on that same volume, emulated in VFS (SWEET HFS has no CONFIG_PROTECT, so
+ * hfs_vnop_getattr/setattr never handle va_dataprotect_class: F_GETPROTECTIONCLASS gave ENOTSUP and getattrlist
+ * left ATTR_CMN_DATA_PROTECT_FLAGS out even with MNT_CPROTECT shown - measured with userland/jb/urlprops).
+ * For the callers that see MNT_CPROTECT (non-root, sweet_cp_emul_visflags): a class set through VNOP_SETATTR
+ * (setattrlist, F_SETPROTECTIONCLASS, NSURL/NSFileManager) is kept in the xattr com.apple.sweet.cpclass (1 byte)
+ * and VNOP_GETATTR reports it, else class D (4) = NSFileProtectionNone, which is the truth (nothing is
+ * encrypted) and what PosterBoard's wallpaper store requires (PFPosterPathURLResourceValues). Called from
+ * kpi_vfs.c VNOP_GETATTR / VNOP_SETATTR, without filesystem locks held.
+ */
+#define SWEET_CP_XATTR  "com.apple.sweet.cpclass"
+
+static int
+sweet_cp_emul_vnode(vnode_t vp)
+{
+	return vp != NULL && (vnode_isreg(vp) || vnode_isdir(vp)) && sweet_cp_emul_visflags(vnode_mount(vp)) != 0;
+}
+
+void
+sweet_cp_emul_getattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+{
+	/*
+	 * 2026-12-07: APFS answers the class itself on a volume without content protection, with class 0 (none)
+	 * (urlprops on the APFS root: getattrlist class 0, F_GETPROTECTIONCLASS 0, NSURL without a protection key),
+	 * so PosterBoard's store check failed again ("Failed to migrate to Version 61 from 59"). Class 0 is replaced
+	 * like an unsupported class; a real class an fs reports is kept.
+	 */
+	if (!VATTR_IS_ACTIVE(vap, va_dataprotect_class) ||
+	    (VATTR_IS_SUPPORTED(vap, va_dataprotect_class) && vap->va_dataprotect_class != 0) ||
+	    !sweet_cp_emul_vnode(vp)) {
+		return;
+	}
+	uint8_t b = 0;
+	size_t got = 0;
+	uint32_t cls = PROTECTION_CLASS_D;
+	uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
+	if (uio != NULL) {
+		uio_addiov(uio, CAST_USER_ADDR_T(&b), sizeof(b));
+		if (vn_getxattr(vp, SWEET_CP_XATTR, uio, &got, XATTR_NOSECURITY, ctx) == 0 && got == 1 &&
+		    cp_is_valid_class(vnode_isdir(vp), b)) {
+			cls = b;
+		}
+		uio_free(uio);
+	}
+	vap->va_dataprotect_class = cls;
+	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+}
+
+/* Before the filesystem: take the class out of vap (returns 1 when it did); after: sweet_cp_emul_setattr_done. */
+int
+sweet_cp_emul_setattr(vnode_t vp, struct vnode_attr *vap, vfs_context_t ctx)
+{
+	if (!VATTR_IS_ACTIVE(vap, va_dataprotect_class) || !sweet_cp_emul_vnode(vp)) {
+		return 0;
+	}
+	uint8_t b = (uint8_t)(vap->va_dataprotect_class & 0x1f);   /* the effective class, as HFS CP_CLASS() */
+	VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
+	if (cp_is_valid_class(vnode_isdir(vp), b)) {
+		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
+		if (uio != NULL) {
+			uio_addiov(uio, CAST_USER_ADDR_T(&b), sizeof(b));
+			(void)vn_setxattr(vp, SWEET_CP_XATTR, uio, XATTR_NOSECURITY, ctx);
+			uio_free(uio);
+		}
+	}
+	return 1;
+}
+
+void
+sweet_cp_emul_setattr_done(struct vnode_attr *vap)
+{
+	VATTR_SET_ACTIVE(vap, va_dataprotect_class);
+	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+}
+
+/*
+ * 2026-12-07: creating a file or directory with a class (open_dprotected_np, NSFileManager with a protection
+ * attribute) on such a volume. APFS refuses it ("apfs_is_valid_class: rejecting class open (class 2) because we're
+ * not content protected"), which the HFS root never did: the processes that see the emulated MNT_CPROTECT failed
+ * (Wi-Fi did not come up on v22/v23). Before the filesystem: take the class out of vap; after: keep it in the
+ * xattr like a set class, and report it as applied.
+ */
+int
+sweet_cp_emul_create_strip(vnode_t dvp, struct vnode_attr *vap, uint8_t *cls)
+{
+	if (vap == NULL || dvp == NULL || !VATTR_IS_ACTIVE(vap, va_dataprotect_class) ||
+	    sweet_cp_emul_fs(vnode_mount(dvp)) == 0) {
+		return 0;
+	}
+	*cls = (uint8_t)(vap->va_dataprotect_class & 0x1f);
+	VATTR_CLEAR_ACTIVE(vap, va_dataprotect_class);
+	return 1;
+}
+
+void
+sweet_cp_emul_create_done(vnode_t vp, struct vnode_attr *vap, uint8_t cls, vfs_context_t ctx)
+{
+	if (vp != NULL && cp_is_valid_class(vnode_isdir(vp), cls)) {
+		uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
+		if (uio != NULL) {
+			uio_addiov(uio, CAST_USER_ADDR_T(&cls), sizeof(cls));
+			(void)vn_setxattr(vp, SWEET_CP_XATTR, uio, XATTR_NOSECURITY, ctx);
+			uio_free(uio);
+		}
+	}
+	VATTR_SET_ACTIVE(vap, va_dataprotect_class);
+	VATTR_SET_SUPPORTED(vap, va_dataprotect_class);
+}
+#endif
 
 #include <kern/assert.h>
 #include <mach/kern_return.h>
@@ -1250,6 +1405,23 @@ vfs_mountroot(void)
 
 		mp = vfs_rootmountalloc_internal(vfsp, "root_device");
 		mp->mnt_devvp = rootvp;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * SWEET has no data volume: /private/var lives on the root, so
+		 * boot-arg rootrw=1 mounts it read-write from the start.
+		 */
+		{
+			uint32_t rootrw = 0;
+			/*
+			 * 2026-12-07: APFS too. Its "can't mount root filesystem writeable" check (EPERM) is patched out
+			 * of the prelinked kext (tools/apfs-prelink.py APFS_CODE_PATCHES): a read-only mount plus an
+			 * in-kernel MNT_UPDATE to read-write failed with EXDEV.
+			 */
+			if (PE_parse_boot_argn("rootrw", &rootrw, sizeof(rootrw)) && rootrw) {
+				mp->mnt_flag &= ~MNT_RDONLY;
+			}
+		}
+#endif
 
 		if (vfsp->vfc_mountroot) {
 			error = (*vfsp->vfc_mountroot)(mp, rootvp, ctx);

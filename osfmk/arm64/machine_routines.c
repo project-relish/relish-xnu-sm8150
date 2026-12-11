@@ -475,9 +475,18 @@ ml_feature_supported(uint64_t feature_bit)
  * Indicates whether we allow EL0 to read the virtual timebase (CNTVCT_EL0)
  * as a continuous time source (e.g. from mach_continuous_time)
  */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+extern int sweet_tb24;
+#endif
+
 boolean_t
 user_cont_hwclock_allowed(void)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (sweet_tb24) {
+		return FALSE;   /* EL0 cannot scale the counter (see sweet_tb24 below) */
+	}
+#endif
 #if HAS_CONTINUOUS_HWCLOCK
 	return TRUE;
 #else
@@ -496,9 +505,27 @@ user_cont_hwclock_allowed(void)
  *
  */
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/* sweet: 1 = the mach timebase is the 19.2 MHz counter scaled to 24 MHz (pexpert/arm/pe_identify_machine.c) */
+int sweet_tb24 = 0;
+/* 1 = the EL0 sync vector answers the clock traps itself (osfmk/arm64/locore.s); sysctl kern.sweet_fast_abstime */
+int sweet_fast_abstime = 1;
+
+static inline uint64_t
+sweet_tb_up(uint64_t hw)
+{
+	return sweet_tb24 ? hw + (hw >> 2) : hw;       /* floor(hw * 5 / 4): monotonic */
+}
+#endif
+
 uint8_t
 user_timebase_type(void)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (sweet_tb24) {
+		return USER_TIMEBASE_NONE;      /* EL0 cannot scale the counter: mach_absolute_time takes the trap */
+	}
+#endif
 #if HAS_ACNTVCT
 	return USER_TIMEBASE_NOSPEC_APPLE;
 #elif HAS_APPLE_GENERIC_TIMER
@@ -1154,6 +1181,16 @@ ml_parse_cpu_topology(void)
 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
 
+#if defined(SWEET)
+	/* Opt in to SMP: cpus=N (N <= SWEET_SMP_MAX_CPUS; cores 6-7 are the A76s). */
+	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
+		cpu_boot_arg = 1;
+	}
+	if (cpu_boot_arg > SWEET_SMP_MAX_CPUS) {
+		cpu_boot_arg = SWEET_SMP_MAX_CPUS;
+	}
+#endif
+
 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
 	// so that we trigger a panic later in the boot process, once serial is enabled.
 	if (cpus_boot_arg_present && cpumask_boot_arg_present) {
@@ -1289,10 +1326,15 @@ ml_parse_cpu_topology(void)
 		}
 #endif
 
+#if defined(SWEET)
+		/* Aff1 encodes the core on SM7150, not an Apple cluster ID. */
+		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", 0);
+		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", cpu->phys_id >> 8);
+#else
 		cpu->die_cluster_id = (int)ml_readprop(child, "die-cluster-id", MPIDR_CLUSTER_ID(cpu->phys_id));
-		cluster->die_cluster_id = cpu->die_cluster_id;
-
 		cpu->cluster_core_id = (int)ml_readprop(child, "cluster-core-id", MPIDR_CPU_ID(cpu->phys_id));
+#endif
+		cluster->die_cluster_id = cpu->die_cluster_id;
 
 		cpu->cpu_pset_id = PSET_ID_INVALID; /* initialized by ml_bootstrap_processors() */
 
@@ -1977,7 +2019,17 @@ ml_static_protect(
 	ppnum_t       ppn;
 	kern_return_t result = KERN_SUCCESS;
 
-	if (vaddr < physmap_base) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* SWEET keeps the static kernel and the sweetapfstest legacy __PRELINK_TEXT below physmap_base; the
+	 * page-table walk below handles them. Only kext segments in that window are allowed through. */
+	extern vm_offset_t segPRELINKTEXTB;
+	extern unsigned long segSizePRELINKTEXT;
+	const bool sweet_prelink = segSizePRELINKTEXT && vaddr >= segPRELINKTEXTB &&
+	    vaddr + size <= segPRELINKTEXTB + segSizePRELINKTEXT;
+#else
+	const bool sweet_prelink = false;
+#endif
+	if (vaddr < physmap_base && !sweet_prelink) {
 		panic("ml_static_protect(): %p < %p", (void *) vaddr, (void *) physmap_base);
 		return KERN_FAILURE;
 	}
@@ -1987,7 +2039,7 @@ ml_static_protect(
 	if ((new_prot & VM_PROT_WRITE) && (new_prot & VM_PROT_EXECUTE)) {
 		panic("ml_static_protect(): WX request on %p", (void *) vaddr);
 	}
-	if (lockdown_done && (new_prot & VM_PROT_EXECUTE)) {
+	if (lockdown_done && (new_prot & VM_PROT_EXECUTE) && !sweet_prelink) {
 		panic("ml_static_protect(): attempt to inject executable mapping on %p", (void *) vaddr);
 	}
 
@@ -2475,6 +2527,12 @@ ml_set_decrementer(uint32_t dec_value)
 
 	assert(ml_get_interrupts_enabled() == FALSE);
 	cdp->cpu_decrementer = dec_value;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (sweet_tb24) {
+		/* 24 MHz ticks -> 19.2 MHz counter ticks, rounded up so the pop is never early */
+		dec_value = (uint32_t)(((uint64_t)dec_value * 4 + 4) / 5);
+	}
+#endif
 
 	if (cdp->cpu_set_decrementer_func) {
 		cdp->cpu_set_decrementer_func(dec_value);
@@ -2490,7 +2548,11 @@ ml_set_decrementer(uint32_t dec_value)
 static inline uint64_t
 speculative_timebase(void)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	return sweet_tb_up(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
+#else
 	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
+#endif
 }
 
 /**
@@ -2502,7 +2564,11 @@ static inline uint64_t
 nonspeculative_timebase(void)
 {
 #if   __ARM_ARCH_8_6__
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	return sweet_tb_up(__builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0));
+#else
 	return __builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0);
+#endif
 #else
 	// ISB required by ARMV7C.b section B8.1.2 & ARMv8 section D6.1.2
 	// "Reads of CNT[PV]CT[_EL0] can occur speculatively and out of order relative
@@ -2618,9 +2684,16 @@ ml_get_decrementer(void)
 		dec = (uint32_t)wide_val;
 		assert(wide_val == (uint64_t)dec);
 	}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (sweet_tb24) {
+		/* counter ticks (TVAL counts down through zero: signed) -> 24 MHz ticks */
+		dec = (uint32_t)(int32_t)(((int64_t)(int32_t)dec * 5) / 4);
+	}
+#endif
 
 	return dec;
 }
+
 
 boolean_t
 ml_get_timer_pending(void)

@@ -187,7 +187,7 @@
 
 #include "kern_exec_internal.h"
 
-#include <CodeSignature/Entitlements.h>
+#include <CoreEntitlements/CoreEntitlements.h>
 
 #include <mach/exclaves.h>
 
@@ -4329,8 +4329,34 @@ spawn_posix_cred_adopt(proc_t p,
  *		Handle posix_spawnattr_t
  *		Handle posix_spawn_file_actions_t
  */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * SWEET: iOS 27.2 launchd aborts right at its first service spawn ("service state: spawning"), with or
+ * without xpcproxy elision. Log every failing posix_spawn of launchd (pid 1) with its path and errno.
+ */
+static int posix_spawn_sweet_impl(proc_t ap, struct posix_spawn_args *uap, int32_t *retval);
+
 int
 posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+{
+	int error = posix_spawn_sweet_impl(ap, uap, retval);
+	if (error != 0 && ap == initproc) {
+		char path[160];
+		size_t len = 0;
+		if (copyinstr(uap->path, path, sizeof(path), &len) != 0) {
+			strlcpy(path, "?", sizeof(path));
+		}
+		printf("SWEET SPAWN: launchd posix_spawn %s -> %d\n", path, error);
+	}
+	return error;
+}
+
+static int
+posix_spawn_sweet_impl(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+#else
+int
+posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
+#endif
 {
 	proc_t p = ap;
 	user_addr_t pid = uap->pid;
@@ -4452,6 +4478,28 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 			if ((error = copyin(px_args.attrp, &px_sa, px_sa_offset)) != 0) {
 				goto bad;
 			}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			/*
+			 * SWEET: Darwin 26 (iOS 27) libsystem_kernel passes a 256-byte _posix_spawnattr (ours: 248).
+			 * Offsets 0..168 match; then iOS 27 has u32 sec_flags @172, u8 use_sanitizers @176,
+			 * crash_count @180, throttle_timeout @184, kqworkloop soft/hard @188/192, conclave mem @196,
+			 * pointers @200. Read as our layout, launchd's throttle_timeout became the kqworkloop HARD limit,
+			 * so daemons exceeding it got the task fatal port and were SIGKILLed (ns 2 code 9).
+			 * Remap the tail; sec_flags stays 0 as before (the iOS 27 bit meanings are not verified).
+			 */
+			if (px_args.attr_size == 256 && px_sa_offset == 192) {
+				uint32_t tail27[7];     /* offsets 172..199 */
+				if ((error = copyin(px_args.attrp + 172, tail27, sizeof(tail27))) != 0) {
+					goto bad;
+				}
+				px_sa.psa_sec_flags = 0;
+				px_sa.psa_crash_count = tail27[2];
+				px_sa.psa_throttle_timeout = tail27[3];
+				px_sa.psa_kqworkloop_soft_limit = tail27[4];
+				px_sa.psa_kqworkloop_hard_limit = tail27[5];
+				px_sa.psa_conclave_mem_limit = tail27[6];
+			}
+#endif
 
 			imgp->ip_px_sa = &px_sa;
 		}
@@ -8658,9 +8706,14 @@ process_signature(proc_t p, struct image_params *imgp)
 				error = EACCES;
 				goto done;
 			}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			/* SWEET runs every iOS binary this way: one short line per exec. */
+			printf("exec %s\n", p->p_name);
+#else
 			printf("Allowing spawn of iOS binary %s since it has "
 			    "com.apple.private.security.no-sandbox entitlement or unentitled_ios_sim_launch "
 			    "boot-arg set to true\n", p->p_name);
+#endif
 		} else if (psa->psa_platform != PLATFORM_IOS) {
 			/* Simulator binary spawned with wrong platform */
 			signature_failure_reason = os_reason_create(OS_REASON_EXEC,

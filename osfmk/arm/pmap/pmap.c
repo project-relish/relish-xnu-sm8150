@@ -84,8 +84,10 @@
 
 #include <arm64/proc_reg.h>
 #include <pexpert/arm64/boot.h>
+#if CONFIG_PMAP_PPL
 #include <arm64/ppl/sart.h>
 #include <arm64/ppl/uat.h>
+#endif /* CONFIG_PMAP_PPL */
 
 #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
 #include <arm64/amcc_rorgn.h>
@@ -1943,7 +1945,11 @@ pmap_map_bd_with_options(
 
 	switch (options & PMAP_MAP_BD_MASK) {
 	case PMAP_MAP_BD_WCOMB:
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		if (1) {	/* SWEET: Normal NC, as for VM_WIMG_WCOMB below (early io_map before the VM is up) */
+#else
 		if (is_dram_addr(start)) {
+#endif
 			mem_attr = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
 		} else {
 #if HAS_FEAT_XS
@@ -2331,10 +2337,12 @@ pmap_bootstrap(
 	 */
 	pmap_data_bootstrap();
 
+#if CONFIG_PMAP_PPL
 	/**
 	 * Bootstrap any necessary SART data structures and values needed from the device tree.
 	 */
 	sart_bootstrap();
+#endif /* CONFIG_PMAP_PPL */
 
 	/**
 	 * Don't make any assumptions about the alignment of avail_start before this
@@ -4953,7 +4961,7 @@ pmap_page_protect_options_with_flush_range(
 #endif
 			if (remove && (options & PMAP_OPTIONS_COMPRESSOR)) {
 				panic("pmap_page_protect: attempt to compress ppnum 0x%x owned by iommu %p, pve_p=%p",
-				    ppnum, ptep_get_iommu(pte_p), pve_p);
+				    ppnum, (void *)pte_p, pve_p);
 			}
 			goto protect_skip_pve_pass1;
 		}
@@ -6028,7 +6036,17 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
 		pte |= ARM_PTE_NX | ARM_PTE_PNX;
 		break;
 	case VM_WIMG_WCOMB:
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * SWEET: write-combined is always Normal Non-Cacheable, as in xnu-8796. The framebuffer and the
+		 * /pram panic log lie outside the kernel's DRAM range, and as Device-GRE (12377's choice for
+		 * non-DRAM) bzero's DC ZVA and any unaligned access fault: first iOS 26 boot panicked in
+		 * check_for_panic_log's bzero (ESR 0x96000061, alignment fault).
+		 */
+		if (1) {
+#else
 		if (is_dram_addr(pa)) {
+#endif
 			pte = ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB);
 		} else {
 #if HAS_FEAT_XS
@@ -6179,6 +6197,8 @@ pmap_construct_pte(
 	pte |= ARM_PTE_AF;
 	return pte;
 }
+
+MARK_AS_PMAP_TEXT static void pmap_phys_write_disable(vm_address_t va);
 
 MARK_AS_PMAP_TEXT kern_return_t
 pmap_enter_options_internal(
@@ -7235,7 +7255,9 @@ void
 pmap_sync_page_attributes_phys(
 	ppnum_t pp)
 {
-	flush_dcache((vm_offset_t) (pp << PAGE_SHIFT), PAGE_SIZE, TRUE);
+	/* 2026-12-08 (SWEET, DRAM above 4 GiB): pp is a 32-bit ppnum_t; shift after widening, or 0x1061bc000 becomes
+	 * 0x061bc000 and phystokv_range panics (hit by the macOS USB stack's write-combined DMA buffers) */
+	flush_dcache(((vm_offset_t) pp) << PAGE_SHIFT, PAGE_SIZE, TRUE);
 }
 
 #if CONFIG_COREDUMP
@@ -12243,7 +12265,8 @@ pmap_cs_lockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
 #if XNU_MONITOR
 	pmap_ppl_lockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
 #else
-	pmap_ppl_lockdown_pages(kva, size, 0, ppl_writable);
+	/* No monitor backs page lockdown on this platform. */
+#pragma unused(kva, size, ppl_writable)
 #endif
 }
 
@@ -12253,7 +12276,8 @@ pmap_cs_unlockdown_pages(vm_address_t kva, vm_size_t size, bool ppl_writable)
 #if XNU_MONITOR
 	pmap_ppl_unlockdown_pages(kva, size, PVH_FLAG_LOCKDOWN_CS, ppl_writable);
 #else
-	pmap_ppl_unlockdown_pages(kva, size, 0, ppl_writable);
+	/* No monitor backs page lockdown on this platform. */
+#pragma unused(kva, size, ppl_writable)
 #endif
 }
 
@@ -15271,3 +15295,12 @@ pmap_test_text_corruption_internal(pmap_paddr_t pa)
 	return KERN_SUCCESS;
 }
 #endif /* DEVELOPMENT || DEBUG */
+
+#if SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT)
+/* Public source omits the debug variant; check the urgent AST only. */
+bool
+pmap_pending_preemption(void)
+{
+	return _pmap_pending_preemption_real();
+}
+#endif /* SCHED_HYGIENE_DEBUG && (DEBUG || DEVELOPMENT) */

@@ -83,6 +83,15 @@
 #include <sys/kauth.h>
 #include <sys/mount.h>
 #include <sys/mount_internal.h>
+#if defined(ARM64_BOARD_CONFIG_SWEET) && CONFIG_PROTECT
+#define SWEET_CP_EMUL 1
+extern void sweet_cp_emul_getattr(vnode_t, struct vnode_attr *, vfs_context_t);
+extern int sweet_cp_emul_setattr(vnode_t, struct vnode_attr *, vfs_context_t);
+extern void sweet_cp_emul_setattr_done(struct vnode_attr *);
+extern int sweet_cp_emul_create_strip(vnode_t, struct vnode_attr *, uint8_t *);
+extern void sweet_cp_emul_create_done(vnode_t, struct vnode_attr *, uint8_t, vfs_context_t);
+#endif
+
 #include <sys/time.h>
 #include <sys/disk.h>
 #include <sys/vnode_internal.h>
@@ -1417,6 +1426,55 @@ vfs_context_skip_mtime_update(vfs_context_t ctx)
 
 	return false;
 }
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * 2026-12-07: two vfs_context policy tests that the iOS 27.2 (24B119) APFS kext imports and this 12377 tree lacks
+ * (APFS __auth_got[440] and [443]). In 24B119 both take vfs_context_proc(ctx) (kernproc when there is none) and test
+ * one p_vfs_iopolicy bit: 0x0020 (IGNORE_CONTENT_PROTECTION) and 0x8000, a bit this kernel never sets.
+ */
+int sweet_vfs_context_ignores_content_protection(vfs_context_t ctx);
+int sweet_vfs_context_iopolicy_0x8000(vfs_context_t ctx);
+
+int
+sweet_vfs_context_ignores_content_protection(vfs_context_t ctx)
+{
+	proc_t p = vfs_context_proc(ctx);
+	if (p == NULL) {
+		p = kernproc;
+	}
+	return (p && (os_atomic_load(&p->p_vfs_iopolicy, relaxed) & P_VFS_IOPOLICY_IGNORE_CONTENT_PROTECTION)) ? 1 : 0;
+}
+
+int
+sweet_vfs_context_iopolicy_0x8000(vfs_context_t ctx)
+{
+	(void)ctx;
+	return 0;
+}
+#endif /* ARM64_BOARD_CONFIG_SWEET */
+
+#if XNU_TARGET_OS_OSX && defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * 2026-12-08 (macOS 27 on SWEET): the same two tests under the names macOS 27.2's APFS kext imports (26B123 KDK:
+ * vfs_context_ignores_content_protection tests p_vfs_iopolicy IGNORE_CONTENT_PROTECTION, and
+ * vfs_context_is_strict_content_protection its bit 15, which this kernel never sets).
+ */
+int vfs_context_ignores_content_protection(vfs_context_t ctx);
+int vfs_context_is_strict_content_protection(vfs_context_t ctx);
+
+int
+vfs_context_ignores_content_protection(vfs_context_t ctx)
+{
+	return sweet_vfs_context_ignores_content_protection(ctx);
+}
+
+int
+vfs_context_is_strict_content_protection(vfs_context_t ctx)
+{
+	return sweet_vfs_context_iopolicy_0x8000(ctx);
+}
+#endif /* XNU_TARGET_OS_OSX && ARM64_BOARD_CONFIG_SWEET */
 
 boolean_t
 vfs_context_allow_entitled_reserve_access(vfs_context_t ctx)
@@ -3632,7 +3690,16 @@ VNOP_COMPOUND_OPEN(vnode_t dvp, vnode_t *vpp, struct nameidata *ndp, int32_t fla
 		panic("Don't want create, but have a vap?");
 	}
 
+#if SWEET_CP_EMUL
+	uint8_t sweet_cls = 0;
+	int sweet_cp = sweet_cp_emul_create_strip(dvp, vap, &sweet_cls);     /* vfs_subr.c */
+#endif
 	_err = (*dvp->v_op[vnop_compound_open_desc.vdesc_offset])(&a);
+#if SWEET_CP_EMUL
+	if (sweet_cp) {
+		sweet_cp_emul_create_done(_err == 0 ? *vpp : NULL, vap, sweet_cls, ctx);
+	}
+#endif
 	if (want_create) {
 		if (_err == 0 && *vpp) {
 			DTRACE_FSINFO(compound_open, vnode_t, *vpp);
@@ -3696,7 +3763,16 @@ VNOP_CREATE(vnode_t dvp, vnode_t * vpp, struct componentname * cnp, struct vnode
 	a.a_vap = vap;
 	a.a_context = ctx;
 
+#if SWEET_CP_EMUL
+	uint8_t sweet_cls = 0;
+	int sweet_cp = sweet_cp_emul_create_strip(dvp, vap, &sweet_cls);     /* vfs_subr.c */
+#endif
 	_err = (*dvp->v_op[vnop_create_desc.vdesc_offset])(&a);
+#if SWEET_CP_EMUL
+	if (sweet_cp) {
+		sweet_cp_emul_create_done(_err == 0 ? *vpp : NULL, vap, sweet_cls, ctx);
+	}
+#endif
 	if (_err == 0 && *vpp) {
 		DTRACE_FSINFO(create, vnode_t, *vpp);
 	}
@@ -3902,6 +3978,11 @@ VNOP_GETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
 
 	_err = (*vp->v_op[vnop_getattr_desc.vdesc_offset])(&a);
 	DTRACE_FSINFO(getattr, vnode_t, vp);
+#if SWEET_CP_EMUL
+	if (_err == 0) {
+		sweet_cp_emul_getattr(vp, vap, ctx);    /* vfs_subr.c */
+	}
+#endif
 
 	return _err;
 }
@@ -3929,9 +4010,17 @@ VNOP_SETATTR(vnode_t vp, struct vnode_attr * vap, vfs_context_t ctx)
 	a.a_vp = vp;
 	a.a_vap = vap;
 	a.a_context = ctx;
+#if SWEET_CP_EMUL
+	int sweet_cp = sweet_cp_emul_setattr(vp, vap, ctx);     /* vfs_subr.c */
+#endif
 
 	_err = (*vp->v_op[vnop_setattr_desc.vdesc_offset])(&a);
 	DTRACE_FSINFO(setattr, vnode_t, vp);
+#if SWEET_CP_EMUL
+	if (sweet_cp) {
+		sweet_cp_emul_setattr_done(vap);
+	}
+#endif
 
 #if CONFIG_APPLEDOUBLE
 	/*
@@ -4150,6 +4239,36 @@ VNOP_IOCTL(vnode_t vp, u_long command, caddr_t data, int fflag, vfs_context_t ct
 
 	_err = (*vp->v_op[vnop_ioctl_desc.vdesc_offset])(&a);
 	DTRACE_FSINFO(ioctl, vnode_t, vp);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * Our root is HFS; FileProvider's FPFS (built for APFS) gets ENOTTY from
+	 * some file system ioctls (fsctl, fcntl, ioctl on a file). Log each
+	 * (command, file system) once, for files and directories, from the
+	 * FileProvider processes (fileproviderd, the LocalStorage provider).
+	 */
+	char sweet_name[32];
+	if ((_err == ENOTTY || _err == ENOTSUP) && (vnode_isreg(vp) || vnode_isdir(vp)) && vp->v_mount != NULL &&
+	    (proc_selfname(sweet_name, sizeof(sweet_name)), strncmp(sweet_name, "LocalStorage", 12) == 0 ||
+	    strncmp(sweet_name, "fileprovider", 12) == 0)) {
+		static struct { u_long cmd; char fs[MFSNAMELEN]; } seen[48];
+		static int nseen;
+		const char *fs = vp->v_mount->mnt_vfsstat.f_fstypename;
+		int i;
+		for (i = 0; i < nseen; i++) {
+			if (seen[i].cmd == command && strncmp(seen[i].fs, fs, MFSNAMELEN) == 0) {
+				break;
+			}
+		}
+		if (i == nseen && nseen < 48) {
+			seen[nseen].cmd = command;
+			strlcpy(seen[nseen].fs, fs, MFSNAMELEN);
+			nseen++;
+			printf("SWEET IOCTL: %s 0x%lx ('%c' %lu, %lu bytes) on %s %s -> %d\n", sweet_name, command,
+			    (char)IOCGROUP(command), command & 0xff, (u_long)IOCPARM_LEN(command), fs,
+			    vnode_isdir(vp) ? "dir" : "file", _err);
+		}
+	}
+#endif
 
 	return _err;
 }
@@ -4660,6 +4779,20 @@ vn_rename(struct vnode *fdvp, struct vnode **fvpp, struct componentname *fcnp, s
 					_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
 				}
 			}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			/*
+			 * SWEET: HFS has no RENAME_SWAP, which Foundation's atomic
+			 * writes use (usermanagerd: "Failed to atomically swap writing
+			 * file: Operation not supported"). Swapping two regular files
+			 * on one volume is what exchangedata does: each name ends up
+			 * with the other file's data and attributes.
+			 */
+			if (_err == ENOTSUP && flags == VFS_RENAME_SWAP && *tvpp != NULLVP &&
+			    vnode_isreg(*fvpp) && vnode_isreg(*tvpp) &&
+			    vnode_mount(*fvpp) == vnode_mount(*tvpp)) {
+				_err = VNOP_EXCHANGE(*fvpp, *tvpp, 0, ctx);
+			}
+#endif
 		} else {
 			_err = VNOP_RENAME(fdvp, *fvpp, fcnp, tdvp, *tvpp, tcnp, ctx);
 		}
@@ -5097,7 +5230,16 @@ VNOP_MKDIR(struct vnode *dvp, struct vnode **vpp, struct componentname *cnp,
 	a.a_vap = vap;
 	a.a_context = ctx;
 
+#if SWEET_CP_EMUL
+	uint8_t sweet_cls = 0;
+	int sweet_cp = sweet_cp_emul_create_strip(dvp, vap, &sweet_cls);     /* vfs_subr.c */
+#endif
 	_err = (*dvp->v_op[vnop_mkdir_desc.vdesc_offset])(&a);
+#if SWEET_CP_EMUL
+	if (sweet_cp) {
+		sweet_cp_emul_create_done(_err == 0 ? *vpp : NULL, vap, sweet_cls, ctx);
+	}
+#endif
 	if (_err == 0 && *vpp) {
 		DTRACE_FSINFO(mkdir, vnode_t, *vpp);
 	}
@@ -5134,7 +5276,16 @@ VNOP_COMPOUND_MKDIR(struct vnode *dvp, struct vnode **vpp, struct nameidata *ndp
 #endif /* 0 */
 	a.a_reserved = NULL;
 
+#if SWEET_CP_EMUL
+	uint8_t sweet_cls = 0;
+	int sweet_cp = sweet_cp_emul_create_strip(dvp, vap, &sweet_cls);     /* vfs_subr.c */
+#endif
 	_err = (*dvp->v_op[vnop_compound_mkdir_desc.vdesc_offset])(&a);
+#if SWEET_CP_EMUL
+	if (sweet_cp) {
+		sweet_cp_emul_create_done(_err == 0 ? *vpp : NULL, vap, sweet_cls, ctx);
+	}
+#endif
 	if (_err == 0 && *vpp) {
 		DTRACE_FSINFO(compound_mkdir, vnode_t, *vpp);
 	}

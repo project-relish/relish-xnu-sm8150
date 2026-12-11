@@ -3345,6 +3345,14 @@ vm_shared_region_slide_page_v3(
 			} else {
 				memcpy(rebaseLocation, &value, sizeof(value));
 			}
+#else /* !__has_feature(ptrauth_calls) */
+			/*
+			 * SWEET runs the (PAC-lowered) arm64e cache on a kernel without ptrauth_calls. Stock
+			 * xnu computed the rebased value here but never stored it, leaving the raw chained-fixup
+			 * word in every authenticated slot (vtables, __AUTH_CONST function pointers): launchd
+			 * died with SIGSEGV on its first call through one. Store it unsigned, as dyld does.
+			 */
+			memcpy(rebaseLocation, &value, sizeof(value));
 #endif /* __has_feature(ptrauth_calls) */
 		} else {
 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
@@ -3564,6 +3572,14 @@ vm_shared_region_slide_page_v5(
 			} else {
 				memcpy(rebaseLocation, &value, sizeof(value));
 			}
+#else /* !__has_feature(ptrauth_calls) */
+			/*
+			 * SWEET runs the (PAC-lowered) arm64e cache on a kernel without ptrauth_calls. Stock
+			 * xnu computed the rebased value here but never stored it, leaving the raw chained-fixup
+			 * word in every authenticated slot (vtables, __AUTH_CONST function pointers): launchd
+			 * died with SIGSEGV on its first call through one. Store it unsigned, as dyld does.
+			 */
+			memcpy(rebaseLocation, &value, sizeof(value));
 #endif /* __has_feature(ptrauth_calls) */
 		} else {
 			// the value already has the correct low bits, so just add in the high8 if it exists

@@ -8433,3 +8433,48 @@ vfs_get_scmap_push_behavior_internal(void **cmapp, int *push_flag)
 	}
 	return KERN_SUCCESS;
 }
+
+#if XNU_TARGET_OS_OSX && defined(ARM64_BOARD_CONFIG_SWEET)
+#include <os/overflow.h>
+/*
+ * 2026-12-08 (macOS 27 on SWEET): cluster_update_range_with_callback() of the 13432 kernels, which macOS 27.2's APFS
+ * kext imports. Ported from the 26B123 KDK kernel (kernel.development.t8132): argument checks (a callback, no negative
+ * value, offset + length not overflowing and inside the file size rounded to 16 KiB), then the range rounded out to
+ * 16 KiB pages and walked in 64 MiB chunks; for each chunk the caller's callback, then cluster_update_state() on it.
+ * (The KDK panics when rounding the file size overflows; this returns EINVAL.)
+ */
+typedef int (*cluster_update_range_callback_t)(vnode_t vp, off_t offset, off_t length, off_t filesize,
+    off_t chunk_start, off_t chunk_end, void *ctx);
+int cluster_update_range_with_callback(vnode_t vp, off_t offset, off_t length, off_t filesize,
+    cluster_update_range_callback_t callback, void *ctx);
+
+int
+cluster_update_range_with_callback(vnode_t vp, off_t offset, off_t length, off_t filesize,
+    cluster_update_range_callback_t callback, void *ctx)
+{
+	const off_t mask = 0x3fff, chunk = 0x4000000;
+	off_t end, eof;
+
+	if (callback == NULL || offset < 0 || length < 0 || filesize < 0 ||
+	    os_add_overflow(offset, length, &end) || os_add_overflow(filesize, mask, &eof)) {
+		return EINVAL;
+	}
+	if ((eof & ~mask) < end) {
+		return EINVAL;
+	}
+	if (length == 0) {
+		return 0;
+	}
+	off_t s = offset & ~mask, e = (end + mask) & ~mask;
+	while (s < e) {
+		off_t c = (s + chunk < e) ? s + chunk : e;
+		int error = callback(vp, offset, length, filesize, s, c, ctx);
+		if (error) {
+			return error;
+		}
+		cluster_update_state(vp, (vm_object_offset_t)s, (vm_object_offset_t)c, FALSE);
+		s = c;
+	}
+	return 0;
+}
+#endif /* XNU_TARGET_OS_OSX && ARM64_BOARD_CONFIG_SWEET */

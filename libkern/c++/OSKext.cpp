@@ -71,6 +71,7 @@ extern "C" {
 #include <vm/vm_kern_xnu.h>
 #include <sys/sysctl.h>
 #include <kern/task.h>
+#include <kern/debug.h>
 #include <os/cpp_util.h>
 
 #include <libkern/OSKextLibPrivate.h>
@@ -88,6 +89,16 @@ extern "C" {
 #include <IOKit/IOPlatformExpert.h>
 
 #include <san/kasan.h>
+
+extern vm_offset_t segPRELINKTEXTB;
+extern unsigned long segSizePRELINKTEXT;
+
+static bool
+sweetAPFSTraceEnabled(void)
+{
+	uint32_t enabled = 0;
+	return PE_parse_boot_argn("sweetapfstest", &enabled, sizeof(enabled)) && enabled == 1;
+}
 
 #if CONFIG_SPTM
 #include <arm64/sptm/sptm.h>
@@ -1978,10 +1989,22 @@ OSKext::withPrelinkedInfoDict(
 	bool doCoalescedSlides,
 	kc_kind_t type)
 {
+	OSString *bundleID = OSDynamicCast(OSString, anInfoDict->getObject(kCFBundleIdentifierKey));
+	const char *bundleName = bundleID ? bundleID->getCStringNoCopy() : "(no-bundle-id)";
+	if (sweetAPFSTraceEnabled()) {
+		kprintf("SWEET APFS TRACE: prelinked kext register begin bundle=%s\n", bundleName);
+	}
 	OSSharedPtr<OSKext> newKext(OSMakeShared<OSKext>());
 
 	if (newKext && !newKext->initWithPrelinkedInfoDict(anInfoDict, doCoalescedSlides, type)) {
+		if (sweetAPFSTraceEnabled()) {
+			kprintf("SWEET APFS TRACE: prelinked kext register result bundle=%s error\n", bundleName);
+		}
 		return NULL;
+	}
+	if (sweetAPFSTraceEnabled()) {
+		kprintf("SWEET APFS TRACE: prelinked kext register result bundle=%s %s\n",
+		    bundleName, newKext ? "ok" : "allocation-failed");
 	}
 
 	return newKext;
@@ -6106,6 +6129,10 @@ OSKext::loadKextWithIdentifier(
 	if (kextRef) {
 		*kextRef = NULL;
 	}
+	if (sweetAPFSTraceEnabled()) {
+		kprintf("SWEET APFS TRACE: kext load begin bundle=%s\n",
+		    kextIdentifier ? kextIdentifier->getCStringNoCopy() : "(null)");
+	}
 
 	IORecursiveLockLock(sKextLock);
 
@@ -6215,6 +6242,10 @@ finish:
 	}
 
 	IORecursiveLockUnlock(sKextLock);
+	if (sweetAPFSTraceEnabled()) {
+		kprintf("SWEET APFS TRACE: kext load result bundle=%s result=0x%x\n",
+		    kextIdentifier ? kextIdentifier->getCStringNoCopy() : "(null)", (unsigned)result);
+	}
 
 	return result;
 }
@@ -6590,7 +6621,11 @@ OSKext::load(
 	/* This is a bit of a hack, because we shouldn't be handling
 	 * personalities within the load function.
 	 */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (!declaresExecutable() && !isInterface()) {
+#else
 	if (!declaresExecutable()) {
+#endif
 		/* There is a special case where a non-executable kext can be loaded: the
 		 * AppleKextExcludeList.  Detect that special kext by bundle identifier and
 		 * load its metadata into the global data structures, if appropriate
@@ -6613,6 +6648,13 @@ OSKext::load(
 		result = kOSReturnSuccess;
 		goto loaded;
 	}
+	/*
+	 * A codeless interface still participates in kmod dependency bookkeeping.
+	 * Let it continue through dependency loading and loadExecutable(), whose
+	 * register_kmod path creates the interface's synthetic kmod_info_t.  The
+	 * old early return above marked the interface usable without that record,
+	 * leaving dependents with a NULL kmod_info pointer.
+	 */
 
 	/* Are we in safe boot?
 	 */
@@ -6724,8 +6766,25 @@ OSKext::load(
 
 			goto finish;
 		}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		if (!dependency->isLoaded() || !dependency->kmod_info) {
+			if (sweetAPFSTraceEnabled()) {
+				kprintf("SWEET APFS TRACE: dependency not registered parent=%s dep=%s loaded=%u kmod=%p\n",
+				    getIdentifierCString(), dependency->getIdentifierCString(),
+				    dependency->isLoaded(), dependency->kmod_info);
+			}
+			result = KERN_FAILURE;
+			goto finish;
+		}
+#endif
 	}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (sweetAPFSTraceEnabled()) {
+		kprintf("SWEET APFS TRACE: loadExecutable bundle=%s kmod_info=%p\n",
+		    getIdentifierCString(), kmod_info);
+	}
+	#endif
 	result = loadExecutable();
 	if (result != KERN_SUCCESS) {
 		goto finish;
@@ -7445,6 +7504,17 @@ register_kmod:
 		interfaceUUID = copyUUID();
 	}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* 2026-12-10 (Claude): a legacy-prelinked kext whose first load failed has its kmod_info cleared (finish:
+	 * kc_type == KCKindUnknown, or unload when !in_fileset); IOKit matching retries the load and this used to
+	 * write through NULL (data abort, far 0xc). Fail the retry instead. */
+	if (!kmod_info) {
+		kprintf("SWEET KEXT: %s has no kmod_info (an earlier load failed); not loading again\n",
+		    getIdentifierCString());
+		result = kOSKextReturnInternalError;
+		goto finish;
+	}
+#endif
 	kmod_info->id = loadTag = sNextLoadTag++;
 	kmod_info->reference_count = 0;         // KMOD_DECL... sets it to -1 (invalid).
 
@@ -7470,6 +7540,58 @@ register_kmod:
 		for (uint32_t refIndex = 0; refIndex < num_kmod_refs; refIndex++) {
 			kmod_reference_t * ref = &(kmod_info->reference_list[refIndex]);
 			OSKext * refKext = OSDynamicCast(OSKext, dependencies->getObject(refIndex));
+			if (!refKext) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+				if (sweetAPFSTraceEnabled()) {
+					kprintf("SWEET APFS TRACE: NULL dependency object parent=%s index=%u\n",
+					    getIdentifierCString(), refIndex);
+				}
+#endif
+				result = KERN_FAILURE;
+				goto finish;
+			}
+			if (!refKext->kmod_info && refKext->isInterface()) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+				if (sweetAPFSTraceEnabled()) {
+					kprintf("SWEET APFS TRACE: NULL dependency kmod parent=%s dep=%s; creating interface kmod\n",
+					    getIdentifierCString(), refKext->getIdentifierCString());
+				}
+				refKext->kmod_info = kalloc_type(kmod_info_t,
+				    (zalloc_flags_t)(Z_WAITOK | Z_ZERO));
+				if (!refKext->kmod_info) {
+					result = KERN_MEMORY_ERROR;
+					goto finish;
+				}
+				refKext->kmod_info->info_version = KMOD_INFO_VERSION;
+				refKext->kmod_info->id = refKext->loadTag = sNextLoadTag++;
+				refKext->kmod_info->reference_count = 0;
+				strlcpy(refKext->kmod_info->name,
+				    refKext->getIdentifierCString(),
+				    sizeof(refKext->kmod_info->name));
+				OSString *depVersion = OSDynamicCast(OSString,
+				    refKext->getPropertyForHostArch(kCFBundleVersionKey));
+				if (depVersion) {
+					strlcpy(refKext->kmod_info->version,
+					    depVersion->getCStringNoCopy(),
+					    sizeof(refKext->kmod_info->version));
+				}
+#else
+				OSKextLog(this, kOSKextLogErrorLevel | kOSKextLogLoadFlag |
+				    kOSKextLogDependenciesFlag,
+				    "Interface dependency %s of %s has no kmod_info.",
+				    refKext->getIdentifierCString(), getIdentifierCString());
+#endif
+			}
+			if (!refKext->kmod_info) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+				if (sweetAPFSTraceEnabled()) {
+					kprintf("SWEET APFS TRACE: refusing NULL dependency kmod parent=%s dep=%s\n",
+					    getIdentifierCString(), refKext->getIdentifierCString());
+				}
+#endif
+				result = KERN_FAILURE;
+				goto finish;
+			}
 			ref->info = refKext->kmod_info;
 			ref->info->reference_count++;
 
@@ -7922,7 +8044,33 @@ OSKext_protect(
 		return KERN_SUCCESS;         // Punt segments of length zero (e.g., headers) or less (i.e., blunders)
 	} else if (set_max) {
 		return KERN_SUCCESS;         // Punt set_max, as there's no mechanism to record that state
-	} else {
+	}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET's static kernel image and sparse legacy __PRELINK_TEXT live below
+	 * physmap_base.  ml_static_protect() assumes the address belongs to the
+	 * physmap and panics before it can walk the static kernel page tables.
+	 * For this first APFS bring-up step, keep the protections established by
+	 * arm_vm_init/readPrelinkedExtensions for prelinked kext segments instead
+	 * of attempting the unsupported physmap-only rewrite.  Non-prelinked kext
+	 * paths retain the normal protection logic.
+	 */
+	if ((vm_offset_t)kext_mh >= segPRELINKTEXTB &&
+	    (vm_offset_t)kext_mh < segPRELINKTEXTB + segSizePRELINKTEXT) {
+		/* 2026-12-07: the window stays RWNX (arm_vm_init, sweetapfstest); only executable segments
+		 * change, to RX, through ml_static_protect's SWEET __PRELINK_TEXT exception. */
+		if (!(new_prot & VM_PROT_EXECUTE)) {
+			kprintf("SWEET APFS: keep RWNX for prelinked segment %p+%#lx prot=%#x\n",
+			    (void *)start, (unsigned long)size, (unsigned)new_prot);
+			return KERN_SUCCESS;
+		}
+		kern_return_t kr = ml_static_protect(start, size, VM_PROT_READ | VM_PROT_EXECUTE);
+		kprintf("SWEET APFS: RX prelinked segment %p+%#lx kr=%d\n",
+		    (void *)start, (unsigned long)size, kr);
+		return kr;
+	}
+#endif
+	{
 		return ml_static_protect(start, size, new_prot);
 	}
 }
@@ -8068,6 +8216,15 @@ OSKext::setVMAttributes(bool protect, bool wire)
 
 		start_wire = trunc_page(seg->vmaddr);
 		end_wire = round_page(seg->vmaddr + seg->vmsize);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/* sweetapfstest: fileset __TEXT_EXEC is not page aligned (corecrypto __auth_stubs sit in its last,
+		 * partial page); make the whole pages executable. Their neighbours in the sparse window are padding. */
+		if ((seg->initprot & VM_PROT_EXECUTE) && sweetAPFSTraceEnabled()) {
+			start_protect = start_wire;
+			end_protect = end_wire;
+			size_protect = end_protect - start_protect;
+		}
+#endif
 
 		/*
 		 * Linkedit and Linkinfo for the Pageable KC and the Aux KC are shared
@@ -8193,8 +8350,10 @@ OSKext::validateKextMapping(bool startFlag)
 
 	/* Verify that the start/stop function lies within the kext's address range.
 	 */
+	/* SWEET APFS: kexts lifted from the 24B119 fileset keep their split layout (__TEXT, __TEXT_EXEC and
+	 * __DATA far apart) without LC_SEGMENT_SPLIT_INFO, so check start/stop against the segments. */
 	if (getcommandfromheader((kernel_mach_header_t *)kmod_info->address, LC_SEGMENT_SPLIT_INFO) ||
-	    isInFileset()) {
+	    isInFileset() || sweetAPFSTraceEnabled()) {
 		/* This will likely be how we deal with split kexts; walk the segments to
 		 * check that the function lies inside one of the segments of this kext.
 		 */
@@ -8204,6 +8363,11 @@ OSKext::validateKextMapping(bool startFlag)
 			if ((address >= seg->vmaddr) && address < (seg->vmaddr + seg->vmsize)) {
 				kext_segbase = seg->vmaddr;
 				kext_segsize = seg->vmsize;
+				if (sweetAPFSTraceEnabled()) {
+					kprintf("SWEET APFS TRACE: %s %s pointer %p in segment %.16s %p+%#llx\n",
+					    getIdentifierCString(), whichOp, (void *)address, seg->segname,
+					    (void *)seg->vmaddr, (unsigned long long)seg->vmsize);
+				}
 				break;
 			}
 		}
@@ -8392,6 +8556,9 @@ OSKext::start(bool startDependenciesFlag)
 	kern_return_t                       (* startfunc)(kmod_info_t *, void *);
 	unsigned int                        i, count;
 	void                              * kmodStartData = NULL;
+	if (sweetAPFSTraceEnabled()) {
+		kprintf("SWEET APFS TRACE: kext start begin bundle=%s\n", getIdentifierCString());
+	}
 
 	if (isStarted() || isInterface() || isKernelComponent()) {
 		result = kOSReturnSuccess;
@@ -8504,6 +8671,10 @@ OSKext::start(bool startDependenciesFlag)
 	}
 
 finish:
+	if (sweetAPFSTraceEnabled()) {
+		kprintf("SWEET APFS TRACE: kext start result bundle=%s result=0x%x\n",
+		    getIdentifierCString(), (unsigned)result);
+	}
 	return result;
 }
 
@@ -9603,6 +9774,7 @@ OSKext::resolveDependencies(
 	while ((libraryID = OSDynamicCast(OSString,
 	    libraryIterator->getNextObject()))) {
 		const char * library_id = libraryID->getCStringNoCopy();
+		bool mappedKernelKPI = false;
 
 		OSString * libraryVersion = OSDynamicCast(OSString,
 		    libraries->getObject(libraryID));
@@ -9628,6 +9800,24 @@ OSKext::resolveDependencies(
 		}
 
 		libraryKext = OSDynamicCast(OSKext, sKextsByID->getObject(libraryID));
+		/*
+		 * The kernel image itself is the provider for built-in KPIs.  The
+		 * legacy SWEET test prelink intentionally does not duplicate Apple's
+		 * com.apple.kpi.* pseudo-kext entries in __PRELINK_INFO; bind those
+		 * dependency identifiers to the already initialized kernel OSKext.
+		 */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		if (libraryKext == NULL &&
+		    STRING_HAS_PREFIX(library_id, KPI_LIB_PREFIX) &&
+		    sKernelKext != NULL) {
+			libraryKext = sKernelKext;
+			mappedKernelKPI = true;
+			if (sweetAPFSTraceEnabled()) {
+				kprintf("SWEET APFS TRACE: dependency parent=%s kpi=%s provided by kernel kmod=%p\n",
+				    getIdentifierCString(), library_id, sKernelKext->kmod_info);
+			}
+		}
+#endif
 		if (libraryKext == NULL) {
 			OSKextLog(this,
 			    kOSKextLogErrorLevel |
@@ -9637,7 +9827,7 @@ OSKext::resolveDependencies(
 			goto finish;
 		}
 
-		if (!libraryKext->isCompatibleWithVersion(libraryVers)) {
+		if (!mappedKernelKPI && !libraryKext->isCompatibleWithVersion(libraryVers)) {
 			OSKextLog(this,
 			    kOSKextLogErrorLevel |
 			    kOSKextLogDependenciesFlag,
@@ -15715,7 +15905,12 @@ OSKext::foreachKextInBacktrace(
 		IOLockLock(sKextSummariesLock);
 	}
 
-	for (uint32_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+	/*
+	 * SWEET: no kexts are ever loaded, so gLoadedKextSummaries stays NULL. Kernel telemetry
+	 * (telemetry_backtrace_add_kexts from drain_record_submission_buffer_thread_call) walked it anyway:
+	 * "Kernel data abort" at foreachKextInBacktrace+0x44, far 0 (2026-11-14, iOS 27.2 once on Wi-Fi).
+	 */
+	for (uint32_t i = 0; gLoadedKextSummaries != NULL && i < gLoadedKextSummaries->numSummaries; ++i) {
 		OSKextLoadedKextSummary * summary;
 
 		summary = gLoadedKextSummaries->summaries + i;
@@ -15771,7 +15966,7 @@ OSKext::summaryForAddress(uintptr_t addr)
 #if  __has_feature(ptrauth_calls)
 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
 #endif /*  __has_feature(ptrauth_calls) */
-	for (unsigned i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+	for (unsigned i = 0; gLoadedKextSummaries != NULL && i < gLoadedKextSummaries->numSummaries; ++i) {   /* SWEET: may be NULL */
 		OSKextLoadedKextSummary *summary = &gLoadedKextSummaries->summaries[i];
 		if (!summary->address) {
 			continue;
@@ -15902,7 +16097,7 @@ static OSKextLoadedKextSummary *
 findSummary(uint32_t tagID)
 {
 	OSKextLoadedKextSummary * summary;
-	for (size_t i = 0; i < gLoadedKextSummaries->numSummaries; ++i) {
+	for (size_t i = 0; gLoadedKextSummaries != NULL && i < gLoadedKextSummaries->numSummaries; ++i) {   /* SWEET: may be NULL */
 		summary = gLoadedKextSummaries->summaries + i;
 		if (summary->loadTag == tagID) {
 			return summary;

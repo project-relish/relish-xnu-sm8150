@@ -5085,6 +5085,44 @@ choose_processor_smt(
 	return PROCESSOR_NULL;
 }
 #else /* !CONFIG_SCHED_SMT */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * One Clutch pset spans hotdogg's A55 cpu0-3 and A76 cpu4-7. The pset masks
+ * already prefer A76 idle CPUs; preserve the utility/background exception.
+ * UI-interactive and a tagged main thread prefer the prime A76, then the other
+ * A76s. User-initiated work prefers perfcl (cpu4-6), then an idle prime.
+ * If QoS is unspecified, treat a tagged main thread above default base
+ * priority as latency-sensitive UI work.
+ */
+static bool
+sweet_sched_thread_is_ui(thread_t thread)
+{
+	extern int sweet_sched_qos;
+	if (!sweet_sched_qos) {
+		return false;
+	}
+	int qos = thread->effective_policy.thep_qos;
+	if (qos == THREAD_QOS_USER_INTERACTIVE) {
+		return true;
+	}
+	return qos == THREAD_QOS_UNSPECIFIED && (thread->thread_tag & THREAD_TAG_MAINTHREAD) != 0 &&
+	    thread->base_pri > BASEPRI_DEFAULT;
+}
+
+static bool
+sweet_sched_thread_is_initiated(thread_t thread)
+{
+	extern int sweet_sched_qos;
+	return sweet_sched_qos && thread->effective_policy.thep_qos == THREAD_QOS_USER_INITIATED;
+}
+
+bool
+sweet_sched_thread_prefers_big(thread_t thread)
+{
+	return sweet_sched_thread_is_ui(thread) || sweet_sched_thread_is_initiated(thread);
+}
+#endif
+
 /*
  *	choose_processor:
  *
@@ -5139,6 +5177,17 @@ choose_processor(
 				if ((thread->sched_pri < BASEPRI_RTQUEUES) || processor_is_fast_track_candidate_for_realtime_thread(pset, processor)) {
 					uint64_t idle_map = (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask);
 					uint64_t non_avoided_idle_map = idle_map & ~pset->perfcontrol_cpu_migration_bitmask;
+					#if defined(ARM64_BOARD_CONFIG_SWEET)
+					if (sweet_sched_thread_prefers_big(thread)) {
+						uint64_t prime = idle_map & (1ull << 7);
+						uint64_t perf = idle_map & 0x70ull;
+						if ((sweet_sched_thread_is_ui(thread) && prime && processor->cpu_id != 7) ||
+						    (sweet_sched_thread_is_initiated(thread) && perf && !(processor->cpu_id >= 4 && processor->cpu_id <= 6))) {
+							processor = PROCESSOR_NULL;
+							break;
+						}
+					}
+					#endif
 					/*
 					 * If the rotation bitmask to force a migration is set for this core and there's an idle core that
 					 * that needn't be avoided, don't continue running on the same core.
@@ -5192,6 +5241,14 @@ choose_processor(
 	integer_t lowest_count = INT_MAX;
 	processor_t lp_processor = PROCESSOR_NULL;
 	processor_t lc_processor = PROCESSOR_NULL;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	extern int sweet_sched_qos;
+	bool sweet_big_qos = sweet_sched_thread_prefers_big(thread);
+	processor_t sweet_big_preempt = PROCESSOR_NULL;
+	integer_t sweet_big_preempt_pri = INT_MAX;
+	processor_t sweet_prime_preempt = PROCESSOR_NULL;
+	integer_t sweet_prime_preempt_pri = INT_MAX;
+#endif
 
 	if (processor != PROCESSOR_NULL) {
 		/* All other states should be enumerated above. */
@@ -5215,6 +5272,35 @@ choose_processor(
 
 		/* there shouldn't be a pending AST if the processor is idle */
 		assert((idle_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/* User-facing work uses explicit SM8150 tiers; lower QoS keeps big-first's old mask policy. */
+		if (sweet_sched_qos && (sweet_sched_thread_is_ui(thread) || sweet_sched_thread_is_initiated(thread))) {
+			uint64_t prime_idle = idle_map & (1ull << 7);
+			uint64_t perf_idle = idle_map & 0x70ull;
+			uint64_t tier = sweet_sched_thread_is_ui(thread) ? (prime_idle ? prime_idle : perf_idle) :
+			    (perf_idle ? perf_idle : prime_idle);
+			int tier_cpu = lsb_first(tier);
+			if (tier_cpu >= 0) {
+				pset->cpu_preferred_last_chosen = tier_cpu;
+				return processor_array[tier_cpu];
+			}
+		}
+		/*
+		 * 2026-11-26 QoS placement (osfmk/kern/processor.c sweet_sched_qos): a utility / background thread takes an
+		 * idle little core (the migration mask) first; with none idle it falls through to the usual order.
+		 */
+		{
+			extern int sweet_sched_qos;
+			if (sweet_sched_qos && pset->perfcontrol_cpu_migration_bitmask != 0 &&
+			    (thread->th_sched_bucket == TH_BUCKET_SHARE_UT || thread->th_sched_bucket == TH_BUCKET_SHARE_BG)) {
+				int little = lsb_first(idle_map & pset->perfcontrol_cpu_migration_bitmask);
+				if (little >= 0) {
+					return processor_array[little];
+				}
+			}
+		}
+#endif
 
 		/*
 		 * Look at the preferred cores first.
@@ -5245,6 +5331,39 @@ choose_processor(
 			}
 		}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * 2026-12-07: a UI / user-initiated thread with no idle A76 took an idle A55 here (the fallback below), even
+		 * when an A76 was running lower-priority work: Settings' main thread was on cpu0-2 in 5 of 40 samples while
+		 * scrolling (ksysctl kern.sweet_sched_info), where it runs at about a third of the speed. Preempt the
+		 * lowest-priority A76 below this thread instead (prime first for UI on a tie); the thread it displaces finds
+		 * the idle A55. Initiated QoS keeps off a busy prime, as in the loop below.
+		 */
+		if (sweet_big_qos && (idle_map & ~pset->perfcontrol_cpu_preferred_bitmask) != 0) {
+			uint64_t big_active = (pset->cpu_state_map[PROCESSOR_RUNNING] | pset->cpu_state_map[PROCESSOR_DISPATCHING]) &
+			    pset->recommended_bitmask & pset->perfcontrol_cpu_preferred_bitmask &
+			    ~pset->pending_AST_URGENT_cpu_mask & ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
+			if (sweet_sched_thread_is_initiated(thread)) {
+				big_active &= ~(1ull << 7);
+			}
+			processor_t sweet_lowest_big = PROCESSOR_NULL;
+			integer_t sweet_lowest_big_pri = thread->sched_pri;
+			for (int big = lsb_first(big_active); big >= 0; big = lsb_next(big_active, big)) {
+				integer_t bpri = processor_array[big]->current_pri;
+				if (bpri < sweet_lowest_big_pri ||
+				    (sweet_lowest_big != PROCESSOR_NULL && bpri == sweet_lowest_big_pri && big == 7 &&
+				    sweet_sched_thread_is_ui(thread))) {
+					sweet_lowest_big = processor_array[big];
+					sweet_lowest_big_pri = bpri;
+				}
+			}
+			if (sweet_lowest_big != PROCESSOR_NULL) {
+				pset->last_chosen = sweet_lowest_big->cpu_id;
+				return sweet_lowest_big;
+			}
+		}
+#endif
+
 		/*
 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
 		 */
@@ -5266,6 +5385,12 @@ choose_processor(
 		if (SCHED(priority_is_urgent)(thread->sched_pri) == FALSE) {
 			active_map &= ~os_atomic_load(&pset->pending_AST_PREEMPT_cpu_mask, relaxed);
 		}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/* Initiated QoS may use prime only while it is idle; don't preempt it. */
+		if (sweet_sched_qos && sweet_sched_thread_is_initiated(thread)) {
+			active_map &= ~(1ull << 7);
+		}
+#endif
 
 		active_map = bit_ror64(active_map, (pset->last_chosen + 1));
 		for (int rotid = lsb_first(active_map); rotid >= 0; rotid = lsb_next(active_map, rotid)) {
@@ -5273,6 +5398,18 @@ choose_processor(
 			processor = processor_array[cpuid];
 
 			integer_t cpri = processor->current_pri;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			if (sweet_sched_qos && sweet_sched_thread_is_ui(thread) && cpuid == 7 &&
+			    cpri < thread->sched_pri && cpri < sweet_prime_preempt_pri) {
+				sweet_prime_preempt = processor;
+				sweet_prime_preempt_pri = cpri;
+			} else if (sweet_big_qos && bit_test(pset->perfcontrol_cpu_preferred_bitmask, cpuid) &&
+			    (!sweet_sched_thread_is_initiated(thread) || (cpuid >= 4 && cpuid <= 6)) &&
+			    cpri < thread->sched_pri && cpri < sweet_big_preempt_pri) {
+				sweet_big_preempt = processor;
+				sweet_big_preempt_pri = cpri;
+			}
+#endif
 			if (cpri < lowest_priority) {
 				lowest_priority = cpri;
 				lp_processor = processor;
@@ -5290,6 +5427,16 @@ choose_processor(
 		 * waking up an idle secondary.
 		 * The preempted thread will then find the idle secondary.
 		 */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		if (sweet_prime_preempt != PROCESSOR_NULL) {
+			pset->last_chosen = sweet_prime_preempt->cpu_id;
+			return sweet_prime_preempt;
+		}
+		if (sweet_big_preempt != PROCESSOR_NULL) {
+			pset->last_chosen = sweet_big_preempt->cpu_id;
+			return sweet_big_preempt;
+		}
+#endif
 		if (thread->sched_pri > lowest_priority) {
 			pset->last_chosen = lp_processor->cpu_id;
 			return lp_processor;

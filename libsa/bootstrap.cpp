@@ -73,6 +73,13 @@ extern void (*load_security_extensions_function)(void);
 static void bootstrapRecordStartupExtensions(void);
 static void bootstrapLoadSecurityExtensions(void);
 
+static bool
+sweetAPFSTestVerbose(void)
+{
+	uint32_t enabled = 0;
+	return PE_parse_boot_argn("sweetapfstest", &enabled, sizeof(enabled)) && enabled == 1;
+}
+
 
 #if NO_KEXTD
 extern "C" bool IORamDiskBSDRoot(void);
@@ -183,6 +190,9 @@ void
 KLDBootstrap::readStartupExtensions(void)
 {
 	kernel_section_t * prelinkInfoSect = NULL; // do not free
+	if (sweetAPFSTestVerbose()) {
+		kprintf("SWEET APFS TRACE: KLDBootstrap::readStartupExtensions begin\n");
+	}
 
 	OSKextLog(/* kext */ NULL,
 	    kOSKextLogProgressLevel |
@@ -218,6 +228,9 @@ KLDBootstrap::readStartupExtensions(void)
 	loadKernelExternalComponents();
 	readBuiltinPersonalities();
 	OSKext::sendAllKextPersonalitiesToCatalog(true);
+	if (sweetAPFSTestVerbose()) {
+		kprintf("SWEET APFS TRACE: KLDBootstrap::readStartupExtensions end\n");
+	}
 
 	return;
 }
@@ -233,6 +246,10 @@ KLDBootstrap::readPrelinkedExtensions(kernel_mach_header_t *mh, kc_kind_t type)
 	OSSharedPtr<OSObject> parsedXML;
 	kernel_section_t *infoPlistSection = NULL;
 	OSDictionary *infoDict = NULL;         // do not release
+	if (sweetAPFSTestVerbose()) {
+		kprintf("SWEET APFS TRACE: readPrelinkedExtensions begin type=%u filetype=%u\n",
+		    (unsigned)type, (unsigned)mh->filetype);
+	}
 
 	OSKextLog(/* kext */ NULL,
 	    kOSKextLogProgressLevel |
@@ -261,6 +278,9 @@ KLDBootstrap::readPrelinkedExtensions(kernel_mach_header_t *mh, kc_kind_t type)
 		}
 		OSKextLog(/* kext */ NULL, kOSKextLogErrorLevel | kOSKextLogArchiveFlag,
 		    "Error unserializing kext info plist section: %s.", errorCString);
+		if (sweetAPFSTestVerbose()) {
+			kprintf("SWEET APFS TRACE: readPrelinkedExtensions plist FAILED: %s\n", errorCString);
+		}
 		return;
 	}
 
@@ -294,7 +314,14 @@ KLDBootstrap::readPrelinkedExtensions(kernel_mach_header_t *mh, kc_kind_t type)
 	if (!ret) {
 		OSKextLog(/* kext */ NULL, kOSKextLogErrorLevel | kOSKextLogArchiveFlag,
 		    "Error loading kext info from prelinked primary KC");
+		if (sweetAPFSTestVerbose()) {
+			kprintf("SWEET APFS TRACE: readPrelinkedExtensions addKexts FAILED\n");
+		}
 		return;
+	}
+	if (sweetAPFSTestVerbose()) {
+		kprintf("SWEET APFS TRACE: readPrelinkedExtensions addKexts OK count=%u\n",
+		    infoDict->getCount());
 	}
 
 	/* Copy in the kernelcache UUID */
@@ -358,6 +385,9 @@ skip_adding_kexts:
 		OSKextLog(NULL, kOSKextLogErrorLevel | kOSKextLogArchiveFlag, "Failed to free prelink info.");
 	}
 #endif
+	if (sweetAPFSTestVerbose()) {
+		kprintf("SWEET APFS TRACE: readPrelinkedExtensions end type=%u\n", (unsigned)type);
+	}
 	return;
 }
 

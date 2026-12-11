@@ -74,6 +74,13 @@
 #define MATCH_DEBUG     0
 #define IOSERVICE_OBFUSCATE(x) ((void *)(VM_KERNEL_ADDRPERM(x)))
 
+static bool
+sweetAPFSServiceTraceEnabled(void)
+{
+	uint32_t enabled = 0;
+	return PE_parse_boot_argn("sweetapfstest", &enabled, sizeof(enabled)) && enabled == 1;
+}
+
 // disabled since lockForArbitration() can be held externally
 #define DEBUG_NOTIFIER_LOCKED   0
 
@@ -412,6 +419,7 @@ IOSetCoreAnalyticsSendEventProc(IOCoreAnalyticsSendEventProc proc)
 
 static IOMessage  sSystemPower;
 extern "C" bool restore_boot;
+extern "C" void sweet_log_sync(uint32_t ms); /* 2026-12-07 sweetapfstest: APFS service trace to disk */
 
 namespace IOServicePH
 {
@@ -779,6 +787,13 @@ IOService::probe(   IOService * provider,
 bool
 IOService::start( IOService * provider )
 {
+	if (sweetAPFSServiceTraceEnabled()) {
+		const char *className = getMetaClass() ? getMetaClass()->getClassName() : "(unknown)";
+		if (strncmp(className, "AppleAPFS", 9) == 0) {
+			kprintf("SWEET APFS TRACE: Apple APFS service start class=%s name=%s provider=%s\n",
+			    className, getName(), provider ? provider->getName() : "(none)"); sweet_log_sync(1500);
+		}
+	}
 	return true;
 }
 
@@ -1047,6 +1062,13 @@ IOService::registerService( IOOptionBits options )
 	const char *        path;
 	const char *        skip;
 	int                 len;
+	if (sweetAPFSServiceTraceEnabled()) {
+		const char *className = getMetaClass() ? getMetaClass()->getClassName() : "(unknown)";
+		if (strncmp(className, "AppleAPFS", 9) == 0) {
+			kprintf("SWEET APFS TRACE: Apple APFS service publish class=%s name=%s provider=%s\n",
+			    className, getName(), getProvider() ? getProvider()->getName() : "(none)"); sweet_log_sync(1500);
+		}
+	}
 	enum { kMaxPathLen  = 256 };
 	enum { kMaxChars    = 63 };
 
@@ -1234,7 +1256,9 @@ IOService::iokitDaemonLaunched(void)
 	}
 	IOServiceTrace(IOSERVICE_KEXTD_READY, 0, 0, 0, 0);
 	startDeferredMatches();
+#if !defined(ARM64_BOARD_CONFIG_SWEET)                 /* SWEET takes no hold for it (IOStartIOKit.cpp) */
 	getServiceRoot()->adjustBusy(-1);
+#endif
 	IOService::publishUserResource(gIOResourceIOKitKey);
 #endif /* !NO_KEXTD */
 }
@@ -5396,7 +5420,9 @@ IOService::publishHiddenMedia(IOService * parent)
 	bool                wasHiding;
 
 	iomediaClass = OSMetaClass::getMetaClassWithName(gIOMediaKey);
+#if !defined(ARM64_BOARD_CONFIG_SWEET)
 	assert(iomediaClass);
+#endif
 
 	LOCKWRITENOTIFY();
 	wasHiding = gIOServiceHideIOMedia;
@@ -5404,6 +5430,13 @@ IOService::publishHiddenMedia(IOService * parent)
 		gIOServiceHideIOMedia = false;
 	}
 	UNLOCKNOTIFY();
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* SWEET has no IOStorageFamily: without the IOMedia class no media exists to unhide. */
+	if (!iomediaClass) {
+		wasHiding = false;
+	}
+#endif
 
 	FindRootMediaContext ctx = { .services = NULL, .parent = parent };
 
@@ -5449,7 +5482,17 @@ IOService::setRootMedia(IOService * root)
 	bool unhide;
 
 	ioblockstoragedriverClass = OSMetaClass::getMetaClassWithName(gIOBlockStorageDriverKey);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET has no IOStorageFamily, so no service can be a block storage
+	 * driver: the root (e.g. a RAM disk) is not block media, as for image boot.
+	 */
+	if (!ioblockstoragedriverClass) {
+		root = NULL;
+	}
+#else
 	assert(ioblockstoragedriverClass);
+#endif
 
 	while (root) {
 		if (root->metaCast(ioblockstoragedriverClass)) {

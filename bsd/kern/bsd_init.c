@@ -481,6 +481,40 @@ bsd_rooted_ramdisk(void)
  * of the tro_ucred field so that the uthread structure can be
  * used like any other.
  */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * 2026-12-07: an APFS root has to be mounted read-only (apfs_mount_livefs refuses a writable root), but SWEET
+ * has no data volume: /private/var is on the root, and launchd's boot tasks need it writable (tzinit exited
+ * with EROFS and launchd panicked). With rootrw=1, upgrade the mounted APFS root to read-write before launchd,
+ * like `mount -uw /` (mount_apfs passes struct apfs_mount_args, which starts with the char *fspec).
+ * v13 passed NULL args: APFS copyin'ed them and failed with EFAULT. bsd_init runs in kernel_task, so a kernel
+ * buffer is fine for copyin (kernel-to-kernel copy).
+ */
+thread_t sweet_copyio_k2k_thread;
+static void
+sweet_apfs_root_rw(const char *when)
+{
+	static char fspec[MAXPATHLEN];
+	static uint64_t args[128];              /* apfs_mount_args, zero past fspec (1 KiB, more than its size) */
+	uint32_t rootrw = 0;
+	mount_t rmp = rootvnode ? vnode_mount(rootvnode) : NULL;
+	if (rmp == NULL || !PE_parse_boot_argn("rootrw", &rootrw, sizeof(rootrw)) || !rootrw ||
+	    strncmp(vfs_statfs(rmp)->f_fstypename, "apfs", MFSNAMELEN) != 0 || !vfs_isrdonly(rmp)) {
+		return;
+	}
+	strlcpy(fspec, vfs_statfs(rmp)->f_mntfromname, sizeof(fspec));
+	bzero(args, sizeof(args));
+	args[0] = (uint64_t)(uintptr_t)fspec;
+	extern thread_t sweet_copyio_k2k_thread;       /* osfmk/arm64/copyio.c: copyinstr of the kernel fspec */
+	sweet_copyio_k2k_thread = current_thread();
+	int rwerr = kernel_mount("apfs", NULLVP, NULLVP, "/", args, sizeof(args), MNT_UPDATE,
+	    KERNEL_MOUNT_NOAUTH, vfs_context_kernel());
+	sweet_copyio_k2k_thread = NULL;
+	printf("SWEET root: APFS root update to read-write (%s, fspec %s): error %d, now %s\n", when, fspec, rwerr,
+	    vfs_isrdonly(rmp) ? "read-only" : "read-write");
+}
+#endif
+
 void
 bsd_init(void)
 {
@@ -701,6 +735,14 @@ bsd_init(void)
 	bsd_init_kprintf("calling vfsinit\n");
 	vfsinit();
 
+/* SWEET: built-in AMFI/Sandbox now register in kernel_bootstrap_thread, before machine_lockdown. */
+
+#if SWEET_HFS
+	/* HFS is built in on SWEET: register it like its kext would, before mounting root. */
+	extern void sweet_hfs_register(void);
+	sweet_hfs_register();
+#endif
+
 #if CONFIG_PROC_UUID_POLICY
 	/* Initial proc_uuid_policy subsystem */
 	bsd_init_kprintf("calling proc_uuid_policy_init()\n");
@@ -894,6 +936,9 @@ bsd_init(void)
 
 		bsd_init_kprintf("vfs_mountroot\n");
 		if (0 == (err = vfs_mountroot())) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			{ extern void sweet_root_status_done(void); sweet_root_status_done(); }
+#endif
 			break;
 		}
 		rootdevice[0] = '\0';
@@ -911,6 +956,9 @@ bsd_init(void)
 		}
 #endif
 		printf("cannot mount root, errno = %d\n", err);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		{ extern void sweet_root_status(const char *, ...); sweet_root_status("cannot mount root, errno = %d (retrying)", err); }
+#endif
 	}
 
 	IOSecureBSDRoot(rootdevice);
@@ -947,11 +995,154 @@ bsd_init(void)
 		if (require_rootauth) {
 			/* enforce sealedness */
 			int autherr = VNOP_IOCTL(rootvnode, FSIOC_KERNEL_ROOTAUTH, NULL, 0, vfs_context_kernel());
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			/*
+			 * SWEET has no chain of trust to extend: the kernel itself is
+			 * booted unsigned and there is no Image4/AMFI, and its HFS root
+			 * cannot be a sealed volume. Report it instead of panicking.
+			 */
+			if (autherr) {
+				printf("SWEET: root volume is not authenticated (error %d); continuing unsealed\n", autherr);
+			}
+#else
 			if (autherr) {
 				panic("rootvp not authenticated after mounting");
 			}
+#endif
 		}
 	}
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* 2026-12-07: APFS root read-only -> read-write before launchd (see sweet_apfs_root_rw) */
+	sweet_apfs_root_rw("before devfs");
+#endif
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* SWEETBOX ROOT/ entries (boot-args sweetmailbox=1 sweetboxroot=1), before launchd. */
+	extern void sweet_mailbox_root_install(void);
+	sweet_mailbox_root_install();
+	{
+		/*
+		 * iOS keeps /private/var/containers on the data volume; our root is one HFS+ volume without it, and
+		 * containermanagerd(_system) cannot hand out containers (appprotectiond, ManagedSettingsAgent,
+		 * mobileactivationd: "Couldn't get main container ... XPC_INTERRUPTED_REPLY"). iOS 16 got these
+		 * from tools/sweet-root-tweaks.py; the iOS 26 root never did, so create them before launchd.
+		 */
+		extern int sweet_mkdir_path(const char *, uid_t, gid_t, mode_t);
+		static const struct { const char *path; uid_t uid; } dirs[] = {
+			{ "/private/var/containers", 0 },
+			{ "/private/var/containers/Bundle", 33 },               /* _installd */
+			{ "/private/var/containers/Data", 0 },
+			{ "/private/var/containers/Data/System", 0 },
+			{ "/private/var/containers/Shared", 0 },
+			{ "/private/var/containers/Shared/SystemGroup", 0 },
+			{ "/private/var/containers/Temp", 0 },
+		};
+		for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+			int e = sweet_mkdir_path(dirs[i].path, dirs[i].uid, dirs[i].uid, 0755);
+			if (e != 0) {
+				printf("SWEET root: mkdir %s: %d\n", dirs[i].path, e);
+			}
+		}
+	}
+	{
+		/*
+		 * First-boot data migration: backboardd holds SpringBoard (BKSSystemShell check-in) until
+		 * DMPerformMigrationIfNeeded returns, and datamigrator migrates when com.apple.migration's
+		 * LastSystemVersion differs from the running build (iOS 16 port: hours on one CPU, image v11/v12).
+		 * Record the running build as already migrated: the plain plist (iOS puts CurrentHost prefs there)
+		 * and the ByHost copies for our ADT's IOPlatformUUID (unique-chip-id 0x5357454554000001, chip-id
+		 * 0x8015). Created only when absent, mobile 501:501 0600. Boot-arg sweetmigrate=1 skips this.
+		 */
+		extern int sweet_mkdir_path(const char *, uid_t, gid_t, mode_t);
+		extern int sweet_create_file_path(const char *, const void *, size_t, uid_t, gid_t, mode_t);
+		extern int sweet_read_file_path(const char *, void *, size_t, size_t *);
+		uint32_t migrate = 0;
+		(void)PE_parse_boot_argn("sweetmigrate", &migrate, sizeof(migrate));
+		if (!migrate) {
+			static char sv[2048];
+			char build[32] = "23F84";
+			size_t got = 0;
+			if (sweet_read_file_path("/System/Library/CoreServices/SystemVersion.plist", sv, sizeof(sv) - 1, &got) == 0) {
+				sv[got] = 0;
+				static const char key[] = "<key>ProductBuildVersion</key>";
+				const char *v = NULL;
+				for (size_t o = 0; o + sizeof(key) - 1 <= got && v == NULL; o++) {
+					if (memcmp(sv + o, key, sizeof(key) - 1) == 0) {
+						for (size_t q = o; q + 8 <= got; q++) {
+							if (memcmp(sv + q, "<string>", 8) == 0) {
+								v = sv + q;
+								break;
+							}
+						}
+					}
+				}
+				if (v != NULL) {
+					v += 8;
+					size_t n = 0;
+					while (v[n] != 0 && v[n] != '<' && n < sizeof(build) - 1) {
+						n++;
+					}
+					if (n > 0) {
+						memcpy(build, v, n);
+						build[n] = 0;
+					}
+				}
+			}
+			static char plist[512];
+			int len = snprintf(plist, sizeof(plist),
+			    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+			    "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+			    "<plist version=\"1.0\">\n<dict>\n\t<key>LastSystemVersion</key>\n\t<string>%s</string>\n</dict>\n</plist>\n",
+			    build);
+			(void)sweet_mkdir_path("/private/var/mobile/Library", 501, 501, 0755);
+			(void)sweet_mkdir_path("/private/var/mobile/Library/Preferences", 501, 501, 0755);
+			(void)sweet_mkdir_path("/private/var/mobile/Library/Preferences/ByHost", 501, 501, 0755);
+			static const char *const files[] = {
+				"/private/var/mobile/Library/Preferences/com.apple.migration.plist",
+				"/private/var/mobile/Library/Preferences/ByHost/com.apple.migration.A9683613-3704-53F2-95D0-98A8FB574E78.plist",
+				"/private/var/mobile/Library/Preferences/ByHost/com.apple.migration.a9683613-3704-53f2-95d0-98a8fb574e78.plist",
+			};
+			extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
+			/* datamigrator's sentinel forces a migration ("Migration sentinel present") */
+			int se = unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T("/private/var/datamigrator/migrate"),
+			    UIO_SYSSPACE, 0);
+			if (se != ENOENT) {
+				printf("SWEET root: /private/var/datamigrator/migrate removed: %d\n", se);
+			}
+			for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+				int e = sweet_create_file_path(files[i], plist, (size_t)len, 501, 501, 0600);
+				if (e == EEXIST) {
+					/* A plist datamigrator wrote without LastSystemVersion: replace it. */
+					static char old[4096];
+					size_t og = 0;
+					bool has = false;
+					if (sweet_read_file_path(files[i], old, sizeof(old), &og) == 0) {
+						static const char lk[] = "LastSystemVersion";
+						for (size_t o = 0; o + sizeof(lk) - 1 <= og && !has; o++) {
+							has = memcmp(old + o, lk, sizeof(lk) - 1) == 0;
+						}
+					}
+					if (!has && unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(files[i]), UIO_SYSSPACE, 0) == 0) {
+						e = sweet_create_file_path(files[i], plist, (size_t)len, 501, 501, 0600);
+					}
+				}
+				printf("SWEET root: %s LastSystemVersion %s: %s (%d)\n", files[i], build,
+				    e == 0 ? "written" : e == EEXIST ? "already there" : "failed", e);
+			}
+		}
+	}
+	/* Wall clock from the PM8150 RTC + our offset file on the root (0133). */
+	extern void sweet_rtc_init(void);
+	sweet_rtc_init();
+	extern void sweet_power_init(void);
+	sweet_power_init();      /* iOS 27.2: shutdown/restart through PSCI (bsd/dev/sweet_rtc.c) */
+	extern void sweet_pmem_init(void);
+	sweet_pmem_init();       /* 0138: /dev/pmem with sweetpmem=1 (bsd/dev/sweet_pmem.c) */
+	extern void flame_wlan_init(void);
+	flame_wlan_init();       /* 0139: /dev/wlan, en0 + Apple80211 for wifid (bsd/dev/flame_wlan.c) */
+	extern void sweet_btuart_init(void);
+	sweet_btuart_init();     /* 0220: Bluetooth kernel controls for BlueTool / bluetoothd and btbridge */
+#endif
 
 
 #if CONFIG_NETBOOT
@@ -1004,6 +1195,9 @@ bsd_init(void)
 		devfs_kernel_mount(mounthere);
 	}
 #endif /* DEVFS */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_apfs_root_rw("after devfs");     /* again, in case APFS looks up fspec in /dev */
+#endif
 
 #if CONFIG_BASESYSTEMROOT
 #if CONFIG_IMAGEBOOT

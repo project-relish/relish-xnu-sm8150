@@ -146,6 +146,28 @@ pe_identify_machine(boot_args * bootArgs)
 		}
 	}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * sweet 2026-11-17: a 24 MHz mach timebase on a 19.2 MHz counter. iOS 27 user space hard-codes Apple's
+	 * 24 MHz timebase in places (CoreAudio AudioConvertHostTimeToNanos = x * 125 / 3, AudioGetHostClockFrequency
+	 * = 24e6; ~90 such sites in the audio libraries alone) instead of asking mach_timebase_info. On the SM8150's
+	 * 19.2 MHz generic timer the HAL then runs its I/O cycles 25 % slow (1024 frames = 512000 ticks = 26.7 ms) and
+	 * resyncs every 65536 frames: audio cut-outs. So the kernel presents 24 MHz: every timebase read is scaled by
+	 * 5/4 (osfmk/arm64/machine_routines.c), timer programming by 4/5, EL0 reads go through the mach trap
+	 * (USER_TIMEBASE_NONE) or are emulated (sleh.c). Boot-arg sweettb24=0 keeps the hardware rate.
+	 */
+	{
+		extern int sweet_tb24;
+		uint32_t on = 1;
+		PE_parse_boot_argn("sweettb24", &on, sizeof(on));
+		if (on && gPEClockFrequencyInfo.timebase_frequency_hz == 19200000) {
+			gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;
+			gPEClockFrequencyInfo.dec_clock_rate_hz = 24000000;
+			sweet_tb24 = 1;
+		}
+	}
+#endif
+
 	/* Set the num / den pairs form the hz values. */
 	gPEClockFrequencyInfo.bus_clock_rate_num = gPEClockFrequencyInfo.bus_clock_rate_hz;
 	gPEClockFrequencyInfo.bus_clock_rate_den = 1;

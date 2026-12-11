@@ -3199,6 +3199,101 @@ sched_clutch_thread_group_recommendation_change(struct thread_group *tg, cluster
 
 #endif /* !SCHED_TEST_HARNESS */
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * sweet 2026-11-17 (big-first, take 3): the big-first masks (osfmk/kern/processor.c sweet_sched_cpu_masks:
+ * preferred = the A76s cpu4-7, migrate = the A55s cpu0-3) only steer a thread when it is placed. Clutch has no
+ * "avoid this processor" check, so a thread that keeps running (Settings' main thread while scrolling: ~80 % busy,
+ * ptop: cpu0 83 % busy, the big cores ~35 %) stays on the little core it happened to land on. Like Edge's
+ * sched_edge_thread_avoid_processor: a non-real-time, unbound thread on a migrate-mask CPU yields that CPU when a
+ * recommended CPU outside the mask is idle; thread_setrun then places it there (choose_processor prefers the
+ * preferred mask). With the masks at 0 (sweetbigfirst=0) this never fires.
+ */
+uint64_t sweet_avoid_moves;     /* read and reset by SweetFramebuffer's 5 s statistics (no console I/O in here:
+                                 * this runs in the scheduler with interrupts off -> "Console I/O from
+                                 * interrupt-disabled context" panic, 2026-11-17) */
+
+static bool
+sweet_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_t reason)
+{
+	processor_set_t pset = processor->processor_set;
+	/*
+	 * Take 3: only at quantum expiry (as Edge does), i.e. for threads that ran a whole quantum on a little core.
+	 * Take 2 checked every context-switch check: 6,000-32,000 moves a second (every IPC handoff and wakeup
+	 * landing on cpu0-3 was bounced at once), 444 % CPU in all instead of 246 %, no fps gained.
+	 */
+	if (!(reason & AST_QUANTUM)) {
+		return false;
+	}
+	/*
+	 * 2026-11-26 QoS placement (osfmk/kern/processor.c sweet_sched_qos): a utility / background thread is not moved
+	 * off a little core; on a big core it yields when a little one is idle (choose_processor then puts it there).
+	 */
+	extern int sweet_sched_qos;
+	extern bool sweet_sched_thread_prefers_big(thread_t thread);
+	if (sweet_sched_qos && thread->bound_processor == PROCESSOR_NULL && thread->sched_pri < BASEPRI_RTQUEUES) {
+		uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask;
+		int qos = thread->effective_policy.thep_qos;
+		bool ui = qos == THREAD_QOS_USER_INTERACTIVE ||
+		    (qos == THREAD_QOS_UNSPECIFIED && (thread->thread_tag & THREAD_TAG_MAINTHREAD) != 0 &&
+		    thread->base_pri > BASEPRI_DEFAULT);
+		bool initiated = qos == THREAD_QOS_USER_INITIATED;
+		if (ui && processor->cpu_id >= 4 && processor->cpu_id <= 6 && (idle & (1ull << 7))) {
+			os_atomic_inc(&sweet_avoid_moves, relaxed);
+			return true;
+		}
+		if (initiated && processor->cpu_id == 7 && (idle & 0x70ull)) {
+			os_atomic_inc(&sweet_avoid_moves, relaxed);
+			return true;
+		}
+	}
+	if (sweet_sched_qos && sweet_sched_thread_prefers_big(thread) && thread->bound_processor == PROCESSOR_NULL &&
+	    thread->sched_pri < BASEPRI_RTQUEUES &&
+	    bit_test(pset->perfcontrol_cpu_migration_bitmask, processor->cpu_id)) {
+		uint64_t idle_big = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
+		    pset->perfcontrol_cpu_preferred_bitmask;
+		if (idle_big != 0) {
+			os_atomic_inc(&sweet_avoid_moves, relaxed);
+			return true;
+		}
+		/* If an A76 can preempt lower-priority work, requeue this thread for big-core placement. */
+		uint64_t big_map = pset->perfcontrol_cpu_preferred_bitmask & pset->recommended_bitmask;
+		for (int cpu = lsb_first(big_map); cpu >= 0; cpu = lsb_next(big_map, cpu)) {
+			processor_t big = processor_array[cpu];
+			if ((big->state == PROCESSOR_RUNNING || big->state == PROCESSOR_DISPATCHING) &&
+			    big->current_pri < thread->sched_pri) {
+				os_atomic_inc(&sweet_avoid_moves, relaxed);
+				return true;
+			}
+		}
+		return false;
+	}
+	if (sweet_sched_qos && thread->bound_processor == PROCESSOR_NULL && thread->sched_pri < BASEPRI_RTQUEUES &&
+	    pset->perfcontrol_cpu_migration_bitmask != 0 &&
+	    (thread->th_sched_bucket == TH_BUCKET_SHARE_UT || thread->th_sched_bucket == TH_BUCKET_SHARE_BG)) {
+		if (bit_test(pset->perfcontrol_cpu_migration_bitmask, processor->cpu_id)) {
+			return false;
+		}
+		if (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & pset->perfcontrol_cpu_migration_bitmask) {
+			os_atomic_inc(&sweet_avoid_moves, relaxed);
+			return true;
+		}
+		return false;
+	}
+	if (thread->bound_processor != PROCESSOR_NULL || thread->sched_pri >= BASEPRI_RTQUEUES ||
+	    !bit_test(pset->perfcontrol_cpu_migration_bitmask, processor->cpu_id)) {
+		return false;
+	}
+	uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask &
+	    ~pset->perfcontrol_cpu_migration_bitmask;
+	if (idle == 0) {
+		return false;
+	}
+	os_atomic_inc(&sweet_avoid_moves, relaxed);
+	return true;
+}
+#endif
+
 const struct sched_dispatch_table sched_clutch_dispatch = {
 	.sched_name                                     = "clutch",
 	.init                                           = sched_clutch_init,
@@ -3219,8 +3314,13 @@ const struct sched_dispatch_table sched_clutch_dispatch = {
 	.processor_runq_count                           = sched_clutch_runq_count,
 	.processor_bound_count                          = sched_clutch_processor_bound_count,
 	.multiple_psets_enabled                         = TRUE,
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	.avoid_processor_enabled                        = TRUE,
+	.thread_avoid_processor                         = sweet_clutch_thread_avoid_processor,
+#else
 	.avoid_processor_enabled                        = FALSE,
 	.thread_avoid_processor                         = NULL,
+#endif
 	.update_thread_bucket                           = sched_clutch_update_thread_bucket,
 	.cpu_init_completed                             = NULL,
 	.thread_eligible_for_pset                       = NULL,

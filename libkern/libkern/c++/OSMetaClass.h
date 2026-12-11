@@ -162,6 +162,7 @@ class OSInterface
 
 #ifdef XNU_KERNEL_PRIVATE
 
+/* 2026-12-08: SWEET macOS back to macOS padded vtables (native macOS kexts from the 26B123 KDK, tools/kext-prelink.py) */
 #if !XNU_TARGET_OS_OSX
 #define APPLE_KEXT_VTABLE_PADDING   0
 #else /* !XNU_TARGET_OS_OSX */

@@ -265,6 +265,31 @@ work_interval_ctl(__unused proc_t p, struct work_interval_ctl_args *uap,
 
 		break;
 
+#if XNU_TARGET_OS_OSX && defined(ARM64_BOARD_CONFIG_SWEET)
+	case 6:
+		/*
+		 * 2026-12-08 (macOS 27 on SWEET): operation 6 of the 27.x kernels (iOS 24B119 kernelcache, work_interval_ctl
+		 * jump table): a 96-byte argument, copied in, handed to the performance controller with the caller's work
+		 * interval, and copied back with the controller's result at +8. With no controller installed (as here) the
+		 * call does nothing and returns 0. coreaudiod's realtime IO threads issue it every cycle
+		 * (os_workgroup start/update/finish); ENOTSUP from it ("Failed to start the workgroup") made the Core Audio
+		 * driver helper crash when IO stopped.
+		 */
+	{
+		uint8_t op6[0x60];
+		if (uap->arg == USER_ADDR_NULL || uap->work_interval_id == 0 || uap->len < sizeof(op6)) {
+			return EINVAL;
+		}
+		if ((error = copyin(uap->arg, op6, sizeof(op6)))) {
+			return error;
+		}
+		bzero(op6 + 8, sizeof(uint64_t));
+		if ((error = copyout(op6, uap->arg, sizeof(op6)))) {
+			return error;
+		}
+		break;
+	}
+#endif
 	default:
 		return ENOTSUP;
 	}

@@ -2636,6 +2636,16 @@ kern_stack_snapshot_internal(int stackshot_config_version, void *stackshot_confi
 		/* Emit a SOCD tracepoint that we have completed the stackshot */
 		SOCD_TRACE_XNU_END(STACKSHOT);
 		ml_set_interrupts_enabled(prev_interrupt_state);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		{
+			extern uint32_t sweet_ss_late, sweet_ss_refused, sweet_ss_pending;
+			if (sweet_ss_pending && prev_interrupt_state) {
+				sweet_ss_pending = 0;
+				printf("SWEET DBG: stackshot: cores 0x%x never took SIGPdebug, 0x%x refused it: stackshot given up\n",
+				    sweet_ss_late, sweet_ss_refused);
+			}
+		}
+#endif
 
 #if CONFIG_EXCLAVES
 		/* stackshot trap should only finish successfully or with no pending Exclave threads */

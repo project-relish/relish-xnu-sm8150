@@ -2363,6 +2363,11 @@ decmpfs_init(void)
 	decmpfs_ctx = vfs_context_create(vfs_context_kernel());
 
 	register_decmpfs_decompressor(CMP_Type1, &Type1Reg);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* No AppleFSCompressionTypeZlib kext: built-in zlib types 3/4 (bsd/kern/sweet_decmpfs_zlib.c). */
+	extern void sweet_decmpfs_zlib_init(void);
+	sweet_decmpfs_zlib_init();
+#endif
 
 	ktriage_register_subsystem_strings(KDBG_TRIAGE_SUBSYS_DECMPFS, &ktriage_decmpfs_subsystem_strings);
 

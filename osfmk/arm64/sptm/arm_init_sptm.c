@@ -1683,7 +1683,8 @@ arm_vm_prot_finalize(boot_args * args __unused)
 	 * KTRR support means we will be mucking with these pages and trying to
 	 * protect them; we cannot free the pages to the VM if we do this.
 	 */
-	if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC && segSizePRELINKTEXT) {
+	if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC && segSizePRELINKTEXT &&
+	    (segPRELINKTEXTB + segSizePRELINKTEXT) < segTEXTB) {
 		/* If new segments not present, PRELINK_TEXT is not dynamically sized, free DRAM between it and xnu TEXT */
 		ml_static_mfree(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT));
 	}
@@ -1962,7 +1963,8 @@ arm_vm_init(uint64_t memory_size_override, boot_args * args)
 	vm_set_page_size();
 
 	vm_kernel_base = segTEXTB;
-	vm_kernel_top = (vm_offset_t) &last_kernel_symbol;
+	/* Include sparse legacy prelink regions in the kernel image's top bound. */
+	vm_kernel_top = MAX((vm_offset_t)&last_kernel_symbol, end_kern);
 	vm_kext_base = segPRELINKTEXTB;
 	if (!segSizePLKTEXTEXEC && !segSizePLKDATACONST) {
 		vm_kext_top = vm_kext_base + segSizePRELINKTEXT;

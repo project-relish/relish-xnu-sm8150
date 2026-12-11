@@ -204,6 +204,15 @@
 
 #endif  /* ARM64_BOARD_CONFIG_T8132 */
 
+#ifdef ARM64_BOARD_CONFIG_SWEET
+#include <pexpert/arm64/SWEET.h>
+
+#define MAX_L2_CLINE                   6
+#define MAX_CPUS                       8
+#define MAX_CPU_CLUSTERS               1
+#define CORE_NCTRS                     8 /* KPC is not enabled for this target */
+#endif  /* ARM64_BOARD_CONFIG_SWEET */
+
 
 #ifdef ARM64_BOARD_CONFIG_T8142
 #include <pexpert/arm64/H17.h>

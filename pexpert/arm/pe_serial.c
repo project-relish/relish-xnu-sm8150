@@ -26,6 +26,7 @@
 #include <pexpert/arm/consistent_debug.h>
 #include <pexpert/arm64/board_config.h>
 #include <arm64/proc_reg.h>
+#include <arm64/sweet_early.h>
 #include <pexpert/arm/protos.h>
 #include <kern/sched_prim.h>
 #ifdef PL011_UART
@@ -121,6 +122,89 @@ register_serial_functions(struct pe_serial_functions *fns)
 	fns->next = gPESF;
 	gPESF = fns;
 }
+
+/* SWEET framebuffer console: use the ABL framebuffer as a write-only serial sink. */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+extern unsigned char iso_font[256 * 16];
+#define SWEET_FBCON_SCALE 2
+static volatile uint32_t *sweet_fbcon_base;
+static uint32_t sweet_fbcon_width, sweet_fbcon_height, sweet_fbcon_stride;
+static uint32_t sweet_fbcon_cols, sweet_fbcon_rows, sweet_fbcon_col, sweet_fbcon_row;
+static bool sweet_fbcon_probed;
+
+static void sweet_fbcon_clear_row(uint32_t row)
+{
+	for (uint32_t y = row * 16 * SWEET_FBCON_SCALE; y < (row + 1) * 16 * SWEET_FBCON_SCALE; y++) {
+		volatile uint32_t *line = sweet_fbcon_base + y * (sweet_fbcon_stride / 4);
+		for (uint32_t x = 0; x < sweet_fbcon_width; x++) line[x] = 0xff000000u;
+	}
+}
+
+static void sweet_fbcon_newline(void)
+{
+	sweet_fbcon_col = 0;
+	sweet_fbcon_row = (sweet_fbcon_row + 1) % sweet_fbcon_rows;
+	sweet_fbcon_clear_row(sweet_fbcon_row);
+	sweet_fbcon_clear_row((sweet_fbcon_row + 1) % sweet_fbcon_rows);
+}
+
+static void sweet_fbcon_init(void)
+{
+	sweet_fbcon_cols = sweet_fbcon_width / (8 * SWEET_FBCON_SCALE);
+	sweet_fbcon_rows = sweet_fbcon_height / (16 * SWEET_FBCON_SCALE);
+	sweet_fbcon_col = sweet_fbcon_row = 0;
+	for (uint32_t r = 0; r < sweet_fbcon_rows; r++) sweet_fbcon_clear_row(r);
+}
+
+static unsigned int sweet_fbcon_tx_ready(void) { return 1; }
+static unsigned int sweet_fbcon_rx_ready(void) { return 0; }
+static uint8_t sweet_fbcon_rx_data(void) { return 0; }
+
+static void sweet_fbcon_tx_data(uint8_t c)
+{
+	if (c == '\r') { sweet_fbcon_col = 0; return; }
+	if (c == '\n') { sweet_fbcon_newline(); return; }
+	if (sweet_fbcon_col >= sweet_fbcon_cols) sweet_fbcon_newline();
+	const unsigned char *glyph = iso_font + c * 16;
+	uint32_t x0 = sweet_fbcon_col * 8 * SWEET_FBCON_SCALE;
+	uint32_t y0 = sweet_fbcon_row * 16 * SWEET_FBCON_SCALE;
+	for (uint32_t gy = 0; gy < 16; gy++) for (uint32_t sy = 0; sy < SWEET_FBCON_SCALE; sy++) {
+		volatile uint32_t *line = sweet_fbcon_base + (y0 + gy * SWEET_FBCON_SCALE + sy) * (sweet_fbcon_stride / 4) + x0;
+		for (uint32_t gx = 0; gx < 8; gx++) {
+			uint32_t px = (glyph[gy] & (1u << gx)) ? 0xffffffffu : 0xff000000u;
+			for (uint32_t sx = 0; sx < SWEET_FBCON_SCALE; sx++) line[gx * SWEET_FBCON_SCALE + sx] = px;
+		}
+	}
+	sweet_fbcon_col++;
+}
+
+SECURITY_READ_ONLY_LATE(static struct pe_serial_functions) sweet_fbcon_serial_functions = {
+	.init = sweet_fbcon_init,
+	.transmit_ready = sweet_fbcon_tx_ready,
+	.transmit_data = sweet_fbcon_tx_data,
+	.receive_ready = sweet_fbcon_rx_ready,
+	.receive_data = sweet_fbcon_rx_data,
+	.device = SERIAL_SWEET_FBCON
+};
+
+static void sweet_fbcon_probe(void)
+{
+	if (sweet_fbcon_probed) return;
+	sweet_fbcon_probed = true;
+	DTEntry entry;
+	const uint64_t *reg;
+	const uint32_t *val;
+	unsigned int size;
+	if (SecureDTFindEntry("name", "sweet-fbcon", &entry) != kSuccess ||
+	    SecureDTGetProperty(entry, "reg", (void const **)&reg, &size) != kSuccess || size < 16) return;
+	if (SecureDTGetProperty(entry, "width", (void const **)&val, &size) == kSuccess) sweet_fbcon_width = *val;
+	if (SecureDTGetProperty(entry, "height", (void const **)&val, &size) == kSuccess) sweet_fbcon_height = *val;
+	if (SecureDTGetProperty(entry, "stride", (void const **)&val, &size) == kSuccess) sweet_fbcon_stride = *val;
+	if (!sweet_fbcon_width || !sweet_fbcon_height || sweet_fbcon_stride < sweet_fbcon_width * 4) return;
+	sweet_fbcon_base = (volatile uint32_t *)ml_io_map_wcomb(reg[0], reg[1]);
+	if (sweet_fbcon_base != NULL) register_serial_functions(&sweet_fbcon_serial_functions);
+}
+#endif /* ARM64_BOARD_CONFIG_SWEET */
 
 /**
  * Indicates whether or not a given device's irqs have been set up by calling
@@ -879,6 +963,11 @@ serial_init(void)
 
 	struct pe_serial_functions *fns = gPESF;
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_fbcon_probe();
+	fns = gPESF;
+#endif
+
 	/**
 	 * Even if the serial devices have already been initialized on cold boot,
 	 * when coming out of a sleep/wake, they'll need to be re-initialized. Since
@@ -911,6 +1000,21 @@ serial_init(void)
 	// Get the phandle of the serial device XNU has been configured to use.
 	uint32_t phandle;
 	if (!get_serial_device_phandle(&phandle)) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * SWEET has no UART, only the framebuffer console registered by sweet_fbcon_probe(). The ADT has no
+		 * /chosen serial-device, so without this the fbcon was never init()ed, serial_init() returned 0, and
+		 * kprintf/printf went nowhere: the screen showed only the SWEET EARLY markers and panics.
+		 */
+		if (sweet_fbcon_base != NULL) {
+			for (fns = gPESF; fns != NULL; fns = fns->next) {
+				serial_do_transmit = 1;
+				fns->init();
+			}
+			uart_initted = true;
+			return 1;
+		}
+#endif
 		// XNU has not been configured to use a serial device; return early.
 		return 0;
 	}

@@ -70,6 +70,9 @@
  *	Exported kernel calls.  See mach/mach_port.defs.
  */
 
+#if defined(__arm64__)
+#include <pexpert/arm64/board_config.h>
+#endif
 #include <mach/port.h>
 #include <mach/kern_return.h>
 #include <mach/notify.h>
@@ -2970,9 +2973,20 @@ mach_port_is_connection_for_service(
 		return KERN_INVALID_ARGUMENT;
 	}
 
+#if defined(SWEET)
+	/*
+	 * SWEET: no Sandbox kext registers the mach_msg filter callbacks, so service ports never get a
+	 * sandbox label (ipc_service_port.c allocates one only with callbacks) and there is nothing to
+	 * check. Upstream returns KERN_NOT_SUPPORTED here; iOS 26 libxpc then logs "Failed to verify
+	 * check-in connection port ... (kr=46)" and drops every check-in to a listener ("Bogus check-in
+	 * attempt"), so clients of containermanagerd etc. get XPC_INTERRUPTED_REPLY (container error 52).
+	 * Fall through: the label checks below answer KERN_SUCCESS with filter_policy_id 0.
+	 */
+#else
 	if (!mach_msg_filter_at_least(MACH_MSG_FILTER_CALLBACKS_VERSION_1)) {
 		return KERN_NOT_SUPPORTED;
 	}
+#endif
 
 	ret = ipc_port_translate_receive(space, service_port_name, &service_port);
 	if (ret) {

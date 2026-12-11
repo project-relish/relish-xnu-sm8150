@@ -32,6 +32,7 @@ extern "C" {
 };
 
 #include <kern/telemetry.h>
+#include <kern/debug.h>
 #include <libkern/c++/OSContainers.h>
 #include <libkern/c++/OSKext.h>
 #include <libkern/OSKextLib.h>
@@ -388,6 +389,16 @@ kext_get_vm_map(kmod_info_t *info)
 {
 	vm_map_t kext_map = NULL;
 	kc_format_t kcformat;
+	/* Keep this breadcrumb visible on early APFS/prelink boots.  A bad
+	 * _PrelinkKmodInfo value otherwise faults on the address-field load below,
+	 * before OSKext can print which bundle supplied it.
+	 */
+	kprintf("SWEET APFS TRACE: kext_get_vm_map info=%p\n", info);
+	if ((vm_offset_t)info < VM_MIN_KERNEL_ADDRESS) {
+		kprintf("SWEET APFS TRACE: invalid kmod_info pointer=%p\n", info);
+		return NULL;
+	}
+	kprintf("SWEET APFS TRACE: kmod_info address=%p\n", (void *)info->address);
 
 	if (PE_get_primary_kc_format(&kcformat) && kcformat == KCFormatFileset) {
 		/* Check if the kext is from the boot KC */

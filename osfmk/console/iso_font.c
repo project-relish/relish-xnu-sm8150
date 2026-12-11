@@ -305,5 +305,13 @@ unsigned char iso_font[256 * 16] = {
 
 #define ISO_CHAR_MIN    0x00
 #define ISO_CHAR_MAX    0xFF
-#define ISO_CHAR_WIDTH  8
-#define ISO_CHAR_HEIGHT 16
+#define ISO_FONT_HEIGHT 16      /* rows per glyph in iso_font[] */
+#if defined(ARM64_BOARD_CONFIG_SWEET) && !XNU_TARGET_OS_OSX
+/* 2026-12-07: 8x16 cells are unreadable on the 1440x3120 panel; draw every glyph 3x (24x48, 60x65 cells),
+ * the size of the SWEET early marks. vc_render_char scales; the rest of the console follows these sizes. */
+#define ISO_CHAR_SCALE  3
+#else
+#define ISO_CHAR_SCALE  1
+#endif
+#define ISO_CHAR_WIDTH  (8 * ISO_CHAR_SCALE)
+#define ISO_CHAR_HEIGHT (16 * ISO_CHAR_SCALE)

@@ -53,6 +53,16 @@ PE_init_kprintf_config(void)
 		disable_kprintf_output = false;
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_SWEET) /* 2026-12-08: macOS too */
+	/* On SWEET iOS, sweetquiet=0 explicitly requests the framebuffer console.
+	 * Let its kprintf diagnostics reach that console too; the default remains
+	 * quiet and does not enable kernel-print output. */
+	uint32_t sweet_quiet = 1;
+	if (PE_parse_boot_argn("sweetquiet", &sweet_quiet, sizeof(sweet_quiet)) && sweet_quiet == 0) {
+		disable_serial_output = false;
+		disable_kprintf_output = false;
+	}
+#endif
 }
 // Do this early, so other code can depend on whether kprintf is enabled.
 STARTUP(TUNABLES, STARTUP_RANK_LAST, PE_init_kprintf_config);
@@ -61,7 +71,12 @@ __startup_func
 static void
 PE_init_kprintf(void)
 {
-	if (serial_init()) {
+	bool force_video_console = false;
+#if defined(ARM64_BOARD_CONFIG_SWEET) /* 2026-12-08: macOS too */
+	uint32_t sweet_quiet = 1;
+	force_video_console = PE_parse_boot_argn("sweetquiet", &sweet_quiet, sizeof(sweet_quiet)) && sweet_quiet == 0;
+#endif
+	if (!force_video_console && serial_init()) {
 		PE_kputc = serial_putc_crlf;
 	} else {
 		/**
@@ -124,6 +139,24 @@ kprintf(const char *fmt, ...)
 			cpu_last_locked = cpu_number();
 		}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET) /* 2026-12-08: macOS too */
+		if (PE_kputc == console_write_unbuffered) {
+			/* 2026-12-07: -v sent kprintf to the video console one character at a time beside printf, and on
+			 * 8 CPUs the two interleaved letter by letter. kprintf runs with interrupts off, so it may not use
+			 * console_write either (that panics). kprintf text goes to the persistent log only; printf/IOLog
+			 * stay on screen. Read the kprintf traces with tools/sweet-log-pull.sh. */
+			extern void sweet_log_append(const char *c, int size);
+			extern int vsnprintf(char *, size_t, const char *, va_list);
+			char sweet_line[320];
+			va_list listp3;
+			va_copy(listp3, listp);
+			int n = vsnprintf(sweet_line, sizeof(sweet_line), fmt, listp3);
+			va_end(listp3);
+			if (n > 0) {
+				sweet_log_append(sweet_line, n < (int)sizeof(sweet_line) ? n : (int)sizeof(sweet_line) - 1);
+			}
+		} else
+#endif
 		_doprnt_log(fmt, &listp, PE_kputc, 16);
 
 		simple_unlock(&kprintf_lock);

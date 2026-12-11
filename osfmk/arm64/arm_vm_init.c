@@ -41,6 +41,7 @@
 #include <machine/atomic.h>
 #include <arm64/proc_reg.h>
 #include <arm64/lowglobals.h>
+#include <arm64/sweet_early.h>
 #include <arm/cpu_data_internal.h>
 #include <arm/misc_protos.h>
 #include <pexpert/arm64/boot.h>
@@ -1265,6 +1266,15 @@ arm_vm_auxkc_init(void)
 	return true;
 }
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+static bool
+sweet_apfs_prelink_pages(void)
+{
+	uint32_t on = 0;
+	return PE_parse_boot_argn("sweetapfstest", &on, sizeof(on)) && on == 1;
+}
+#endif
+
 void
 arm_vm_prot_init(__unused boot_args * args)
 {
@@ -1399,6 +1409,13 @@ arm_vm_prot_init(__unused boot_args * args)
 
 noAuxKC:
 	/* Map coalesced kext TEXT segment RWNX for now */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* 2026-12-07 sweetapfstest: page-granular so OSKext can make the APFS/corecrypto __TEXT_EXEC pages RX
+	 * (ml_static_protect cannot split a block mapping; the fetch abort was a level-2 block permission fault). */
+	if (sweet_apfs_prelink_pages()) {
+		arm_vm_page_granular_RWNX(segPRELINKTEXTB, segSizePRELINKTEXT, 0);
+	} else
+#endif
 	arm_vm_page_granular_RWNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK); // Refined in OSKext::readPrelinkedExtensions
 
 	/* Map coalesced kext DATA_CONST segment RWNX (could be empty) */
@@ -1411,7 +1428,11 @@ noAuxKC:
 	 * otherwise we no longer expect any space between the coalesced kext read only segments and xnu rosegments
 	 */
 	if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC) {
-		if (segSizePRELINKTEXT) {
+		/* Legacy kernels put PRELINK_TEXT below XNU __TEXT, leaving a free
+		 * gap. The SWEET APFS layout puts it above the native kernel; do not
+		 * subtract these addresses or attempt to map/free a wrapped range. */
+		if (segSizePRELINKTEXT &&
+		    (segPRELINKTEXTB + segSizePRELINKTEXT) < segTEXTB) {
 			arm_vm_page_granular_RWNX(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT),
 			    ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT);
 		}
@@ -1675,12 +1696,18 @@ arm_vm_prot_finalize(boot_args * args __unused)
 	 * KTRR support means we will be mucking with these pages and trying to
 	 * protect them; we cannot free the pages to the VM if we do this.
 	 */
-	if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC && segSizePRELINKTEXT) {
+	if (!segSizePLKDATACONST && !segSizePLKTEXTEXEC && segSizePRELINKTEXT &&
+	    (segPRELINKTEXTB + segSizePRELINKTEXT) < segTEXTB) {
 		/* If new segments not present, PRELINK_TEXT is not dynamically sized, free DRAM between it and xnu TEXT */
 		ml_static_mfree(segPRELINKTEXTB + segSizePRELINKTEXT, segTEXTB - (segPRELINKTEXTB + segSizePRELINKTEXT));
 	}
 
 	/* tighten permissions on kext read only data and code */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* sweetapfstest: kext __DATA and __TEXT_EXEC share the sparse legacy __PRELINK_TEXT; keep RWNX plus
+	 * OSKext's per-segment RX instead of making the whole window read-only and non-executable. */
+	if (!sweet_apfs_prelink_pages())
+#endif
 	arm_vm_page_granular_RNX(segPRELINKTEXTB, segSizePRELINKTEXT, ARM64_GRANULE_ALLOW_BLOCK);
 	arm_vm_page_granular_RNX(segPLKDATACONSTB, segSizePLKDATACONST, ARM64_GRANULE_ALLOW_BLOCK);
 
@@ -1807,6 +1834,36 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool 
 #define ARM64_PHYSMAP_SLIDE_RANGE (1ULL << 30) // 1 GB
 #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
 
+#if defined(SWEET)
+#define SWEET_EARLY_FB_VA (VM_MIN_KERNEL_ADDRESS + ARM_TT_L2_SIZE)
+
+static void
+sweet_early_map_final(void)
+{
+	const vm_map_address_t va = SWEET_EARLY_FB_VA;
+	assert(va + ARM_TT_L2_SIZE <= gVirtBase);
+	/*
+	 * xnu-8796 had already given VM_MIN_KERNEL_ADDRESS's L1 slot an L2 table by now; xnu-12377 only
+	 * fills it later (init_ptpages over VM_MIN..VM_MAX_KERNEL_ADDRESS, which skips slots already set),
+	 * so the slot can still be empty here (first iOS 26 boot: assertion below). Give it its table now.
+	 */
+	/* Not static (read-only) memory: this L1 slot covers the kernel VM range, whose L2 entries pmap
+	 * writes later, exactly as the VM_MIN..VM_MAX_KERNEL_ADDRESS init_ptpages call does (FALSE). */
+	init_ptpages(cpu_tte, va & ~ARM_TT_L1_OFFMASK, va + ARM_TT_L2_SIZE, FALSE,
+	    ARM_DYNAMIC_TABLE_XN | ARM_TTE_TABLE_AP(ARM_TTE_TABLE_AP_USER_NA));
+	tt_entry_t l1 = cpu_tte[L1_TABLE_T1_INDEX(va, TCR_EL1_BOOT)];
+	assert((l1 & (ARM_TTE_VALID | ARM_TTE_TYPE_MASK)) == (ARM_TTE_VALID | ARM_TTE_TYPE_TABLE));
+	tt_entry_t *l2 = (tt_entry_t *)phystokv(l1 & ARM_TTE_TABLE_MASK);
+	tt_entry_t *slot = &l2[(va & ARM_TT_L2_INDEX_MASK) >> ARM_TT_L2_SHIFT];
+	assert(*slot == ARM_TTE_EMPTY);
+	*slot = 0x9c000000ULL | ARM_TTE_VALID | ARM_TTE_TYPE_BLOCK |
+	    ARM_TTE_BLOCK_SH(SH_OUTER_MEMORY) |
+	    ARM_TTE_BLOCK_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) |
+	    ARM_TTE_BLOCK_AF | ARM_TTE_BLOCK_PNX | ARM_TTE_BLOCK_NX;
+	__asm__ volatile("dsb ishst" ::: "memory");
+}
+#endif
+
 void
 arm_vm_init(uint64_t memory_size, boot_args * args)
 {
@@ -1884,7 +1941,18 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 #if defined(ARM_LARGE_MEMORY)
 	/* For large memory systems with no PPL such as virtual machines */
 	static_memory_end = phystokv(args->topOfKernelData);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET (macOS 27 on the OnePlus 7 Pro): ARM_LARGE_MEMORY without PPL. arm_vm_physmap_init (non-PPL) maps with
+	 * ARM64_GRANULE_ALLOW_BLOCK, which moves each region's VA up to a twig so its offset matches the PA's; on a VM the
+	 * offsets already agree, here they do not, and the remainder of memory ended past physmap_end (assertion at
+	 * arm_vm_init.c:1643). Leave the same worst-case room as the !ARM_LARGE_MEMORY case; physmap_base sits at least one
+	 * L1 entry below VM_MIN_KERNEL_ADDRESS, far more than PTOV_TABLE_SIZE twigs.
+	 */
+	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
+#else
 	physmap_end = physmap_base + real_phys_size;
+#endif
 #else
 	static_memory_end = physmap_base + mem_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE); // worst possible case for block alignment
 	physmap_end = physmap_base + real_phys_size + (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE);
@@ -2075,7 +2143,14 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	}
 
 	(void) PE_parse_boot_argn("use_contiguous_hint", &use_contiguous_hint, sizeof(use_contiguous_hint));
-	assert(segSizePRELINKTEXT < 0x03000000); /* 23355738 */
+	/*
+	 * SWEET's opt-in 24B119 APFS probe preserves the fileset VA spacing while
+	 * prelinking APFS/corecrypto into a sparse legacy __PRELINK_TEXT window.
+	 * The populated pages are only a few MiB, but the reserved span is about
+	 * 52 MiB. Keep the legacy sanity check while allowing that explicitly
+	 * bounded window (the payload builder independently caps its bytes).
+	 */
+	assert(segSizePRELINKTEXT < 0x04000000);
 
 	/* if one of the new segments is present, the other one better be as well */
 	if (segSizePLKDATACONST || segSizePLKTEXTEXEC) {
@@ -2090,7 +2165,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	vm_set_page_size();
 
 	vm_kernel_base = segTEXTB;
-	vm_kernel_top = (vm_offset_t) &last_kernel_symbol;
+	/* Include sparse legacy prelink regions in the kernel image's top bound. */
+	vm_kernel_top = MAX((vm_offset_t)&last_kernel_symbol, end_kern);
 	vm_kext_base = segPRELINKTEXTB;
 	if (!segSizePLKTEXTEXEC && !segSizePLKDATACONST) {
 		vm_kext_top = vm_kext_base + segSizePRELINKTEXT;
@@ -2161,18 +2237,29 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 	kasan_init();
 #endif /* KASAN */
 
+#if defined(SWEET)
+	/* Install the persistent alias while phystokv() still uses bootstrap tables. */
+	sweet_early_map_final();
+#endif
 	arm_vm_physmap_init(args);
 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
 
+#if XNU_MONITOR
 	ml_enable_monitor();
+#endif
 
+#if defined(SWEET)
+	sweet_early_relocate(SWEET_EARLY_FB_VA);
+#endif
 	set_mmu_ttb(invalid_ttep & TTBR_BADDR_MASK);
 
 	flush_mmu_tlb();
+	sweet_early_mark(10, "TTBR0 off; TLB flushed");
 	kva_active = TRUE;
 	// global table pointers may need to be different due to physical aperture remapping
 	cpu_tte = (tt_entry_t*)(phystokv(cpu_ttep));
 	invalid_tte = (tt_entry_t*)(phystokv(invalid_ttep));
+	sweet_early_mark(11, "physmap table pointers rebound");
 
 	// From here on out, we're off the bootstrap translation tables.
 
@@ -2265,7 +2352,9 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
     }
 #endif
 #endif
+	sweet_early_mark(12, "calling pmap_bootstrap");
 	pmap_bootstrap(dynamic_memory_begin);
+	sweet_early_mark(13, "pmap_bootstrap done");
 
 	disable_preemption();
 
@@ -2316,6 +2405,7 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
 		va_l1 = va_l2_end;
 		cpu_l1_tte++;
 	}
+	sweet_early_mark(14, "early I/O page tables ready");
 
 #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
 	/*

@@ -848,6 +848,12 @@ vm_compressor_set_size(void)
 	if (compressor_pool_size > VM_COMPRESSOR_MAX_POOL_SIZE) {
 		compressor_pool_size = VM_COMPRESSOR_MAX_POOL_SIZE;
 	}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* 2026-12-08: SWEET macOS has iOS's small kernel VA: the compressor pool as on iOS (the memory size) */
+	if (compressor_pool_size > max_mem) {
+		compressor_pool_size = max_mem;
+	}
+#endif
 	if (max_mem <= (8ULL * 1024ULL * 1024ULL * 1024ULL)) {
 		compressor_pool_multiplier = 1;
 	} else if (max_mem <= (32ULL * 1024ULL * 1024ULL * 1024ULL)) {
@@ -944,6 +950,23 @@ vm_compressor_set_size(void)
 		tmp_slot_ptr.s_cseg = c_segments_limit;
 		/* Panic on internal configs*/
 		assertf((tmp_slot_ptr.s_cseg == c_segments_limit), "vm_compressor_init: freezer reserve overflowed s_cseg field in c_slot_mapping with c_segno: %d", c_segments_limit);
+	}
+#endif
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * 2026-12-08: SWEET macOS has iOS's small kernel VA (about 108 GB). Whatever raised the segment count above (macOS's
+	 * swap/freezer reserve), the compressor's VA stays as on iOS: segments for the memory size at most (v4 panicked
+	 * claiming it, "failing for claim compressor").
+	 */
+	{
+		uint64_t cap = (uint64_t)max_mem / (uint64_t)c_seg_allocsize;
+		if (cap > 0 && c_segments_limit > cap) {
+			c_segments_limit = (uint32_t)cap;
+			c_segments_nearing_limit = (uint32_t)(((uint64_t)c_segments_limit * 98ULL) / 100ULL);
+#if CONFIG_FREEZE
+			c_segments_incore_limit = c_segments_limit;
+#endif
+		}
 	}
 #endif
 	/*

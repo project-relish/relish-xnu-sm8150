@@ -284,6 +284,32 @@ cs_invalid_page(addr64_t vaddr, boolean_t *cs_killed)
 		retval = 1;
 		proc_csflags_update(p, flags);
 	} else {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * 0263: SWEET does not enforce code signing (no Image4 trust, AMFI
+		 * built in). A page that fails its hash still maps, as on Apple's
+		 * non-enforcing path, but the process keeps CS_VALID: csops()
+		 * entitlement queries (CS_OPS_ENTITLEMENTS_BLOB / _DER_) return
+		 * EINVAL for a process without CS_VALID, so securityd saw no
+		 * application-identifier / keychain-access-groups and refused every
+		 * keychain call (-34018; Minecraft aborts in KeychainItemWrapper).
+		 * The first 32 such pages per boot are logged here.
+		 */
+		static uint32_t sweet_cs_kept;
+		if ((flags & CS_VALID) && !(flags & CS_HARD)) {
+			proc_csflags_update(p, flags);
+			proc_unlock(p);
+			if (sweet_cs_kept++ < 32) {
+				printf("CODE SIGNING: cs_invalid_page(0x%llx): p=%d[%s] status 0x%x, "
+				    "allowing page, SWEET keeps VALID\n",
+				    vaddr, proc_getpid(p), p->p_comm, (unsigned int)flags);
+			}
+			if (cs_killed) {
+				*cs_killed = FALSE;
+			}
+			return 0;
+		}
+#endif
 		if (flags & CS_VALID) {
 			flags &= ~CS_VALID;
 			cs_procs_invalidated++;

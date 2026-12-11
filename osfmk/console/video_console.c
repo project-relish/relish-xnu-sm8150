@@ -437,8 +437,18 @@ gc_enable( boolean_t enable )
 
 		VCPUTC_LOCK_UNLOCK();
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/* 2026-11-23: a muted console (macOS always, iOS unless sweetquiet=0) draws nothing, so it does not wipe the
+		 * panel either: the boot menu's boot picture stays until the GUI draws. A panic still draws its text. */
+		extern int sweet_console_quiet_early(void);
+		if (!sweet_console_quiet_early()) {
+			gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
+			gc_ops.show_cursor(gc_x, gc_y);
+		}
+#else
 		gc_ops.clear_screen(gc_x, gc_y, 0, vinfo.v_rows, 2);
 		gc_ops.show_cursor(gc_x, gc_y);
+#endif
 
 		gc_ops.enable(TRUE);
 		gc_enabled           = TRUE;
@@ -1387,27 +1397,26 @@ vc_render_char(unsigned char ch, unsigned char *renderptr, short newdepth)
 	int line;
 
 	current.charptr = renderptr;
-	theChar = iso_font + (ch * ISO_CHAR_HEIGHT);
+	theChar = iso_font + (ch * ISO_FONT_HEIGHT);
 
 	for (line = 0; line < ISO_CHAR_HEIGHT; line++) {
-		unsigned char mask = 1;
-		do {
+		unsigned char bits = theChar[line / ISO_CHAR_SCALE];
+		for (int col = 0; col < ISO_CHAR_WIDTH; col++) {
+			unsigned char mask = (unsigned char)(1u << (col / ISO_CHAR_SCALE));
 			switch (newdepth) {
 			case 8:
-				*current.charptr++ = (*theChar & mask) ? 0xFF : 0;
+				*current.charptr++ = (bits & mask) ? 0xFF : 0;
 				break;
 			case 16:
-				*current.shortptr++ = (*theChar & mask) ? 0xFFFF : 0;
+				*current.shortptr++ = (bits & mask) ? 0xFFFF : 0;
 				break;
 
 			case 30:
 			case 32:
-				*current.longptr++ = (*theChar & mask) ? 0xFFFFFFFF : 0;
+				*current.longptr++ = (bits & mask) ? 0xFFFFFFFF : 0;
 				break;
 			}
-			mask <<= 1;
-		} while (mask); /* while the single bit drops to the right */
-		theChar++;
+		}
 	}
 }
 
@@ -1571,7 +1580,7 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
 		for (i = 0; i < ISO_CHAR_HEIGHT; i++) {         /* No attrs ? FLY ! */
 			uint32_t *store = where;
 			int x;
-			for (x = 0; x < 8; x++) {
+			for (x = 0; x < ISO_CHAR_WIDTH; x++) {
 				uint32_t val = *theChar++;
 				if (theCharPrevious == NULL || val != *theCharPrevious++) {
 					val = (vc_color_back & ~val) | (vc_color_fore & val);
@@ -1587,7 +1596,7 @@ vc_paint_char_32(unsigned int xx, unsigned int yy, unsigned char ch, int attrs,
 		for (i = 0; i < ISO_CHAR_HEIGHT; i++) { /* a little slower */
 			uint32_t *store = where, lastpixel = 0;
 			int x;
-			for (x = 0; x < 8; x++) {
+			for (x = 0; x < ISO_CHAR_WIDTH; x++) {
 				uint32_t val = *theChar++, save = val;
 				if (attrs & ATTR_BOLD) { /* bold support */
 					if (lastpixel && !save) {
@@ -1709,7 +1718,7 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
 
 	where = (uint32_t*)(vinfo.v_baseaddr +
 	    (yy * ISO_CHAR_HEIGHT * vinfo.v_rowbytes) +
-	    (xx /** ISO_CHAR_WIDTH*/ * vinfo.v_depth));
+	    (xx * ISO_CHAR_SCALE /** ISO_CHAR_WIDTH*/ * vinfo.v_depth));
 	for (line = 0; line < ISO_CHAR_HEIGHT; line++) {
 		switch (vinfo.v_depth) {
 		case 8:
@@ -1722,7 +1731,7 @@ vc_reverse_cursor(unsigned int xx, unsigned int yy)
 			}
 			break;
 		case 32:
-			for (col = 0; col < 8; col++) {
+			for (col = 0; col < ISO_CHAR_WIDTH; col++) {
 				where[col] = ~where[col];
 			}
 			break;
@@ -3048,6 +3057,13 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
 	}
 #endif
 	}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* 2026-11-23: put the boot picture back after any change this made to the screen (osfmk/console/sweet_bootpic.c) */
+	{
+		extern void sweet_bootpic_draw(uintptr_t base, uint32_t rowbytes, uint32_t width, uint32_t height);
+		sweet_bootpic_draw((uintptr_t)vinfo.v_baseaddr, vinfo.v_rowbytes, vinfo.v_width, vinfo.v_height);
+	}
+#endif
 }
 
 void vcattach(void); /* XXX gcc 4 warning cleanup */

@@ -579,6 +579,22 @@ trust_cache_runtime_init(void)
 	allow_legacy_caches = true;
 #endif
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * 0015 for xnu-12377: SWEET has no AppleImage4/AMFI kexts. Keep a NULL runtime: no trust cache can
+	 * be loaded or matched (the xnu_* backends below and load_static_trust_cache check for it).
+	 */
+	/* 2026-12-10 (Claude): in source what kexts/patches.txt did as a kernel patch at a fixed address (which moved
+	 * with the next build): the SWEET AMFI stand-in exposes TrustCache interface version 0, so it takes this path too. */
+	if (img4if == NULL || amfi == NULL || amfi->TrustCache.version < 2) {
+		trust_cache_rt = NULL;
+		trust_cache_mut_rt = NULL;
+		lck_rw_init(&trust_cache_rt_lock, &trust_cache_lck_grp, 0);
+		printf("SWEET: trust caches unavailable (Image4/AMFI not installed)\n");
+		return;
+	}
+#endif
+
 	/* Image4 interface needs to be available */
 	if (img4if == NULL) {
 		panic("image4 interface not available");
@@ -616,6 +632,11 @@ xnu_load_trust_cache(
 	const uint8_t *img4_manifest, const size_t img4_manifest_len,
 	const uint8_t *img4_aux_manifest, const size_t img4_aux_manifest_len)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (trust_cache_rt == NULL) {
+		return KERN_NOT_SUPPORTED;
+	}
+#endif
 	kern_return_t ret = KERN_DENIED;
 
 	/* Ignore the auxiliary manifest until we add support for it */
@@ -678,6 +699,11 @@ static kern_return_t
 xnu_load_legacy_trust_cache(
 	__unused const uint8_t *module_data, __unused const size_t module_size)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (trust_cache_rt == NULL) {
+		return KERN_NOT_SUPPORTED;
+	}
+#endif
 #if XNU_HAS_LEGACY_TRUST_CACHE_LOADING
 	kern_return_t ret = KERN_DENIED;
 
@@ -734,6 +760,11 @@ xnu_query_trust_cache(
 	const uint8_t cdhash[kTCEntryHashSize],
 	TrustCacheQueryToken_t *query_token)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (trust_cache_rt == NULL) {
+		return KERN_NOT_FOUND;
+	}
+#endif
 	kern_return_t ret = KERN_NOT_FOUND;
 
 	/* Validate the query type preemptively */
@@ -771,6 +802,11 @@ static kern_return_t
 xnu_check_trust_cache_runtime_for_uuid(
 	const uint8_t check_uuid[kUUIDSize])
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (trust_cache_rt == NULL) {
+		return KERN_NOT_FOUND;
+	}
+#endif
 	kern_return_t ret = KERN_DENIED;
 
 	/* Lock the runtime as shared */
@@ -1313,6 +1349,11 @@ static_trust_cache_capabilities(
 	*num_static_trust_caches_ret = 0;
 	*capabilities0_ret = kTCCapabilityNone;
 	*capabilities1_ret = kTCCapabilityNone;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (trust_cache_rt == NULL) {
+		return KERN_NOT_SUPPORTED;
+	}
+#endif
 
 	/* Ensure static trust caches have been initialized */
 	if (trust_cache_static_init == false) {

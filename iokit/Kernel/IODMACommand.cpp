@@ -48,7 +48,17 @@
 #include "IOKitKernelInternal.h"
 
 #define MAPTYPE(type)           ((UInt) (type) & kTypeMask)
+#if defined(ARM64_BOARD_CONFIG_SWEET) && XNU_TARGET_OS_OSX
+/*
+ * 2026-12-08 (macOS 27 on hotdogg): I/O is not cache coherent on this SoC (no __ARM_COHERENT_IO__; Linux's sm8150
+ * USB node has no dma-coherent), while the macOS kexts from the KDK (USB, SCSI) were written for Apple silicon,
+ * where it is, and map as kMapped/kBypassed. Every DMA mapping gets the non-coherent treatment: a clean before the
+ * device reads (prepare) and a clean+invalidate after it wrote (complete).
+ */
+#define IS_NONCOHERENT(type)    (true)
+#else
 #define IS_NONCOHERENT(type)    (MAPTYPE(type) == kNonCoherent)
+#endif
 
 enum{
 	kWalkSyncIn       = 0x01,// bounce -> md

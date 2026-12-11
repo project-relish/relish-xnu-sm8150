@@ -8922,12 +8922,25 @@ kev_post_msg_internal(struct kev_msg *event_msg, int wait)
 		total_size += event_msg->dv[i].data_length;
 	}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET (2026-11-16): iOS 27's IO80211 reads a 540-byte association record from the
+	 * APPLE80211_M_ASSOC_DONE payload (status at +532, "status given" at +536). A message larger
+	 * than one mbuf goes in a cluster, up to MCLBYTES.
+	 */
+	if (total_size > MCLBYTES) {
+		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
+		return EMSGSIZE;
+	}
+	m = total_size > MLEN ? m_getcl(wait, MT_DATA, 0) : m_get(wait, MT_DATA);
+#else
 	if (total_size > MLEN) {
 		os_atomic_inc(&kevtstat.kes_toobig, relaxed);
 		return EMSGSIZE;
 	}
 
 	m = m_get(wait, MT_DATA);
+#endif
 	if (m == 0) {
 		os_atomic_inc(&kevtstat.kes_nomem, relaxed);
 		return ENOMEM;

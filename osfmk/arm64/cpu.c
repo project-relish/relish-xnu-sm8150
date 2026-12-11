@@ -965,6 +965,20 @@ cpu_start(int cpu)
 #endif
 #endif /* CONFIG_SPTM */
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		{
+			/* The reset path reads these through physical addresses with caches off (iOS 16 port):
+			 * clean them to PoC by VA, including on coherent builds. */
+			extern uint8_t bootstrap_pagetables[BOOTSTRAP_TABLE_SIZE];
+			CleanPoC_DcacheRegion_Force((vm_offset_t)CpuDataEntries, sizeof(CpuDataEntries));
+			CleanPoC_DcacheRegion_Force((vm_offset_t)cpu_data_ptr, sizeof(cpu_data_t));
+			CleanPoC_DcacheRegion_Force((vm_offset_t)&ResetHandlerData, sizeof(ResetHandlerData));
+			CleanPoC_DcacheRegion_Force((vm_offset_t)BootArgs, sizeof(*BootArgs));
+			CleanPoC_DcacheRegion_Force((vm_offset_t)&cpu_ttep, sizeof(cpu_ttep));
+			CleanPoC_DcacheRegion_Force((vm_offset_t)bootstrap_pagetables, BOOTSTRAP_TABLE_SIZE);
+			__builtin_arm_dsb(DSB_SY);
+		}
+#endif
 		PE_cpu_start_internal(cpu_data_ptr->cpu_id, (vm_offset_t)NULL, (vm_offset_t)NULL);
 
 	}
@@ -1011,6 +1025,15 @@ cpu_timebase_init(boolean_t from_boot)
 	cdp->cpu_decrementer = 0x7FFFFFFFUL;
 	cdp->cpu_timebase = timebase_offset;
 	cdp->cpu_base_timebase = rtclock_base_abstime;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	{
+		/* the vector's clock-trap shortcut (locore.s) adds no base: only while there is none */
+		extern int sweet_fast_abstime;
+		if (rtclock_base_abstime != 0) {
+			sweet_fast_abstime = 0;
+		}
+	}
+#endif
 }
 
 int
@@ -1309,5 +1332,19 @@ sleep_token_buffer_init(void)
 		/* Map the page into the kernel space */
 		sleepTokenBuffer = ml_io_map(((vm_offset_t const *)prop)[0], ((vm_size_t const *)prop)[1]);
 	}
+}
+#endif
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/* Bring-up observer (SweetCPU): the self-SGI clears SIGPdisabled after IRQs unmask on that CPU. */
+boolean_t sweet_cpu_signal_is_enabled(unsigned int cpu);
+boolean_t
+sweet_cpu_signal_is_enabled(unsigned int cpu)
+{
+	if (cpu >= MAX_CPUS) {
+		return FALSE;
+	}
+	cpu_data_t *cdp = CpuDataEntries[cpu].cpu_data_vaddr;
+	return cdp != NULL && !(os_atomic_load(&cdp->cpu_signal, acquire) & SIGPdisabled);
 }
 #endif

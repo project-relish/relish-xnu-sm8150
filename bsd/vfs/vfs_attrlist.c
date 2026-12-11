@@ -40,6 +40,11 @@
 #include <sys/syslog.h>
 #include <sys/vnode_internal.h>
 #include <sys/mount_internal.h>
+#if defined(ARM64_BOARD_CONFIG_SWEET) && CONFIG_PROTECT
+extern uint32_t sweet_cp_emul_visflags(mount_t);   /* bsd/sweet_hfs/core/hfs_cprotect.c */
+#else
+#define sweet_cp_emul_visflags(mp) 0u
+#endif
 #include <sys/proc_internal.h>
 #include <sys/file_internal.h>
 #include <sys/kauth.h>
@@ -1581,7 +1586,7 @@ getvolattrlist(vfs_context_t ctx, vnode_t vp, struct attrlist *alp,
 		ab.actual.volattr |= ATTR_VOL_NAME;
 	}
 	if (alp->volattr & ATTR_VOL_MOUNTFLAGS) {
-		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag);
+		ATTR_PACK_CAST(&ab, uint32_t, mnt->mnt_flag | sweet_cp_emul_visflags(mnt));
 		ab.actual.volattr |= ATTR_VOL_MOUNTFLAGS;
 	}
 	if (alp->volattr & ATTR_VOL_MOUNTEDDEVICE) {

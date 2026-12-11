@@ -251,6 +251,12 @@
 /* D-Cache. */
 #define MMU_CLINE   6
 
+#elif defined (SWEET)
+
+/* Qualcomm Kryo 470 (Cortex-A76/A55): 64-byte L1 instruction/data lines. */
+#define MMU_I_CLINE 6
+#define MMU_CLINE   6
+
 #else
 #error processor not supported
 #endif

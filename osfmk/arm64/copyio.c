@@ -559,7 +559,20 @@ copyinstr(const user_addr_t user_addr, char *kernel_addr, vm_size_t nbytes, vm_s
 		return ENAMETOOLONG;
 	}
 
-	result = copy_validate(map, user_addr, (uintptr_t)kernel_addr, nbytes, COPYIO_IN);
+	copyio_flags_t sflags = COPYIO_IN;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * 2026-12-07: bsd_init's APFS root read-write update (sweet_apfs_root_rw) passes kernel mount args; APFS
+	 * copyinstr()s their fspec, which copyinstr refuses kernel-to-kernel (EFAULT). Allow it for that thread only.
+	 */
+	{
+		extern thread_t sweet_copyio_k2k_thread;
+		if (sweet_copyio_k2k_thread != NULL && sweet_copyio_k2k_thread == current_thread()) {
+			sflags |= COPYIO_ALLOW_KERNEL_TO_KERNEL;
+		}
+	}
+#endif
+	result = copy_validate(map, user_addr, (uintptr_t)kernel_addr, nbytes, sflags);
 	if (__improbable(result)) {
 		return result;
 	}

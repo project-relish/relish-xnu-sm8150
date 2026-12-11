@@ -41,6 +41,7 @@
 #include <vm/vm_map.h>
 #include <console/video_console.h>
 #include <console/serial_protos.h>
+#include <pexpert/pexpert.h>
 #include <kern/startup.h>
 #include <kern/thread.h>
 #include <kern/cpu_data.h>
@@ -112,6 +113,9 @@ static struct {
 
 extern int serial_getc(void);
 extern void serial_putc_options(char, bool);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+extern int sweet_console_muted;
+#endif
 
 #if DEBUG || DEVELOPMENT
 TUNABLE(bool, allow_printf_from_interrupts_disabled_context, "nointr_consio", false);
@@ -192,6 +196,17 @@ console_io_allowed(void)
 void
 console_init(void)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET) && XNU_TARGET_OS_OSX
+	/* The macOS panel belongs to the GUI; no kernel console text over it, unless boot-arg sweetquiet=0 asks for the
+	 * console (2026-12-08: first hotdogg macOS boots, as the iOS test images). */
+	{
+		uint32_t quiet = 1;
+		(void)PE_parse_boot_argn("sweetquiet", &quiet, sizeof(quiet));
+		if (quiet != 0) {
+			sweet_console_muted = 1;
+		}
+	}
+#endif
 	if (console_ring.len != 0) {
 		return;
 	}
@@ -252,6 +267,13 @@ static inline void
 _cnputc(char c, bool poll)
 {
 	bool in_debugger = (kernel_debugger_entry_count > 0);
+
+#if defined(ARM64_BOARD_CONFIG_SWEET) && XNU_TARGET_OS_OSX
+	/* Also covers PE_kputc / console_write_unbuffered, which bypass _cnputs. */
+	if (sweet_console_muted && !panic_active() && !console_is_serial()) {
+		return;
+	}
+#endif
 	const uint32_t idx = get_cons_ops_index();
 
 	poll = poll || in_debugger;
@@ -275,9 +297,60 @@ _cnputc(char c, bool poll)
  *             waiting for an interrupt when the hardware device isn't ready
  * @param size The number of characters to print to the console.
  */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+extern void sweet_log_append(const char *c, int size);  /* bsd/dev/sweet_ufs.c */
+/* Set by AppleCLCD when macOS first presents or when iOS requests
+ * sweetfb_noconsole=1. Console text remains logged; panic output draws again. */
+int sweet_console_muted;
+/*
+ * 2026-11-23: whether the panel console is muted, decided as early as needed: the video console is switched on (and
+ * would wipe the panel) from PE_init_platform in arm_init, before console_init runs. Same rule as console_init:
+ * macOS always, iOS unless boot-arg sweetquiet=0. Sets the flag too.
+ */
+int
+sweet_console_quiet_early(void)
+{
+#if 0 /* 2026-12-08: macOS too follows sweetquiet=0 (was XNU_TARGET_OS_OSX: always muted) */
+	sweet_console_muted = 1;
+#else
+	uint32_t quiet = 1;
+	(void)PE_parse_boot_argn("sweetquiet", &quiet, sizeof(quiet));
+	if (quiet != 0) {
+		sweet_console_muted = 1;
+	}
+#endif
+	return sweet_console_muted;
+}
+/*
+ * Set by AppleCLCD while the display pipes scale (2026-11-17 hardware scaling): called once at the first console output
+ * of a panic, to put the pipes back on the 1:1 buffer the console draws into. Register writes only.
+ */
+void (*sweet_console_panic_hook)(void);
+#endif
+
 static inline void
 _cnputs(char *c, int size, bool poll)
 {
+	extern int disableConsoleOutput;
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_log_append(c, size);
+	{
+		extern int sweet_early_panic_drawn;     /* osfmk/arm64/sweet_early.c: the early panic screen owns the panel */
+		if (sweet_early_panic_drawn) {
+			return;
+		}
+	}
+	if (sweet_console_panic_hook != NULL && panic_active()) {
+		void (*hook)(void) = sweet_console_panic_hook;
+		sweet_console_panic_hook = NULL;
+		hook();
+	}
+	if (sweet_console_muted && !panic_active() && !console_is_serial()) {
+		return;
+	}
+#endif
+
 	if (disableConsoleOutput) {
 		return;
 	}
@@ -523,7 +596,25 @@ console_resume()
 void
 console_write(char *str, int size)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET) /* 2026-12-08: macOS too (APFS root) */
+	{
+		/* 2026-12-07: frozen by the APFS root diagnostic (osfmk/arm64/sweet_kstack.c): only its thread draws */
+		extern thread_t volatile sweet_console_owner;
+		thread_t owner = sweet_console_owner;
+		if (owner != NULL && owner != current_thread() && !panic_active()) {
+			sweet_log_append(str, size);
+			return;
+		}
+	}
+#endif
 	if (disableConsoleOutput) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * 2026-11-26: the video console turns console output off once the GUI boots, and printf text then stopped
+		 * here, before _cnputs: the persistent log (sweet_log_append) ended ~3 KB into every boot. Keep it.
+		 */
+		sweet_log_append(str, size);
+#endif
 		return;
 	}
 
@@ -548,6 +639,9 @@ console_write(char *str, int size)
 		_cnputs(str, size, true);
 		return;
 	} else if (__improbable(!console_io_allowed())) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		sweet_log_append(str, size);    /* as above */
+#endif
 		return;
 	}
 
@@ -609,6 +703,9 @@ void
 console_write_unbuffered(char c)
 {
 	if (disableConsoleOutput) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		sweet_log_append(&c, 1);        /* as in console_write */
+#endif
 		return;
 	}
 

@@ -1236,9 +1236,12 @@ SYSCTL_INT(_vm, OID_AUTO, shared_region_persistence, CTLFLAG_RW | CTLFLAG_LOCKED
  * ENOMEM	shared region is empty
  * EFAULT	bad address for "start_address"
  */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+extern void sweet_abp_dyld_hook(void *p, uint64_t cache_start);        /* cell1 (redfin 1061): bsd/dev/sweet_abp.c */
+#endif
 int
 shared_region_check_np(
-	__unused struct proc                    *p,
+	struct proc                             *p,
 	struct shared_region_check_np_args      *uap,
 	__unused int                            *retvalp)
 {
@@ -1320,6 +1323,12 @@ shared_region_check_np(
 				error = copyout(&start_address,
 				    (user_addr_t) uap->start_address,
 				    sizeof(start_address));
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+				if (error == 0) {
+					/* cell1 (redfin 1061): ABM fake boot in CommCenter (sweetabp & 2) */
+					sweet_abp_dyld_hook(p, start_address);
+				}
+#endif
 				if (error != 0) {
 					SHARED_REGION_TRACE_ERROR(
 						("shared_region: %p [%d(%s)] "
@@ -2275,6 +2284,25 @@ shared_region_map_and_slide_2_np(
 	uint32_t max_slide = shared_files[0].sf_slide;
 	uint32_t random_val;
 	uint32_t slide_amount;
+
+#if defined(__arm64__)
+	/*
+	 * Darwin 26 caches fill almost all of this kernel's arm64 shared region and still name a 512 MiB maxSlide;
+	 * a slide past the room above their highest mapping fails the map. Keep the slid mappings inside the region.
+	 */
+	if (max_slide != 0) {
+		mach_vm_address_t highest = 0, end;
+		for (unsigned int n = 0; n < mappings_count; ++n) {
+			if (!os_add_overflow(mappings[n].sms_address, mappings[n].sms_size, &end) && end > highest) {
+				highest = end;
+			}
+		}
+		const mach_vm_address_t limit = SHARED_REGION_BASE_ARM64 + SHARED_REGION_SIZE_ARM64;
+		if (highest > SHARED_REGION_BASE_ARM64 && highest <= limit && limit - highest < max_slide) {
+			max_slide = (uint32_t)(limit - highest);
+		}
+	}
+#endif /* __arm64__ */
 
 	if (max_slide != 0) {
 		read_random(&random_val, sizeof random_val);

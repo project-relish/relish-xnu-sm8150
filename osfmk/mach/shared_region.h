@@ -88,7 +88,15 @@
 /* ARM64_TODO: move to higher memory */
 #endif
 #define SHARED_REGION_BASE_ARM64                0x180000000ULL
+/*
+ * SWEET: iOS 27.2's arm64e cache (iPhone15,2 24B119) spans 0x190254000 bytes from 0x180000000, more than the
+ * 6 GiB region: its mappings failed and dyld had "no dyld cache" (launchd: libSystem not loaded). 8 GiB.
+ */
+#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(SWEET)
+#define SHARED_REGION_SIZE_ARM64                0x200000000ULL
+#else
 #define SHARED_REGION_SIZE_ARM64                0x180000000ULL
+#endif
 #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
 #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
 #define SHARED_REGION_NESTING_MIN_ARM64         ?

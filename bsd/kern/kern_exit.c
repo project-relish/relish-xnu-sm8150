@@ -1657,6 +1657,30 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, 
 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
 	}
 #endif
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET: daemons that exit(non-zero) leave no trace on the console (launchd jobs write to /dev/null).
+	 * Log the first 400 such exits; signals are reported by sweet_crash_log instead.
+	 */
+	{
+		static int sweet_exit_logged;
+		const char *sweet_nm = p->p_name[0] ? p->p_name : p->p_comm;
+		/* containermanagerd(_system): every exit, even status 0 (clients see XPC_INTERRUPTED_REPLY). */
+		bool watched = strncmp(p->p_comm, "containermanage", 15) == 0;
+		bool killed = WIFSIGNALED(rv) && WTERMSIG(rv) == SIGKILL;   /* jetsam / launchd kills: no CRASH line */
+		if ((watched || killed || (rv != 0 && !WIFSIGNALED(rv))) && sweet_exit_logged < 400) {
+			sweet_exit_logged++;
+			if (WIFSIGNALED(rv)) {
+				printf("EXIT %s[%d] signal %d reason ns %u code 0x%llx\n", sweet_nm, proc_getpid(p), WTERMSIG(rv),
+				    exit_reason != OS_REASON_NULL ? exit_reason->osr_namespace : 0,
+				    exit_reason != OS_REASON_NULL ? exit_reason->osr_code : 0);
+			} else {
+				printf("EXIT %s[%d] status %d%s\n", sweet_nm, proc_getpid(p),
+				    WEXITSTATUS(rv), exit_reason != OS_REASON_NULL ? " (with reason)" : "");
+			}
+		}
+	}
+#endif
 
 	/*
 	 * If a thread in this task has already
@@ -2007,6 +2031,13 @@ proc_handle_critical_exit(proc_t p, int rv)
 
 	proc_crash_coredump(p);
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	{
+		/* SWEET: get the console ring (launchd's last words, CRASH lines) onto the disk before the panic. */
+		extern void sweet_log_sync(uint32_t ms);
+		sweet_log_sync(3000);
+	}
+#endif
 	sync(p, (void *)NULL, (int *)NULL);
 	const uint64_t panic_options_mask = DEBUGGER_OPTION_INITPROC_PANIC | DEBUGGER_OPTION_USERSPACE_INITIATED_PANIC;
 
@@ -2037,6 +2068,20 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 	task_t task = proc_task(p);
 
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* SWEET: launchd's crash report (registers, backtrace, heap text) before the initproc panic below. */
+	if (p == initproc && p == current_proc() && WIFSIGNALED(rv)) {
+		extern void sweet_crash_log(const char *, int, int, uint64_t, uint64_t);
+		sweet_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
+		    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
+		if (PROC_HAS_EXITREASON(p)) {
+			char *desc = exit_reason_get_string_desc(p->p_exit_reason);
+			printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
+			    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+			    desc != NULL ? desc : "(none)");
+		}
+	}
+#endif
 	if (p->p_crash_behavior != 0 || p == initproc) {
 		proc_handle_critical_exit(p, rv);
 	}
@@ -2084,6 +2129,20 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
 		subcode = ut->uu_subcode;
 		etype = ut->uu_exception;
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		if (p == current_proc()) {
+			extern void sweet_crash_log(const char *, int, int, uint64_t, uint64_t);
+			sweet_crash_log(p->p_comm, proc_getpid(p), WTERMSIG(rv),
+			    ((uint64_t)ut->uu_exception << 32) | (uint32_t)ut->uu_code, ut->uu_subcode);
+			/* abort_with_payload messages (_objc_fatal, os_crash_fmt, ...) */
+			if (PROC_HAS_EXITREASON(p)) {
+				char *desc = exit_reason_get_string_desc(p->p_exit_reason);
+				printf("CRASH %s reason ns %u code 0x%llx: %s\n", p->p_comm,
+				    p->p_exit_reason->osr_namespace, p->p_exit_reason->osr_code,
+				    desc != NULL ? desc : "(none)");
+			}
+		}
+#endif
 		/* Defualt to EXC_CRASH if the exception is not an EXC_RESOURCE or EXC_GUARD */
 		if (etype != EXC_RESOURCE && etype != EXC_GUARD) {
 			etype = EXC_CRASH;

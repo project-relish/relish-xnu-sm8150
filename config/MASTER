@@ -112,6 +112,7 @@ options		CONFIG_WORKLOOP_DEBUG	# <config_workloop_debug>
 #	4.4 filesystems
 #
 options		MOCKFS		# Boot from an executable	# <mockfs>
+options		SWEET_HFS	# Built-in Apple OSS HFS (SWEET)	# <sweet_hfs>
 options		FIFO		# fifo support			# <fifo>
 options		FDESC		# fdesc_fs support		# <fdesc>
 options		DEVFS		# devfs support			# <devfs>
@@ -319,14 +320,18 @@ options   CONFIG_EMBEDDED			# <config_embedded>
 
 # Compile XNU with SPTM support. This option should be used mutually exclusively
 # with the config_pmap_ppl option
-options   CONFIG_SPTM				# <config_sptm>
+# SWEET has no Apple SPTM firmware/monitor implementation.
+# options CONFIG_SPTM is intentionally disabled for this port.
 
 
 # Enable support for commmunication with exclaves. Requires SPTM support.
 options		CONFIG_EXCLAVES			# <config_exclaves>
 
 # Compile XNU with PPL support.
-options   CONFIG_PMAP_PPL			# <config_pmap_ppl>
+# SWEET has no Apple PPL implementation.
+# options CONFIG_PMAP_PPL is intentionally disabled for this port.
+
+options   CONFIG_APPLE_AMCC			# <apple_amcc>
 
 options   NOS_ARM_ASM			# <nos_arm_asm>
 options   NOS_ARM_PMAP			# <nos_arm_pmap>

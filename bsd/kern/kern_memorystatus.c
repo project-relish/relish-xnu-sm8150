@@ -5146,6 +5146,34 @@ memorystatus_on_ledger_footprint_exceeded(boolean_t warning, boolean_t memlimit_
 	}
 #endif /* VM_PRESSURE_EVENTS */
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET (0142): WebKit's processes outgrow the limits jetsam gives them here (Safari wifi30:
+	 * com.apple.WebKit.GPU started 9 times, killed with reason 7 = per-process limit, before it
+	 * drew a page tile): every IOSurface is wired memory mapped into the task (SweetSurface), so
+	 * its 1125 x 1905 tiles count in full. For com.apple.WebKit.* the limit goes up to 2 GB,
+	 * not fatal, instead of a kill. Boot-arg sweetwkmem=0 keeps the stock behaviour.
+	 */
+	if (memlimit_is_fatal) {
+		static int wkmem = -1;
+		if (wkmem < 0) {
+			int v = 1;
+			PE_parse_boot_argn("sweetwkmem", &v, sizeof(v));
+			wkmem = v;
+		}
+		char name[MAXCOMLEN + 1] = "";
+		proc_selfname(name, sizeof(name));
+		if (wkmem && strncmp(name, "com.apple.WebKit", 16) == 0) {
+			memorystatus_memlimit_properties_t raised = { 2048, 0, 2048, 0 };
+			int err = memorystatus_set_memlimit_properties(proc_getpid(p), &raised);
+			printf("SWEET MEM: %s[%d] over its limit: raised to 2048 MB, not fatal (%d)\n", name, proc_getpid(p), err);
+			if (err == 0) {
+				return;
+			}
+		}
+	}
+#endif
+
 	if (memlimit_is_fatal) {
 		/*
 		 * If this process has no high watermark or has a fatal task limit, then we have been invoked because the task

@@ -6,3 +6,54 @@ iokit/Kernel/IOPMrootDomain.cpp    					optional iokitcpp
 # SMP
 iokit/Kernel/arm/AppleARMSMP.cpp    					optional iokitcpp
 
+# SWEET device-tree platform (empty translation unit on other boards)
+iokit/Kernel/arm/SweetPlatformExpert.cpp                         optional iokitcpp
+
+iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
+iokit/Kernel/arm/SweetAudio.cpp                                  optional iokitcpp
+iokit/Kernel/arm/SweetVibrator.cpp                               optional iokitcpp
+iokit/Kernel/arm/AHSFirmwareReadyNotifier.cpp                    optional iokitcpp
+iokit/Kernel/arm/SweetIPAppender.cpp                             optional iokitcpp
+iokit/Kernel/arm/SweetM2Scaler.cpp                               optional iokitcpp
+iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+iokit/Kernel/arm/SweetACM.cpp                                    optional iokitcpp
+iokit/Kernel/arm/SweetABP.cpp                                    optional iokitcpp
+iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+iokit/Kernel/arm/SweetCamera.cpp                                 optional iokitcpp
+iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+iokit/Kernel/arm/SweetMedia.cpp                                  optional iokitcpp
+iokit/Kernel/arm/SweetAPFSTest.cpp                              optional iokitcpp
+iokit/Kernel/arm/SweetAPFSStandins.cpp                          optional iokitcpp
+iokit/Kernel/arm/SweetAPFSImportStubs.cpp                       optional iokitcpp
+iokit/Kernel/arm/SweetKextStubs.cpp                             optional iokitcpp
+iokit/Kernel/arm/SweetUSBStandins.cpp                           optional iokitcpp
+# IOStorageFamily-331, built into SWEET so a real IOMedia and block device can
+# expose the APFS test partition while the BSD HFS+ root stays unchanged.
+iokit/IOStorageFamily/IOStorage.cpp                               optional iokitcpp
+iokit/IOStorageFamily/IOMedia.cpp                                 optional iokitcpp
+iokit/IOStorageFamily/IOBlockStorageDevice.cpp                    optional iokitcpp
+iokit/IOStorageFamily/IOBlockStorageDriver.cpp                    optional iokitcpp
+iokit/IOStorageFamily/IOPartitionScheme.cpp                       optional iokitcpp
+iokit/IOStorageFamily/IOGUIDPartitionScheme.cpp                   optional iokitcpp
+iokit/IOStorageFamily/IOFDiskPartitionScheme.cpp                  optional iokitcpp
+iokit/IOStorageFamily/IOApplePartitionScheme.cpp                   optional iokitcpp
+iokit/IOStorageFamily/IOAppleLabelScheme.cpp                      optional iokitcpp
+iokit/IOStorageFamily/IOFilterScheme.cpp                           optional iokitcpp
+iokit/IOStorageFamily/IOMediaBSDClient.cpp                         optional iokitcpp
+iokit/IOStorageFamily/IORequest.cpp                                optional iokitcpp
+iokit/IOStorageFamily/IORequestsPool.cpp                           optional iokitcpp
+iokit/Kernel/arm/SweetBluetooth.cpp                              optional iokitcpp
+iokit/Kernel/arm/SweetAccelerator.cpp                            optional iokitcpp
+iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+iokit/Kernel/arm/SweetAMFI.cpp                                   optional iokitcpp
+iokit/Kernel/arm/SweetBacklight.cpp                              optional iokitcpp
+iokit/Kernel/arm/RedwoodWLAN.cpp                                 optional iokitcpp
+iokit/Kernel/arm/MiniIONetworkStack.cpp                          optional iokitcpp
+iokit/Kernel/arm/RedwoodGPU.cpp                                  optional iokitcpp
+iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+iokit/Kernel/arm/hid/SweetHIDSystem.cpp                          optional iokitcpp
+iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp

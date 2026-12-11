@@ -167,7 +167,8 @@ ZONE_DEFINE_TYPE(percpu_u64_zone, "percpu.64", uint64_t,
 #define ZONE_MAX_CHUNK_ALLOC_NUM        (10)
 #endif /* ZSECURITY_CONFIG(SAD_FENG_SHUI) */
 
-#if   XNU_PLATFORM_MacOSX
+/* 2026-12-08: SWEET macOS has iOS's small kernel VA (zone VA 128 GB does not fit): iOS's sizes */
+#if   XNU_PLATFORM_MacOSX && !defined(ARM64_BOARD_CONFIG_SWEET)
 #define ZONE_MAP_MAX            (32ULL << 30)
 #define ZONE_MAP_VA_SIZE        (128ULL << 30)
 #else

@@ -91,6 +91,18 @@ ml_grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype, cpu_subtype_t ex
 				return 10;
 			case CPU_SUBTYPE_ARM64_ALL:
 				return 9;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			/*
+			 * SWEET runs the iOS 26 userland, which is arm64e only, on Cortex-A76/A55 (no FEAT_PAuth).
+			 * Its PAC instructions were lowered offline (research/ios26/tools/lower-*.py) but the Mach-O
+			 * subtype stays arm64e so dyld keeps using dyld_shared_cache_arm64e. Run such slices as
+			 * plain arm64: this kernel has no ptrauth_calls, so no keys, no JOP and no per-team shared
+			 * regions (kern_exec picks shared-region subtype 0). Graded below real arm64 slices so a
+			 * fat binary still prefers those.
+			 */
+			case CPU_SUBTYPE_ARM64E:
+				return 8;
+#endif
 			}
 			break;
 

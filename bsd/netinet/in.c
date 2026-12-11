@@ -1136,6 +1136,25 @@ in_control(struct socket *so, u_long cmd, caddr_t __sized_by(IOCPARM_LEN(cmd)) d
 	/* In case it's NULL, make sure it came from the kernel */
 	VERIFY(so != NULL || p == kernproc);
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/* SWEET: which process sets IPv4 addresses on which interface. */
+	if ((cmd == SIOCAIFADDR || cmd == SIOCDIFADDR) && ifp != NULL) {
+		static int sweet_in_logged;
+		if (sweet_in_logged++ < 100) {
+			/*
+			 * Through struct ifreq (32 bytes): SIOCDIFADDR carries only that, and reading it as the 64-byte
+			 * in_aliasreq tripped -fbounds-safety (panic "Bounds safety trap" in in_control, 2026-11-14, the first
+			 * time configd configured en0). The address is at +16 in both, sin_addr at +20.
+			 */
+			const uint8_t *a = (const uint8_t *)&((struct sockaddr_in *)(void *)&((struct ifreq *)(void *)data)->ifr_addr)->sin_addr;
+			char pname[20];
+			proc_name(proc_pid(p), pname, sizeof(pname));
+			printf("SWEET NET: %s %s %s %u.%u.%u.%u\n", pname, if_name(ifp),
+			    cmd == SIOCAIFADDR ? "add address" : "delete address", a[0], a[1], a[2], a[3]);
+		}
+	}
+#endif
+
 	/*
 	 * ioctls which don't require ifp, but require socket.
 	 */

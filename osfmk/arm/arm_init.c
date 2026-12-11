@@ -58,6 +58,7 @@
 #include <pexpert/arm/consistent_debug.h>
 #include <pexpert/device_tree.h>
 #include <arm64/proc_reg.h>
+#include <arm64/sweet_early.h>
 #include <arm/pmap.h>
 #include <arm/caches_internal.h>
 #include <arm/cpu_internal.h>
@@ -356,6 +357,8 @@ arm_init(
 	DTEntry chosen = NULL;
 	unsigned int dt_entry_size = 0;
 
+	sweet_early_enable_from_cmdline(args->CommandLine);
+	sweet_early_mark(1, "arm_init entered (MMU on)");
 	arm_slide_rebase_and_sign_image();
 
 	arm_static_if_init(args);
@@ -376,6 +379,7 @@ arm_init(
 #endif /* defined(HAS_APPLE_PAC) */
 
 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+	sweet_early_mark(2, "PE_init_platform done");
 
 #if __arm64__
 	configure_timer_apple_regs();
@@ -459,6 +463,7 @@ arm_init(
 #endif
 
 	ml_parse_cpu_topology();
+	sweet_early_mark(3, "ml_parse_cpu_topology done");
 
 
 	boot_cpu_id = ml_get_boot_cpu_number();
@@ -490,11 +495,13 @@ arm_init(
 	 */
 	thread->machine.preemption_count = 0;
 	cpu_bootstrap();
+	sweet_early_mark(4, "cpu_bootstrap done");
 
 	rtclock_early_init();
 
 	kernel_debug_string_early("kernel_startup_bootstrap");
 	kernel_startup_bootstrap();
+	sweet_early_mark(5, "kernel_startup_bootstrap done");
 
 	/*
 	 * Initialize the timer callout world
@@ -502,6 +509,7 @@ arm_init(
 	timer_call_init();
 
 	cpu_init();
+	sweet_early_mark(6, "cpu_init done");
 
 	processor_bootstrap();
 
@@ -569,7 +577,9 @@ arm_init(
 	gDramSize = *dram_size;
 	pmap_first_pnum = (ppnum_t)atop(gDramBase);
 
+	sweet_early_mark(7, "entering arm_vm_init");
 	arm_vm_init(xmaxmem, args);
+	sweet_early_mark(15, "arm_vm_init returned");
 
 	if (debug_boot_arg) {
 		patch_low_glo();
@@ -582,9 +592,17 @@ arm_init(
 	PE_consistent_debug_inherit();
 
 	/* Setup debugging output. */
+	sweet_early_mark(16, "calling serial_init");
 	const unsigned int serial_exists = serial_init();
+	sweet_early_mark(19, "serial_init returned");
 	kernel_startup_initialize_upto(STARTUP_SUB_KPRINTF);
 	kprintf("kprintf initialized\n");
+	sweet_early_mark(20, "kprintf startup complete");
+	uint32_t sweet_quiet = 1;
+	const bool sweet_video_console = PE_parse_boot_argn("sweetquiet", &sweet_quiet, sizeof(sweet_quiet)) && sweet_quiet == 0;
+	if (serial_exists && !sweet_video_console) {
+		sweet_early_disable();
+	}
 
 	serialmode = 0;
 	if (PE_parse_boot_argn("serial", &serialmode, sizeof(serialmode))) {
@@ -617,6 +635,7 @@ arm_init(
 	if (kern_feature_override(KF_SERIAL_OVRD)) {
 		serialmode = 0;
 	}
+	sweet_early_mark(21, "serial mode configured");
 
 	/* Start serial if requested and a serial device was enumerated in serial_init(). */
 	if ((serialmode & SERIALMODE_OUTPUT) && serial_exists) {
@@ -624,10 +643,13 @@ arm_init(
 		(void)switch_to_serial_console(); /* Switch into serial mode from video console */
 		disableConsoleOutput = FALSE;     /* Allow printfs to happen */
 	}
+	sweet_early_mark(22, "creating console");
 	PE_create_console();
+	sweet_early_mark(23, "PE_create_console returned");
 
 	/* setup console output */
 	PE_init_printf(FALSE);
+	sweet_early_mark(24, "PE_init_printf returned");
 
 #if __arm64__
 #if DEBUG
@@ -636,8 +658,10 @@ arm_init(
 #endif
 
 	cpu_machine_idle_init(TRUE);
+	sweet_early_mark(25, "cpu_machine_idle_init returned");
 
 	PE_init_platform(TRUE, &BootCpuData);
+	sweet_early_mark(26, "PE_init_platform(TRUE) returned");
 
 	/* Initialize the debug infrastructure system-wide and on the local core. */
 	pe_arm_debug_init_early(&BootCpuData);

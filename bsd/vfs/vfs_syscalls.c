@@ -81,6 +81,11 @@
 #include <sys/stat.h>
 #include <sys/vnode_internal.h>
 #include <sys/mount_internal.h>
+#if defined(ARM64_BOARD_CONFIG_SWEET) && CONFIG_PROTECT
+extern uint32_t sweet_cp_emul_visflags(mount_t);   /* bsd/sweet_hfs/core/hfs_cprotect.c */
+#else
+#define sweet_cp_emul_visflags(mp) 0u
+#endif
 #include <sys/proc_internal.h>
 #include <sys/kauth.h>
 #include <sys/uio_internal.h>
@@ -3830,7 +3835,7 @@ vfs_get_statfs64(struct mount *mp, struct statfs64 *sfs)
 	sfs->f_fsid = vsfs->f_fsid;
 	sfs->f_owner = vsfs->f_owner;
 	sfs->f_type = mp->mnt_vtable->vfc_typenum;
-	sfs->f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+	sfs->f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | sweet_cp_emul_visflags(mp);
 	sfs->f_fssubtype = vsfs->f_fssubtype;
 	sfs->f_flags_ext = vfs_getextflags(mp);
 	vfs_getfstypename(mp, sfs->f_fstypename, MFSTYPENAMELEN);
@@ -8008,6 +8013,59 @@ fchflags(__unused proc_t p, struct fchflags_args *uap, __unused int32_t *retval)
 }
 
 /*
+ * Change flags of a file given a path name relative to a directory
+ * descriptor; flag takes the AT_* lookup flags of fchmodat(2).
+ */
+/* ARGSUSED */
+int
+fchflagsat(__unused proc_t p, struct fchflagsat_args *uap, __unused int32_t *retval)
+{
+	vnode_t vp;
+	vfs_context_t ctx = vfs_context_current();
+	int error, follow;
+	struct nameidata nd;
+	uint32_t wantparent = 0;
+
+	if (uap->flag & ~(AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY | AT_RESOLVE_BENEATH | AT_UNIQUE)) {
+		return EINVAL;
+	}
+
+#if CONFIG_FILE_LEASES
+	wantparent = WANTPARENT;
+#endif
+
+	AUDIT_ARG(fd, uap->fd);
+	AUDIT_ARG(fflags, uap->flags);
+	follow = (uap->flag & (AT_SYMLINK_NOFOLLOW | AT_SYMLINK_NOFOLLOW_ANY)) ? NOFOLLOW : FOLLOW;
+	NDINIT(&nd, LOOKUP, OP_SETATTR, follow | AUDITVNPATH1 | wantparent,
+	    UIO_USERSPACE, uap->path, ctx);
+	if (uap->flag & AT_SYMLINK_NOFOLLOW_ANY) {
+		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
+	}
+	if (uap->flag & AT_RESOLVE_BENEATH) {
+		nd.ni_flag |= NAMEI_RESOLVE_BENEATH;
+	}
+	if (uap->flag & AT_UNIQUE) {
+		nd.ni_flag |= NAMEI_UNIQUE;
+	}
+	error = nameiat(&nd, uap->fd);
+	if (error) {
+		return error;
+	}
+	vp = nd.ni_vp;
+
+#if CONFIG_FILE_LEASES
+	vnode_breakdirlease(nd.ni_dvp, false, O_WRONLY);
+	vnode_put(nd.ni_dvp);
+#endif
+
+	nameidone(&nd);
+
+	/* we don't vnode_put() here because chflags1 does internally */
+	return chflags1(vp, uap->flags, ctx);
+}
+
+/*
  * Serialize chmod/chown operations to prevent race conditions.
  * Returns 0 on success, or error from msleep if interrupted.
  */
@@ -8837,27 +8895,59 @@ truncate(proc_t p, struct truncate_args *uap, __unused int32_t *retval)
  * Truncate a file given a file descriptor.
  */
 /* ARGSUSED */
+static int ftruncate_internal(proc_t p, int fd, off_t length, guardid_t *puguard,
+    int32_t *retval);
+
 int
 ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
+{
+	return ftruncate_internal(p, uap->fd, uap->length, NULL, retval);
+}
+
+/*
+ * guarded_ftruncate_np(int fd, const guardid_t *guard, off_t length):
+ * ftruncate(2) of a guarded descriptor; the guard must match.
+ */
+int
+guarded_ftruncate_np(proc_t p, struct guarded_ftruncate_np_args *uap, int32_t *retval)
+{
+	guardid_t uguard;
+	int error;
+
+	AUDIT_ARG(fd, uap->fd);
+
+	if ((error = copyin(uap->guard, &uguard, sizeof(uguard))) != 0) {
+		return error;
+	}
+	return ftruncate_internal(p, uap->fd, uap->length, &uguard, retval);
+}
+
+static int
+ftruncate_internal(proc_t p, int fd, off_t length, guardid_t *puguard, int32_t *retval)
 {
 	vnode_t vp = NULLVP;
 	struct fileproc *fp;
 	bool need_vnode_put = false;
 	int error;
 
-	AUDIT_ARG(fd, uap->fd);
+	AUDIT_ARG(fd, fd);
 
-	if ((error = truncate_validate_common(p, uap->length))) {
+	if ((error = truncate_validate_common(p, length))) {
 		return error;
 	}
 
-	if ((error = fp_lookup(p, uap->fd, &fp, 0))) {
+	if (puguard) {
+		error = fp_lookup_guarded(p, fd, *puguard, &fp, 0);
+	} else {
+		error = fp_lookup(p, fd, &fp, 0);
+	}
+	if (error) {
 		return error;
 	}
 
 	switch (FILEGLOB_DTYPE(fp->fp_glob)) {
 	case DTYPE_PSXSHM:
-		error = pshm_truncate(p, fp, uap->fd, uap->length, retval);
+		error = pshm_truncate(p, fp, fd, length, retval);
 		goto out;
 	case DTYPE_VNODE:
 		break;
@@ -8893,7 +8983,7 @@ ftruncate(proc_t p, struct ftruncate_args *uap, int32_t *retval)
 
 	AUDIT_ARG(vnpath, vp, ARG_VNODE1);
 
-	error = truncate_internal(vp, uap->length, fp->fp_glob->fg_cred,
+	error = truncate_internal(vp, length, fp->fp_glob->fg_cred,
 	    vfs_context_current(), false);
 	if (!error) {
 		fp->fp_glob->fg_flag |= FWASWRITTEN;
@@ -8904,7 +8994,7 @@ out:
 		vnode_put(vp);
 	}
 
-	file_drop(uap->fd);
+	file_drop(fd);
 	return error;
 }
 
@@ -10350,6 +10440,66 @@ rename(__unused proc_t p, struct rename_args *uap, __unused int32_t *retval)
 	           AT_FDCWD, uap->to, UIO_USERSPACE, 0);
 }
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * RENAME_SWAP on a filesystem without it (SWEET HFS: hfs_vnop_renamex supports only VFS_RENAME_EXCL and returns
+ * ENOTSUP). iOS 27's PosterFoundation (pf_nukeDirectoryAtURL "swap failed") and PosterKit (PRUpdatingService
+ * "relocation failed") swap directories with renamex_np(RENAME_SWAP) - APFS has it - so wallpaper extensions
+ * could never publish anything (Settings > Wallpaper spins). Done here as three exclusive renames through a
+ * temporary name next to @to:  to -> tmp, from -> to, tmp -> from,  undone step by step if one fails. Not
+ * atomic (a crash in between leaves the tmp name), which nothing here relies on. Boot-arg sweetswap=0: ENOTSUP.
+ */
+static int
+sweet_rename_swap(vfs_context_t ctx, int fromfd, user_addr_t from, int tofd, user_addr_t to, u_int flags)
+{
+	uint32_t on = 1;
+	(void)PE_parse_boot_argn("sweetswap", &on, sizeof(on));
+	if (!on) {
+		return ENOTSUP;
+	}
+	static volatile SInt32 seq;
+	char *buf = kalloc_data(3 * MAXPATHLEN, Z_WAITOK | Z_ZERO);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	char *f = buf, *t = buf + MAXPATHLEN, *tmp = buf + 2 * MAXPATHLEN;
+	size_t n;
+	int error = copyinstr(from, f, MAXPATHLEN, &n);
+	if (error == 0) {
+		error = copyinstr(to, t, MAXPATHLEN, &n);
+	}
+	if (error == 0) {
+		size_t tl = strlen(t);
+		while (tl > 1 && t[tl - 1] == '/') {    /* "dir/" -> "dir" */
+			t[--tl] = 0;
+		}
+		if (snprintf(tmp, MAXPATHLEN, "%s.sweetswap-%d-%u", t, proc_selfpid(), (unsigned)OSIncrementAtomic(&seq)) >=
+		    MAXPATHLEN) {
+			error = ENAMETOOLONG;
+		}
+	}
+	u_int ex = flags | RENAME_EXCL;
+	if (error == 0) {
+		error = renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t), tofd, CAST_USER_ADDR_T(tmp), UIO_SYSSPACE, ex);
+	}
+	if (error == 0) {
+		error = renameat_internal(ctx, fromfd, CAST_USER_ADDR_T(f), tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
+		if (error != 0) {
+			(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp), tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
+		} else {
+			error = renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp), fromfd, CAST_USER_ADDR_T(f), UIO_SYSSPACE,
+			    ex);
+			if (error != 0) {
+				(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(t), fromfd, CAST_USER_ADDR_T(f), UIO_SYSSPACE, ex);
+				(void)renameat_internal(ctx, tofd, CAST_USER_ADDR_T(tmp), tofd, CAST_USER_ADDR_T(t), UIO_SYSSPACE, ex);
+			}
+		}
+	}
+	kfree_data(buf, 3 * MAXPATHLEN);
+	return error;
+}
+#endif
+
 int
 renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t *retval)
 {
@@ -10361,8 +10511,15 @@ renameatx_np(__unused proc_t p, struct renameatx_np_args *uap, __unused int32_t 
 		return EINVAL;
 	}
 
-	return renameat_internal(vfs_context_current(), uap->fromfd, uap->from,
-	           uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
+	int error = renameat_internal(vfs_context_current(), uap->fromfd, uap->from,
+	    uap->tofd, uap->to, UIO_USERSPACE, uap->flags);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (error == ENOTSUP && (uap->flags & RENAME_SWAP)) {
+		error = sweet_rename_swap(vfs_context_current(), uap->fromfd, uap->from, uap->tofd, uap->to,
+		    uap->flags & ~RENAME_SWAP);
+	}
+#endif
+	return error;
 }
 
 int
@@ -10497,6 +10654,79 @@ out:
 
 	return error;
 }
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * SWEET: make a directory from kernel code (kernel context, absolute path), owner/mode as given.
+ * EEXIST counts as success. Used by bsd_init to create what the iOS data volume normally provides.
+ */
+int sweet_mkdir_path(const char *path, uid_t uid, gid_t gid, mode_t mode);
+
+int
+sweet_mkdir_path(const char *path, uid_t uid, gid_t gid, mode_t mode)
+{
+	struct vnode_attr va;
+
+	VATTR_INIT(&va);
+	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
+	VATTR_SET(&va, va_uid, uid);
+	VATTR_SET(&va, va_gid, gid);
+	int error = mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
+	return error == EEXIST ? 0 : error;
+}
+
+/*
+ * SWEET: create a file from kernel code with the given contents, owner and mode, only if it does not exist
+ * (EEXIST is returned untouched, the file is left alone). Used by bsd_init for first-boot preferences.
+ */
+int sweet_create_file_path(const char *path, const void *data, size_t len, uid_t uid, gid_t gid, mode_t mode);
+
+int
+sweet_create_file_path(const char *path, const void *data, size_t len, uid_t uid, gid_t gid, mode_t mode)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	int error = vnode_open(path, O_CREAT | O_EXCL | FWRITE | O_NOFOLLOW, mode & ACCESSPERMS, 0, &vp, ctx);
+	if (error) {
+		return error;
+	}
+	error = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)len, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
+	    vfs_context_ucred(ctx), NULL, vfs_context_proc(ctx));
+	if (error == 0) {
+		struct vnode_attr va;
+		VATTR_INIT(&va);
+		VATTR_SET(&va, va_uid, uid);
+		VATTR_SET(&va, va_gid, gid);
+		VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
+		error = vnode_setattr(vp, &va, ctx);
+	}
+	int cerr = vnode_close(vp, FWRITE, ctx);
+	return error ? error : cerr;
+}
+
+/* SWEET: read up to len bytes of a file from kernel code; *got = bytes read. */
+int sweet_read_file_path(const char *path, void *buf, size_t len, size_t *got);
+
+int
+sweet_read_file_path(const char *path, void *buf, size_t len, size_t *got)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	int resid = 0;
+	*got = 0;
+	int error = vnode_open(path, FREAD | O_NOFOLLOW, 0, 0, &vp, ctx);
+	if (error) {
+		return error;
+	}
+	error = vn_rdwr(UIO_READ, vp, (caddr_t)buf, (int)len, 0, UIO_SYSSPACE, IO_NOAUTH,
+	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	if (error == 0) {
+		*got = len - (size_t)resid;
+	}
+	vnode_close(vp, FREAD, ctx);
+	return error;
+}
+#endif /* ARM64_BOARD_CONFIG_SWEET */
 
 /*
  * mkdir_extended: Create a directory; with extended security (ACL).
@@ -11246,6 +11476,18 @@ int
 umask(proc_t p, struct umask_args *uap, int32_t *retval)
 {
 	return umask1(p, uap->newmask, UMASK_NOXSECURITY, retval);
+}
+
+/*
+ * getumask: Return the file mode creation mask without changing it.
+ */
+int
+getumask(proc_t p, __unused struct getumask_args *uap, int32_t *retval)
+{
+	proc_fdlock(p);
+	*retval = p->p_fd.fd_cmask;
+	proc_fdunlock(p);
+	return 0;
 }
 
 #define REVOKE_MOUNTED_DEVICE_ENTITLEMENT                               \
@@ -13380,6 +13622,114 @@ handle_auth(vnode_t vp, u_long cmd, caddr_t data, u_long options, vfs_context_t 
 #define SET_PACKAGE_EXTENSION_ENTITLEMENT \
 	"com.apple.private.kernel.set-package-extensions"
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * FileProvider's FPFS (FileProvider.framework, fpfs_*) marks each domain's
+ * storage directory as a sync root with APFS fsctls our HFS root does not
+ * have (ENOTTY: the LocalStorage provider, the Files app's On My iPhone,
+ * failed with "can't obtain VFSItem ... [25: Inappropriate ioctl]"):
+ *   _IOW('J', 72, u32)  fpfs_fset_syncroot: set (1) or clear (0) the mark
+ *   _IOR('J', 72, u32)  fpfs_fget_syncroot: is this directory a sync root
+ *   _IOR('J', 74, u64)  fpfs_fget_parent_syncroot / fp_isInSyncableRootFast:
+ *                       file id of the sync root holding the item, 0 if none
+ * On HFS the mark is an extended attribute; the lookup walks up to the
+ * mount's root. The eviction, dir-stats and partial-materialization
+ * fsctls stay unsupported (a local domain does not evict); see ENOTSUP in
+ * fsctl_internal.
+ */
+#define SWEET_FPFS_SET_SYNCROOT         _IOW('J', 72, uint32_t)
+#define SWEET_FPFS_GET_SYNCROOT         _IOR('J', 72, uint32_t)
+#define SWEET_FPFS_GET_PARENT_SYNCROOT  _IOR('J', 74, uint64_t)
+#define SWEET_FPFS_DIRSTAT              _IOWR('J', 32, uint8_t[40])
+#define SWEET_APFS_MARK_PURGEABLE       0xc0084a44UL    /* _IOWR('J', 68, uint64_t) */
+/*
+ * APFS-private _IOW('J', 2, u64) on a file: LocalStorageFileProvider issues it on
+ * the placeholder Safari has it import into Downloads (DOCDownloadImportManager),
+ * ENOTTY on HFS ("[25: Inappropriate ioctl for device]") fails the import and the
+ * download never leaves Safari's own directory. Taken as done: the placeholder stays
+ * an ordinary empty file that the finished download replaces.
+ */
+#define SWEET_FPFS_FILE_J2              _IOW('J', 2, uint64_t)
+#define SWEET_FPFS_SYNCROOT_XATTR       "com.apple.sweet.syncroot"
+
+static bool
+sweet_fpfs_is_syncroot(vnode_t vp, vfs_context_t ctx)
+{
+	size_t size = 0;
+	return vnode_isdir(vp) &&
+	       vn_getxattr(vp, SWEET_FPFS_SYNCROOT_XATTR, NULL, &size, XATTR_NOSECURITY, ctx) == 0;
+}
+
+/* Returns true when cmd is one of ours on an HFS volume; *errorp is the answer. */
+static bool
+sweet_fpfs_fsctl(vnode_t vp, u_long cmd, caddr_t data, vfs_context_t ctx, int *errorp)
+{
+	if (cmd != SWEET_FPFS_SET_SYNCROOT && cmd != SWEET_FPFS_GET_SYNCROOT &&
+	    cmd != SWEET_FPFS_GET_PARENT_SYNCROOT && cmd != SWEET_FPFS_FILE_J2) {
+		return false;
+	}
+	if (vp->v_mount == NULL || strncmp(vp->v_mount->mnt_vfsstat.f_fstypename, "hfs", MFSNAMELEN) != 0) {
+		return false;
+	}
+	if (cmd == SWEET_FPFS_FILE_J2) {
+		if (!vnode_isreg(vp)) {
+			return false;
+		}
+		*errorp = 0;
+		return true;
+	}
+	if (cmd == SWEET_FPFS_SET_SYNCROOT) {
+		if (!vnode_isdir(vp)) {
+			*errorp = ENOTDIR;
+		} else if (*(uint32_t *)data != 0) {
+			char one = 1;
+			uio_t uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
+			uio_addiov(uio, CAST_USER_ADDR_T(&one), sizeof(one));
+			*errorp = vn_setxattr(vp, SWEET_FPFS_SYNCROOT_XATTR, uio, XATTR_NOSECURITY, ctx);
+			uio_free(uio);
+		} else {
+			*errorp = vn_removexattr(vp, SWEET_FPFS_SYNCROOT_XATTR, XATTR_NOSECURITY, ctx);
+			if (*errorp == ENOATTR) {
+				*errorp = 0;
+			}
+		}
+		return true;
+	}
+	if (cmd == SWEET_FPFS_GET_SYNCROOT) {
+		*(uint32_t *)data = sweet_fpfs_is_syncroot(vp, ctx);
+		*errorp = 0;
+		return true;
+	}
+	/* the item itself, then each parent up to the volume's root */
+	uint64_t id = 0;
+	vnode_t cur = vp;
+	vnode_get(cur);
+	for (int depth = 0; cur != NULLVP && depth < 256; depth++) {
+		if (sweet_fpfs_is_syncroot(cur, ctx)) {
+			struct vnode_attr va;
+			VATTR_INIT(&va);
+			VATTR_WANTED(&va, va_fileid);
+			if (vnode_getattr(cur, &va, ctx) == 0 && VATTR_IS_SUPPORTED(&va, va_fileid)) {
+				id = va.va_fileid;
+			}
+			break;
+		}
+		if (vnode_isvroot(cur)) {
+			break;
+		}
+		vnode_t parent = vnode_getparent(cur);
+		vnode_put(cur);
+		cur = parent;
+	}
+	if (cur != NULLVP) {
+		vnode_put(cur);
+	}
+	*(uint64_t *)data = id;
+	*errorp = 0;
+	return true;
+}
+#endif /* ARM64_BOARD_CONFIG_SWEET */
+
 /*
  * Make a filesystem-specific control call:
  */
@@ -13676,7 +14026,65 @@ unlock:
 			goto outdrop;
 		}
 		/* Invoke the filesystem-specific code */
-		error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		bool sweet_fsctl_handled = false;
+#if XNU_TARGET_OS_OSX
+		if (cmd == FSIOC_GET_GRAFT_INFO && vp->v_mount != NULL &&
+		    strncmp(vp->v_mount->mnt_vfsstat.f_fstypename, "hfs", MFSNAMELEN) == 0) {
+			/* cryptexd's hdi_copy_grafted() asks the root volume for APFS graft
+			 * records. HFS has no cryptex grafts; answer the query as an empty
+			 * list so the caller doesn't retry its ENOTTY path forever. */
+			fsioc_get_graft_info_t *ggi = (fsioc_get_graft_info_t *)data;
+			ggi->ggi_count = 0;
+			ggi->ggi_graft_index = 0;
+			ggi->ggi_is_in_graft = 0;
+			bzero(ggi->ggi_padding, sizeof(ggi->ggi_padding));
+			error = 0;
+			sweet_fsctl_handled = true;
+		}
+#endif
+		if (!sweet_fsctl_handled && sweet_fpfs_fsctl(vp, cmd, data, ctx, &error)) {
+			sweet_fsctl_handled = true;
+		}
+		if (!sweet_fsctl_handled)
+#endif
+			error = VNOP_IOCTL(vp, cmd, data, (int)options, ctx);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * APFS dir-stats on HFS: ENOTSUP, as from a volume without the
+		 * feature. fpfs_fgethandle of a directory asks fpfs_pkg_dirstat
+		 * (_IOWR('J', 32, 40 bytes)) and takes only ENOTSUP as "not here";
+		 * on ENOTTY no directory of On My iPhone could be found by its file
+		 * id (a new folder vanished at once). Only this one: launchd panics
+		 * the boot on ENOTSUP from its root device query, also a 'J' fsctl
+		 * ("failed to query root device status: 45"), and wants ENOTTY.
+		 */
+		if (error == ENOTTY && cmd == SWEET_FPFS_DIRSTAT && vp->v_mount != NULL &&
+		    strncmp(vp->v_mount->mnt_vfsstat.f_fstypename, "hfs", MFSNAMELEN) == 0) {
+			error = ENOTSUP;
+		}
+		/*
+		 * APFSIOC_MARK_PURGEABLE (_IOWR('J', 68, uint64_t)) on HFS: accepted, the flags kept in the xattr
+		 * com.apple.sweet.purgeable (8 bytes). HFS has no purgeable files (nothing is ever purged); iOS 27's
+		 * PosterBoard treats the ENOTTY as fatal ("Error marking ... as purgable", "failed to correct file
+		 * purgable" -> createNewStoreCoordinatorWithPath fails for every wallpaper descriptor -> empty
+		 * gallery). Boot-arg sweetpurgeable=0 keeps ENOTTY.
+		 */
+		if (error == ENOTTY && cmd == SWEET_APFS_MARK_PURGEABLE && vp->v_mount != NULL &&
+		    strncmp(vp->v_mount->mnt_vfsstat.f_fstypename, "hfs", MFSNAMELEN) == 0) {
+			uint32_t on = 1;
+			(void)PE_parse_boot_argn("sweetpurgeable", &on, sizeof(on));
+			if (on) {
+				uio_t pu = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
+				if (pu != NULL) {
+					uio_addiov(pu, CAST_USER_ADDR_T(data), sizeof(uint64_t));
+					(void)vn_setxattr(vp, "com.apple.sweet.purgeable", pu, XATTR_NOSECURITY, ctx);
+					uio_free(pu);
+				}
+				error = 0;
+			}
+		}
+#endif
 	}
 	} /* end switch stmt */
 
@@ -13696,9 +14104,28 @@ outdrop:
 	return error;
 }
 
+static int fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
+    user_addr_t data, u_int options);
+
 /* ARGSUSED */
 int
 fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
+{
+	return fsctlat_internal(p, AT_FDCWD, uap->path, uap->cmd,
+	           (user_addr_t)uap->data, uap->options);
+}
+
+/* ARGSUSED */
+int
+fsctlat(proc_t p, struct fsctlat_args *uap, __unused int32_t *retval)
+{
+	return fsctlat_internal(p, uap->fd, uap->path, uap->cmd,
+	           (user_addr_t)uap->data, uap->options);
+}
+
+static int
+fsctlat_internal(proc_t p, int fd, user_addr_t path, u_long cmd,
+    user_addr_t data, u_int options)
 {
 	int error;
 	struct nameidata nd;
@@ -13706,8 +14133,8 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
 	vnode_t vp = NULL;
 	vfs_context_t ctx = vfs_context_current();
 
-	AUDIT_ARG(cmd, (int)uap->cmd);
-	AUDIT_ARG(value32, uap->options);
+	AUDIT_ARG(cmd, (int)cmd);
+	AUDIT_ARG(value32, options);
 	/* Get the vnode for the file we are getting info on:  */
 	nameiflags = 0;
 	//
@@ -13716,38 +14143,38 @@ fsctl(proc_t p, struct fsctl_args *uap, __unused int32_t *retval)
 	// lest the caller mistakenly thinks the only open is their own (but in
 	// reality it's someone elses).
 	//
-	if (uap->cmd == FSIOC_FD_ONLY_OPEN_ONCE) {
+	if (cmd == FSIOC_FD_ONLY_OPEN_ONCE) {
 		return EINVAL;
 	}
-	if ((uap->options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0) {
+	if ((options & (FSOPT_NOFOLLOW | FSOPT_NOFOLLOW_ANY)) == 0) {
 		nameiflags |= FOLLOW;
 	}
-	if (uap->cmd == FSIOC_FIRMLINK_CTL) {
+	if (cmd == FSIOC_FIRMLINK_CTL) {
 		nameiflags |= (CN_FIRMLINK_NOFOLLOW | NOCACHE);
 	}
 	NDINIT(&nd, LOOKUP, OP_FSCTL, nameiflags | AUDITVNPATH1,
-	    UIO_USERSPACE, uap->path, ctx);
-	if (uap->options & FSOPT_NOFOLLOW_ANY) {
+	    UIO_USERSPACE, path, ctx);
+	if (options & FSOPT_NOFOLLOW_ANY) {
 		nd.ni_flag |= NAMEI_NOFOLLOW_ANY;
 	}
-	if (uap->options & FSOPT_UNIQUE) {
+	if (options & FSOPT_UNIQUE) {
 		nd.ni_flag |= NAMEI_UNIQUE;
 	}
 
-	if ((error = namei(&nd))) {
+	if ((error = nameiat(&nd, fd))) {
 		goto done;
 	}
 	vp = nd.ni_vp;
 	nameidone(&nd);
 
 #if CONFIG_MACF
-	error = mac_mount_check_fsctl(ctx, vnode_mount(vp), uap->cmd);
+	error = mac_mount_check_fsctl(ctx, vnode_mount(vp), cmd);
 	if (error) {
 		goto done;
 	}
 #endif
 
-	error = fsctl_internal(p, &vp, uap->cmd, (user_addr_t)uap->data, uap->options, ctx);
+	error = fsctl_internal(p, &vp, cmd, data, options, ctx);
 
 done:
 	if (vp) {
@@ -14493,7 +14920,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
 		struct user64_statfs sfs;
 		my_size = copy_size = sizeof(sfs);
 		bzero(&sfs, my_size);
-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+		sfs.f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | sweet_cp_emul_visflags(mp);
 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
 		sfs.f_bsize = (user64_long_t)sfsp->f_bsize;
@@ -14519,7 +14946,7 @@ munge_statfs(struct mount *mp, struct vfsstatfs *sfsp,
 		my_size = copy_size = sizeof(sfs);
 		bzero(&sfs, my_size);
 
-		sfs.f_flags = mp->mnt_flag & MNT_VISFLAGMASK;
+		sfs.f_flags = (mp->mnt_flag & MNT_VISFLAGMASK) | sweet_cp_emul_visflags(mp);
 		sfs.f_type = (short)mp->mnt_vtable->vfc_typenum;
 		sfs.f_reserved1 = (short)sfsp->f_fssubtype;
 

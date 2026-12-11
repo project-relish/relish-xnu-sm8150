@@ -36,6 +36,21 @@
 #include <security/mac_framework.h>
 #endif
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+#include <sys/sysctl.h>
+/* syscall failure tracer (see unix_syscall): process name, everyday errors too, lines left */
+static char sweet_st_name[MAXCOMLEN + 1];
+static int sweet_st_state;      /* 0 boot-arg not read yet */
+static int sweet_st_all;
+static int sweet_st_left = 600;
+SYSCTL_STRING(_kern, OID_AUTO, sweet_systrace, CTLFLAG_RW | CTLFLAG_LOCKED, sweet_st_name, sizeof(sweet_st_name),
+    "log failing syscalls of processes whose name contains this (empty: off)");
+SYSCTL_INT(_kern, OID_AUTO, sweet_systrace_all, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_st_all, 0,
+    "1: also log ENOENT, ESRCH, EEXIST, ERANGE");
+SYSCTL_INT(_kern, OID_AUTO, sweet_systrace_left, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_st_left, 0,
+    "syscall failure lines still to log");
+#endif
+
 #if CONFIG_DTRACE
 extern int32_t dtrace_systrace_syscall(struct proc *, void *, int *);
 extern void dtrace_systrace_syscall_return(unsigned short, int, int *);
@@ -180,6 +195,55 @@ unix_syscall(
 	AUDIT_SYSCALL_ENTER(code, proc, uthread);
 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
 	AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * Diagnostic: logs failing BSD syscalls of processes whose p_comm contains NAME:
+	 * "SYSERR name[pid] sc N err E a0 a1 a2 'str0' 'str1'" (a0/a1 that point at a readable user string are shown as
+	 * strings). Finds what a daemon trips over when its own log says nothing. NAME from boot-arg sweetsystrace=NAME
+	 * or, at run time (2026-11-23), sysctl kern.sweet_systrace=NAME (empty: off). The everyday misses (ENOENT, ESRCH,
+	 * EEXIST, ERANGE) are left out unless kern.sweet_systrace_all=1. kern.sweet_systrace_left: lines still to log
+	 * (600 at boot; write a number to start again).
+	 */
+	if (__improbable(error != 0 && error != ERESTART && error != EJUSTRETURN)) {
+		if (sweet_st_state == 0) {
+			sweet_st_state = 1;
+			if (PE_parse_boot_argn("sweetsystrace", sweet_st_name, sizeof(sweet_st_name)) && sweet_st_name[0]) {
+				sweet_st_state = 2;
+			}
+#if 1 /* 2026-12-08: macOS APFS images too (was !XNU_TARGET_OS_OSX) */
+			else {
+				/*
+				 * 2026-12-07: APFS root test images (sweetapfstest=1) have no boot-args room for
+				 * sweetsystrace=: every launchd service died with "EXIT xpcproxy status 78" and nothing
+				 * else in the log, so trace xpcproxy by default there, everyday errors included.
+				 */
+				uint32_t apfstest = 0;
+				if (PE_parse_boot_argn("sweetapfstest", &apfstest, sizeof(apfstest)) && apfstest == 1) {
+					strlcpy(sweet_st_name, "xpcproxy", sizeof(sweet_st_name));
+					sweet_st_all = 1;
+					sweet_st_state = 2;
+				}
+			}
+#endif
+		}
+		bool everyday = error == ENOENT || error == ESRCH || error == EEXIST || error == ERANGE;
+		if (sweet_st_name[0] && sweet_st_left > 0 && (!everyday || sweet_st_all) &&
+		    strnstr(proc->p_comm, sweet_st_name, sizeof(proc->p_comm)) != NULL) {
+			char s0[96] = "", s1[96] = "";
+			size_t n;
+			uint64_t a0 = uthread->uu_arg[0], a1 = uthread->uu_arg[1], a2 = uthread->uu_arg[2];
+			if (a0 > 0x100000000ULL && a0 < 0x8000000000ULL && copyinstr((user_addr_t)a0, s0, sizeof(s0), &n) != 0) {
+				s0[0] = 0;
+			}
+			if (a1 > 0x100000000ULL && a1 < 0x8000000000ULL && copyinstr((user_addr_t)a1, s1, sizeof(s1), &n) != 0) {
+				s1[0] = 0;
+			}
+			sweet_st_left--;
+			printf("SYSERR %s[%d] sc %d err %d a0 %#llx a1 %#llx a2 %#llx '%s' '%s'\n", proc->p_comm, pid, code,
+			    error, a0, a1, a2, s0, s1);
+		}
+	}
+#endif
 
 #if CONFIG_MACF
 skip_syscall:

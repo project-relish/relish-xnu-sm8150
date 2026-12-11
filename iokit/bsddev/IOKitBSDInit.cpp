@@ -35,6 +35,8 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSAllocation.h>
+#include <libkern/libkern.h>
+extern "C" void sweet_root_status(const char *fmt, ...);     /* SWEET: bsd/dev/sweet_ufs.c */
 
 extern "C" {
 #include <libkern/amfi/amfi.h>
@@ -794,6 +796,169 @@ IOFindBSDRoot( char * rootName, unsigned int rootNameSize,
 			regEntry->release();                                                            /* Toss the entry */
 		}
 	}
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+//
+//	SWEET: root on a GPT partition of the internal UFS (bsd/dev/sweet_ufs.c)
+//
+	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+		extern int sweet_ufs_rootdev(dev_t *dev);
+		OSSafeReleaseNULL(matching);
+		sweet_root_status("looking up rd=%s (root file map, UFS)", rdBootVar);
+		int ufs_error = sweet_ufs_rootdev(root);
+		sweet_root_status("ufsroot0 %s (%d)", ufs_error ? "FAILED" : "ready", ufs_error);
+		if (ufs_error) {
+			panic("IOFindBSDRoot: SWEET UFS root %s unavailable: %d", rdBootVar, ufs_error);
+		}
+		strlcpy(rootName, rdBootVar, rootNameSize);
+#if 0 /* 2026-12-08: macOS on SWEET roots on APFS like iOS (was XNU_TARGET_OS_OSX) */
+		/* macOS: the root is mounted as /dev/disk0, the name Disk Arbitration knows it by (sweet_ufs.c) */
+		strlcpy(rootName, "disk0", rootNameSize);
+#else
+		/*
+		 * 2026-12-07: APFS root. When ufsroot0 (partition or root file) holds an APFS container, publish it as
+		 * disk0 through SweetAPFSDisk (iokit/Kernel/arm/SweetAPFSTest.cpp; needs the prelinked APFS kexts,
+		 * boot-arg sweetapfstest=1), wait for the first AppleAPFSVolume and root on its BSD device. No new
+		 * boot-arg: the container is recognized by its NX superblock.
+		 */
+		{
+			extern int sweet_ufs_root_is_apfs(void);
+			extern int sweet_apfs_root_publish(void);
+			if (sweet_ufs_root_is_apfs()) {
+				sweet_root_status("APFS container on ufsroot0: publishing it as disk0");
+				int perr = sweet_apfs_root_publish();
+				if (perr) {
+					panic("IOFindBSDRoot: SWEET APFS root disk publish failed: %d", perr);
+				}
+				OSDictionary *vm = IOService::serviceMatching("AppleAPFSVolume");
+				IOService *vol = NULL;
+				/* 5 s steps, each with an on-screen line saying which stage of the APFS stack exists so far */
+				for (int t = 5; vm && vol == NULL && t <= 60; t += 5) {
+					vol = IOService::waitForMatchingService(vm, 5ULL * NSEC_PER_SEC);
+					if (vol == NULL) {
+						static const char *const stage[] = { "IOMedia", "AppleAPFSContainerScheme", "AppleAPFSMedia",
+							                             "AppleAPFSContainer" };
+						char have[160] = "";
+						for (unsigned i = 0; i < sizeof(stage) / sizeof(stage[0]); i++) {
+							OSDictionary *sm = IOService::serviceMatching(stage[i]);
+							IOService *f = sm ? IOService::copyMatchingService(sm) : NULL;
+							strlcat(have, f ? " +" : " -", sizeof(have));
+							strlcat(have, stage[i], sizeof(have));
+							OSSafeReleaseNULL(f);
+							OSSafeReleaseNULL(sm);
+						}
+						sweet_root_status("waiting for the APFS volume, %d s;%s", t, have);
+					}
+				}
+				OSSafeReleaseNULL(vm);
+				if (vol == NULL) {
+					panic("IOFindBSDRoot: SWEET APFS root: no AppleAPFSVolume within 60 s");
+				}
+				/*
+				 * 2026-12-08 (macOS v21): the container has several volumes (root, Update, ...) and the first
+				 * to register is not always the root one (v21 rooted on the Update volume and found no
+				 * launchd). Root on a volume whose role is System (RoleValue 1) or none (0: our MacRoot27);
+				 * skip special-role volumes (Update 0xc0, Preboot, Recovery, VM, Data). Up to 10 s.
+				 */
+				{
+					IOService *sys = NULL;
+					for (int t = 0; t < 100 && sys == NULL; t++) {
+						OSDictionary *m = IOService::serviceMatching("AppleAPFSVolume");
+						OSIterator *it = m ? IOService::getMatchingServices(m) : NULL;
+						while (it && sys == NULL) {
+							IOService *s = OSDynamicCast(IOService, it->getNextObject());
+							if (s == NULL) {
+								break;
+							}
+							OSNumber *rv = OSDynamicCast(OSNumber, s->getProperty("RoleValue"));
+							uint32_t role = rv ? rv->unsigned32BitValue() : 0;
+							bool isSystem = rv && (role == 0 || role == 1) && s->getProperty(kIOBSDNameKey) != NULL;
+							if (isSystem) {
+								sys = s;
+								sys->retain();
+							}
+						}
+						OSSafeReleaseNULL(it);
+						OSSafeReleaseNULL(m);
+						if (sys == NULL) {
+							IOSleep(100);
+						}
+					}
+					if (sys != NULL) {
+						if (sys != vol) {
+							sweet_root_status("APFS root: %s has a special role; rooting on %s",
+							    vol->getName(), sys->getName());
+						}
+						vol->release();
+						vol = sys;
+					} else {
+						sweet_root_status("APFS root: no volume with role System or none after 10 s; using the first one");
+					}
+				}
+				OSNumber *maj = NULL, *min = NULL;
+				OSString *bsd = NULL;
+				for (int t = 0; t < 200; t++) {        /* the BSD client names the volume just after it registers */
+					maj = OSDynamicCast(OSNumber, vol->getProperty(kIOBSDMajorKey));
+					min = OSDynamicCast(OSNumber, vol->getProperty(kIOBSDMinorKey));
+					bsd = OSDynamicCast(OSString, vol->getProperty(kIOBSDNameKey));
+					if (maj && min && bsd) {
+						break;
+					}
+					IOSleep(50);
+				}
+				if (!maj || !min || !bsd) {
+					panic("IOFindBSDRoot: SWEET APFS root volume has no BSD device");
+				}
+				*root = makedev(maj->unsigned32BitValue(), min->unsigned32BitValue());
+				strlcpy(rootName, bsd->getCStringNoCopy(), rootNameSize);
+				vol->release();
+				sweet_root_status("root on %s (%d,%d), mounting", rootName, major(*root), minor(*root));
+				IOLog("BSD root: %s (APFS volume in ufsroot0), major %d, minor %d\n", rootName, major(*root), minor(*root));
+				*oflags = 0;
+				goto iofrootx;  /* disk0 is the real IOMedia here: no SweetUFSMedia nub */
+			}
+		}
+#endif
+		IOLog("BSD root: %s, major %d, minor %d\n", rootName, major(*root), minor(*root));
+		/*
+		 * MobileGestalt's NANDSize() (TotalDiskCapacity: Settings > About > Capacity, iPhone Storage) is
+		 * IOServiceGetMatchingService(IOBSDNameMatching("disk0")) + its "Size" (kIOMediaSizeKey) as SInt64;
+		 * without it Capacity reads 0 KB and iPhone Storage "-9 GB of 0 KB". There is no IOMedia here (the
+		 * root is the ufsroot0 BSD device): publish a plain nub with those properties, sized as the root
+		 * partition so that capacity - available = what the root uses. Boot-arg sweetdisk0=0 leaves it out.
+		 */
+		{
+			extern uint64_t sweet_ufs_size_bytes(void);
+			uint32_t disk0 = 1;
+#if 0 /* 2026-12-08: SweetMedia is off with the APFS root (was XNU_TARGET_OS_OSX) */
+			disk0 = 0;      /* macOS: the real IOMedia "disk0" comes from SweetMedia.cpp */
+#endif
+			PE_parse_boot_argn("sweetdisk0", &disk0, sizeof(disk0));
+			uint64_t bytes = sweet_ufs_size_bytes();
+			IOService *nub = disk0 && bytes ? new IOService : NULL;
+			if (nub != NULL && nub->init()) {
+				nub->setName("SweetUFSMedia");
+				nub->setProperty("BSD Name", "disk0");
+				nub->setProperty("BSD Major", major(*root), 32);
+				nub->setProperty("BSD Minor", minor(*root), 32);
+				nub->setProperty("Size", bytes, 64);
+				nub->setProperty("Preferred Block Size", 4096ULL, 64);
+				nub->setProperty("Whole", true);
+				nub->setProperty("Writable", true);
+				nub->setProperty("Content", "GUID_partition_scheme");
+				if (nub->attach(IOService::getServiceRoot())) {
+					nub->registerService();
+					IOLog("SWEET UFS: disk0 nub published, Size %llu bytes\n", bytes);
+				}
+				nub->release();
+			} else if (nub != NULL) {
+				nub->release();
+			}
+		}
+		*oflags = 0;
+		goto iofrootx;
+	}
+#endif
 
 //
 //	Now check if we are trying to root on a memory device

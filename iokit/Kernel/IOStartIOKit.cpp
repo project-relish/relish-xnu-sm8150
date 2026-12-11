@@ -87,6 +87,10 @@ IOKitInitializeTime( void )
 	clock_initialize_calendar();
 }
 
+#if defined(ARM64_BOARD_CONFIG_SWEET) && XNU_TARGET_OS_OSX
+extern "C" void sweet_usb_standins_init(void);
+#endif
+
 void
 iokit_post_constructor_init(void)
 {
@@ -98,6 +102,10 @@ iokit_post_constructor_init(void)
 	root = IORegistryEntry::initialize();
 	assert( root );
 	IOService::initialize();
+#if defined(ARM64_BOARD_CONFIG_SWEET) && XNU_TARGET_OS_OSX
+	/* 2026-12-08: the IOPort plane the native USB host kexts walk (iokit/Kernel/arm/SweetUSBStandins.cpp) */
+	sweet_usb_standins_init();
+#endif
 	IOCatalogue::initialize();
 	IOStatistics::initialize();
 	OSKext::initialize();
@@ -185,7 +193,17 @@ StartIOKitMatching(void)
 	}
 
 #if !NO_KEXTD
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET: no IOKit daemon ever reports that it has launched (no kexts to manage), so this
+	 * hold kept the registry root busy forever: IOKit never quiesced, configd's InterfaceNamer
+	 * never said "quiet", and wifid (and SpringBoard behind it) waited for that at boot.
+	 * (ios-flame 0123)
+	 */
+	if (false) {
+#else
 	if (OSKext::iokitDaemonAvailable()) {
+#endif
 		/* Add a busy count to keep the registry busy until the IOKit daemon has
 		 * completely finished launching. This is decremented when the IOKit daemon
 		 * messages the kernel after the in-kernel linker has been

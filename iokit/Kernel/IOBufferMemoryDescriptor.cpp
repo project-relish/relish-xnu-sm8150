@@ -202,6 +202,37 @@ IOBufferMemoryDescriptor::initWithPhysicalMask(
 		return false;
 	}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET) && XNU_TARGET_OS_OSX
+	/*
+	 * 2026-12-08 (macOS 27 on hotdogg): I/O is not cache coherent here, and the KDK's USB kexts keep their DMA
+	 * structures (xHCI rings, device contexts, scratchpads) in buffers they never flush: on Apple silicon they need
+	 * not. A kernel buffer meant for a device (a physical address mask, or physically contiguous) and given no cache
+	 * mode gets a write-combined (normal, non-cacheable) mapping, so CPU writes reach DRAM before the doorbell and
+	 * device writes are seen. Transfer buffers are handled by IODMACommand (IS_NONCOHERENT).
+	 */
+	/*
+	 * v32: IOUSBHostFamily's AppleUSBHostDMABufferMemoryDescriptor (xHCI command/event rings, device contexts and the
+	 * transfer descriptor pool) always: v31's GET_DESCRIPTOR TD sat in DRAM with cycle bit 0 and its Event Data
+	 * pointer 0 (AppleUSBXHCIRequest::link's final stores never left the CPU cache), so the xHC never ran it.
+	 */
+	bool sweetUSBDMA = false;
+	if (inTask == kernel_task && !(options & kIOMemoryPageable)) {
+		const OSMetaClass *mc = getMetaClass();
+		const char *cn = mc ? mc->getClassName() : NULL;
+		sweetUSBDMA = cn && !strcmp(cn, "AppleUSBHostDMABufferMemoryDescriptor");
+	}
+	if (inTask == kernel_task && !(options & kIOMemoryPageable) &&
+	    (sweetUSBDMA || (!(options & kIOMapCacheMask) && (physicalMask || (options & kIOMemoryPhysicallyContiguous))))) {
+		static int sweetUSBDMALogged;
+		if (sweetUSBDMA && sweetUSBDMALogged < 24) {
+			sweetUSBDMALogged++;
+			printf("SWEET IOBMD: AppleUSBHostDMABufferMemoryDescriptor options %#x capacity %llu alignment %llu mask %#llx -> write-combined\n",
+			    (unsigned)options, (unsigned long long)capacity, (unsigned long long)alignment, (unsigned long long)physicalMask);
+		}
+		options = (options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+	}
+#endif
+
 	/*
 	 * The IOKit constructor requests the allocator for zeroed memory
 	 * so the members of the class do not need to be explicitly zeroed.

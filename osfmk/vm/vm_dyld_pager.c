@@ -557,9 +557,9 @@ fixupPage32(
 	return KERN_SUCCESS;
 }
 
-#if defined(HAS_APPLE_PAC)
 /*
- * Sign a pointer needed for fixups.
+ * Sign a pointer needed for fixups. On non-PAC systems with a lowered
+ * arm64e cache, retain the rebased target as an unsigned address.
  */
 static kern_return_t
 signPointer(
@@ -567,7 +567,7 @@ signPointer(
 	void             *loc,
 	bool             addrDiv,
 	uint16_t         diversity,
-	ptrauth_key      key,
+	uint32_t         key,
 	dyld_pager_t     pager,
 	uint64_t         *signedAddr)
 {
@@ -577,12 +577,13 @@ signPointer(
 		return KERN_SUCCESS;
 	}
 
+	#if defined(HAS_APPLE_PAC)
 	uint64_t extendedDiscriminator = diversity;
 	if (addrDiv) {
 		extendedDiscriminator = __builtin_ptrauth_blend_discriminator(loc, extendedDiscriminator);
 	}
 
-	switch (key) {
+	switch ((ptrauth_key)key) {
 	case ptrauth_key_asia:
 	case ptrauth_key_asda:
 		if (pager->dyld_a_key == 0 || arm_user_jop_disabled()) {
@@ -600,11 +601,20 @@ signPointer(
 		}
 		return KERN_FAILURE;
 	}
+	#else
+	(void)loc;
+	(void)addrDiv;
+	(void)diversity;
+	(void)key;
+	(void)pager;
+	*signedAddr = unsignedAddr;
+	#endif
 	return KERN_SUCCESS;
 }
 
 /*
- * Apply fixups to a page used by a 64 bit process using pointer authentication.
+ * Apply fixups to a page using arm64e chained pointers. On non-PAC systems,
+ * authenticated targets are rebased/bound but left as ordinary unsigned pointers.
  */
 static kern_return_t
 fixupPageAuth64(
@@ -667,7 +677,7 @@ fixupPageAuth64(
 		bool isAuth = (value & 0x8000000000000000ULL);
 		bool isBind = (value & 0x4000000000000000ULL);
 		if (isAuth) {
-			ptrauth_key key = (ptrauth_key)((value >> 49) & 0x3);
+			uint32_t    key = (uint32_t)((value >> 49) & 0x3);
 			bool        addrDiv = ((value & (1ULL << 48)) != 0);
 			uint16_t    diversity = (uint16_t)((value >> 32) & 0xFFFF);
 			uintptr_t   uVA = userVA + ((uintptr_t)chain - contents);
@@ -728,6 +738,7 @@ fixupPageAuth64(
 	return KERN_SUCCESS;
 }
 
+#if defined(HAS_APPLE_PAC) || defined(ARM64_BOARD_CONFIG_SWEET)
 /*
  * Apply fixups to a page used by a 64 bit process using pointer authentication.
  */
@@ -813,7 +824,7 @@ fixupCachePageAuth64(
 	} while (valid_chain);
 	return KERN_SUCCESS;
 }
-#endif /* defined(HAS_APPLE_PAC) */
+#endif /* HAS_APPLE_PAC || SWEET */
 
 
 /*
@@ -922,18 +933,25 @@ fixup_page(
 	 * Route to the appropriate fixup routine
 	 */
 	switch (hdr->mwli_pointer_format) {
-#if defined(HAS_APPLE_PAC)
+#if defined(HAS_APPLE_PAC) || defined(ARM64_BOARD_CONFIG_SWEET)
+	/*
+	 * SWEET runs the PAC-lowered arm64e userland on a non-PAC kernel: these formats are rebased/bound like
+	 * on Apple, and signPointer() leaves the authenticated targets unsigned. Without this every arm64e
+	 * binary linked by the kernel (page-in linking) kept raw chain words: "unknown pointer_format 1".
+	 */
 	case DYLD_CHAINED_PTR_ARM64E:
 		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
 		break;
 	case DYLD_CHAINED_PTR_ARM64E_USERLAND:
-	case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
 		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, true);
 		break;
 	case DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE:
 		fixupCachePageAuth64(userVA, contents, pager, segInfo, pageIndex);
 		break;
-#endif /* defined(HAS_APPLE_PAC) */
+#endif /* HAS_APPLE_PAC || SWEET */
+	case DYLD_CHAINED_PTR_ARM64E_USERLAND24:
+		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, true);
+		break;
 	case DYLD_CHAINED_PTR_64:
 		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
 		break;
