@@ -7,7 +7,7 @@
  * (no cp_key_store_action), keychain wrap/unwrap ignore the lock state, and "unlocked since boot" is always
  * reported. "Locked" is only what the AKS lock-state selectors tell userland.
  *
- * kern.sweet_passcode (root, default 0): 0 = today's behaviour exactly (the stored verifier is not read);
+ * kern.sweet_passcode (root, default 0; 2 on macOS since 2026-12-13): 0 = today's behaviour exactly (the stored verifier is not read);
  * 1 = passcode + UI lock state; 2 = passcode, never reported locked; 3 = like 1, locked at boot.
  * Boot-arg sweetpasscode=N sets it at boot; sweetpasscode=0 pins it off for the boot (writes refused).
  * kern.sweet_passcode_reset=1 (root) stores "no passcode". kern.sweet_passcode_state (RO).
@@ -103,6 +103,9 @@ pc_init(void)
 		return;
 	}
 	int v = 0;
+	/* 2026-12-14: no mode-2 default on macOS. Published from boot (relish17), Wi-Fi no longer joined; switched on
+	 * live once Wi-Fi is up (sysctl kern.sweet_passcode=2) it fixes the admin sheets ("ACMContextCreate failed: -5")
+	 * and Wi-Fi stays. What the Wi-Fi daemons do with a credential manager present at boot is still to be found. */
 	if (PE_parse_boot_argn("sweetpasscode", &v, sizeof(v))) {
 		if (v < 0 || v > 3) {
 			v = 0;

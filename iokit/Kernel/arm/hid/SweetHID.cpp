@@ -52,6 +52,9 @@
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" int sweet_hid_motion(const void *bytes, size_t length);
 extern "C" void sweet_cpufreq_boost(void);
+#if XNU_TARGET_OS_OSX
+static void sweet_usb_input_boost(uint64_t now);    /* below (macOS): USB mice and keyboards boost like a touch */
+#endif
 
 /* One open client: the user client and its event callback. */
 class IOHIDEventServiceClient : public OSObject {
@@ -720,6 +723,11 @@ SweetHIDKeyboard::start(IOService *provider)
 void
 SweetHIDKeyboard::key(UInt32 usage, bool down)
 {
+#if XNU_TARGET_OS_OSX
+	if (down) {
+		sweet_usb_input_boost(mach_absolute_time());    /* a key press boosts the CPU like a touch (sweet_usb_input_boost) */
+	}
+#endif
 	IOHIDEvent *event = IOHIDEvent::keyboardEvent(mach_absolute_time(), kHIDPage_KeyboardOrKeypad, usage, down);
 	if (event) {
 		dispatchEvent(event);
@@ -927,13 +935,63 @@ SweetHIDPointer::toScreen(IOFixed nx, IOFixed ny, int64_t *sx, int64_t *sy)
 }
 
 /*
+ * 2026-12-13: the wheel's speed. The scroll goes to WindowServer as is (this IOHIDSystem stand-in takes no
+ * HIDParameters, so System Settings' scrolling speed and com.apple.scrollwheel.scaling never reach it): one line per
+ * notch was slow. kern.sweet_scroll_lines: lines per notch (default 4, 1..40). kern.sweet_scroll_accel: notches
+ * coming fast scroll further, x2 under 60 ms apart and x3 under 25 ms (1 on, 0 off).
+ */
+static uint32_t gScrollLines = 4, gScrollAccel = 1;
+SYSCTL_UINT(_kern, OID_AUTO, sweet_scroll_lines, CTLFLAG_RW | CTLFLAG_LOCKED, &gScrollLines, 0,
+    "lines a mouse wheel notch scrolls (1..40)");
+SYSCTL_UINT(_kern, OID_AUTO, sweet_scroll_accel, CTLFLAG_RW | CTLFLAG_LOCKED, &gScrollAccel, 0,
+    "mouse wheel acceleration: fast notches scroll further (0 off)");
+
+/*
+ * 2026-12-13: USB mice and keyboards boost the CPU like a touch does. The governor (bsd/dev/sweet_cpufreq.c) holds the
+ * A76 domains up for 300 ms after a touch and renews it on every frame for 2 s after one; docked on macOS there is no
+ * touch, so dragging a window ran on whatever rows the 20 ms load samples had reached (WindowServer's frames at
+ * 27-32 ms). At most one boost call per 50 ms.
+ */
+static void
+sweet_usb_input_boost(uint64_t now)
+{
+	static uint64_t last, gap;
+	if (gap == 0) {
+		nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &gap);
+	}
+	if (now - last >= gap) {
+		last = now;
+		sweet_cpufreq_boost();
+	}
+}
+
+static int
+sweet_scroll_scale(int notches, uint64_t now, uint64_t *last)
+{
+	if (!notches) {
+		return 0;
+	}
+	uint32_t lines = gScrollLines < 1 ? 1 : (gScrollLines > 40 ? 40 : gScrollLines);
+	uint32_t mul = 1;
+	if (gScrollAccel && *last) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(now - *last, &ns);
+		mul = ns < 25 * NSEC_PER_MSEC ? 3 : (ns < 60 * NSEC_PER_MSEC ? 2 : 1);
+	}
+	*last = now;
+	return notches * (int)(lines * mul);
+}
+
+/*
  * 2026-12-09: USB boot-protocol mice (userland/usb/sweet-usbhidd.m reads them, kern.sweet_usbhid below): a relative
- * move with the mouse's buttons (bit 0 left, 1 right, 2 middle), then the wheel(s) as a scroll in lines.
+ * move with the mouse's buttons (bit 0 left, 1 right, 2 middle), then the wheel(s) as a scroll in lines
+ * (sweet_scroll_scale: kern.sweet_scroll_lines per notch, faster when the notches come fast).
  */
 void
 SweetHIDPointer::usbMouse(int dx, int dy, int wheel, int hwheel, uint32_t b)
 {
 	uint64_t now = mach_absolute_time();
+	sweet_usb_input_boost(now);
 	if (dx || dy || b != fUsbButtons) {
 		IOHIDEvent *event = IOHIDEvent::relativePointerEvent(now, dx, dy, 0, b, fUsbButtons);
 		if (event) {
@@ -943,6 +1001,9 @@ SweetHIDPointer::usbMouse(int dx, int dy, int wheel, int hwheel, uint32_t b)
 		fUsbButtons = b;
 	}
 	if (wheel || hwheel) {
+		static uint64_t lastV, lastH;
+		wheel = sweet_scroll_scale(wheel, now, &lastV);
+		hwheel = sweet_scroll_scale(hwheel, now, &lastH);
 		IOHIDEvent *event = IOHIDEvent::scrollEvent(now, hwheel, wheel, 0);
 		if (event) {
 			dispatchEvent(event);

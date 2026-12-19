@@ -159,6 +159,16 @@ pe_identify_machine(boot_args * bootArgs)
 	{
 		extern int sweet_tb24;
 		uint32_t on = 1;
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+		/*
+		 * 2026-12-19, iOS: only with audio. Every user-space clock read was a trap into the kernel: 31% of
+		 * backboardd's samples (prof269, mach_absolute_time_kernel) on hotdogg, where audio is off (sweetaudio=0)
+		 * and nothing needs the 24 MHz rate. macOS keeps it until tested there (ProjectRelish TODO.md).
+		 */
+		uint32_t audio = 1;
+		PE_parse_boot_argn("sweetaudio", &audio, sizeof(audio));
+		on = audio != 0;
+#endif
 		PE_parse_boot_argn("sweettb24", &on, sizeof(on));
 		if (on && gPEClockFrequencyInfo.timebase_frequency_hz == 19200000) {
 			gPEClockFrequencyInfo.timebase_frequency_hz = 24000000;

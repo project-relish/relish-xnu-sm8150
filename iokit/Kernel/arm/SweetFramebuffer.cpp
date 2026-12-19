@@ -166,6 +166,8 @@ enum {
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <IOKit/system.h>
 #include <pexpert/pexpert.h>
 #include <kern/clock.h>
@@ -214,6 +216,7 @@ enum {
 	kSweetFBGetID                   = 7,
 	kSweetFBGetDisplaySize          = 8,
 	kSweetFBRequestPowerChange      = 12,
+	kSweetFBSetDigitalOutMode       = 23,   /* 0x17 [timing ID, color ID] (macOS 2026-12-14) */
 	kSweetFBIsMainDisplay           = 18,
 	kSweetFBGetDotPitch             = 28,
 	kSweetFBNotifications           = 72,
@@ -223,6 +226,7 @@ enum {
 #define SWEET_FB_LAYERS                 4
 #define SWEET_FB_NOTIFY_TYPES           8
 #define SWEET_FB_NOTIFY_VSYNC           5
+#define SWEET_FB_NOTIFY_HOTPLUG         0       /* IOMobileFramebufferEnableHotPlugDetectNotifications */
 #define SWEET_FB_VSYNC_US               16667
 extern "C" int sweet_lowpower;          /* bsd/dev/sweet_cpufreq.c: Low Power Mode, set by sweet-displayd */
 extern "C" void sweet_cpufreq_frame(void);   /* bsd/dev/sweet_cpufreq.c frame boost */
@@ -250,6 +254,27 @@ static bool sweet_fb_force_timer_vsync;
 static volatile uint32_t *sweet_fb_te;          /* INTF1's registers, mapped for good (NULL: not locked) */
 static uint32_t sweet_fb_te_height;
 static uint64_t sweet_fb_period_ns;             /* measured frame period (0: none) */
+/*
+ * 2026-12-19: on hotdogg (iOS) the measurement failed at boot and the driver published 60.000 Hz with an unlocked
+ * 60 Hz timer, while the panel ran at 89.70 Hz (vsyncprobe refresh263: 11.148 ms, autorefresh 80000001, 3120 lines,
+ * line counter cycling): CoreAnimation's 60 fps landed on 1 or 2 panel refreshes unevenly, small hitches everywhere.
+ * The boot log had already rotated, so the reason is kept: kern.sweet_fb_refresh shows the result, each failed
+ * attempt's reason and the attempt count. The measurement is retried (6 attempts, 100 ms apart: right after the 90 Hz
+ * command the panel may not have settled), and kern.sweet_fb_relock=1 measures again at run time, locks the timer and
+ * republishes IOMFBDisplayRefresh (backboardd reads it when it starts: respring after).
+ */
+static char sweet_fb_refresh_why[256];
+static unsigned sweet_fb_refresh_tries;
+static bool sweet_fb_vsync_arg;                 /* boot-arg sweetfb_vsync: a fixed rate, never locked */
+static void
+sweet_fb_refresh_note(const char *what)
+{
+	size_t n = strnlen(sweet_fb_refresh_why, sizeof(sweet_fb_refresh_why));
+	if (n + 2 < sizeof(sweet_fb_refresh_why)) {
+		snprintf(sweet_fb_refresh_why + n, sizeof(sweet_fb_refresh_why) - n, "%s%s", n ? "; " : "", what);
+	}
+	IOLog("SWEET FB: panel refresh: %s\n", what);
+}
 
 static bool
 sweet_fb_measure_refresh(void)
@@ -257,58 +282,141 @@ sweet_fb_measure_refresh(void)
 	uint32_t lock = 1;
 	(void)PE_parse_boot_argn("sweetfblock", &lock, sizeof(lock));
 	if (!lock) {
-		IOLog("SWEET FB: panel refresh not measured (sweetfblock=0)\n");
+		sweet_fb_refresh_note("not measured (sweetfblock=0)");
 		return false;
 	}
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(SWEET_FB_INTF1_PAGE, 0x1000, kIODirectionInOut);
-	IOMemoryMap *map = md != NULL ? md->map(kIOMapInhibitCache) : NULL;
-	if (map == NULL) {
-		IOLog("SWEET FB: panel refresh: INTF1 not mapped\n");
+	/* measured again at run time (kern.sweet_fb_relock): the registers already mapped for good */
+	IOMemoryDescriptor *md = NULL;
+	IOMemoryMap *map = NULL;
+	volatile uint32_t *te = sweet_fb_te;
+	if (te == NULL) {
+		md = IOMemoryDescriptor::withPhysicalAddress(SWEET_FB_INTF1_PAGE, 0x1000, kIODirectionInOut);
+		map = md != NULL ? md->map(kIOMapInhibitCache) : NULL;
+		if (map == NULL) {
+			sweet_fb_refresh_note("INTF1 not mapped");
+			OSSafeReleaseNULL(md);
+			return false;
+		}
+		te = (volatile uint32_t *)(map->getVirtualAddress() + SWEET_FB_INTF1_OFF);
+	}
+	uint32_t height = te[SWEET_FB_TE_HEIGHT / 4] & 0xffff, autorefresh = te[SWEET_FB_TE_AUTOREFRESH / 4];
+	if (!(autorefresh & 0x80000000u) || height < 1000 || height > 4000) {
+		char why[96];
+		snprintf(why, sizeof(why), "tear check not as probed (autorefresh %08x, height %u)", autorefresh, height);
+		sweet_fb_refresh_note(why);
+		OSSafeReleaseNULL(map);
 		OSSafeReleaseNULL(md);
 		return false;
 	}
-	volatile uint32_t *te = (volatile uint32_t *)(map->getVirtualAddress() + SWEET_FB_INTF1_OFF);
-	uint32_t height = te[SWEET_FB_TE_HEIGHT / 4] & 0xffff, autorefresh = te[SWEET_FB_TE_AUTOREFRESH / 4];
-	if (!(autorefresh & 0x80000000u) || height < 1000 || height > 4000) {
-		IOLog("SWEET FB: panel refresh: INTF1 tear check not as probed (autorefresh %08x, height %u): 60 Hz\n",
-		    autorefresh, height);
-		map->release();
-		md->release();
-		return false;
-	}
-	/* frame starts = the line counter going back down; 7 of them (~100 ms), at most 300 ms */
-	uint64_t began = mach_absolute_time(), limit, first = 0, last = 0, t;
+	/*
+	 * Frame starts = the line counter going back down, for 300 ms. 2026-12-19 (relish20, hotdogg): the average over
+	 * 7 starts came out 29.7 and 24.2 ms while the panel ran at 11.15 ms (vsyncprobe): frames were missed, and 24.2 ms
+	 * was taken as the period (41 Hz published). A missed frame only makes an interval a multiple of the period, so
+	 * the period is the SHORTEST interval, taken only when at least 3 intervals agree with it within 2%.
+	 */
+	uint64_t began = mach_absolute_time(), limit, prevStart = 0, t;
 	nanoseconds_to_absolutetime(300 * NSEC_PER_MSEC, &limit);
-	unsigned starts = 0;
+	uint64_t iv[40];
+	unsigned starts = 0, n = 0;
 	uint32_t prev = te[SWEET_FB_TE_LINE / 4] & 0xffff;
-	while (starts < 7 && (t = mach_absolute_time()) - began < limit) {
+	while (n < 40 && (t = mach_absolute_time()) - began < limit) {
 		uint32_t line = te[SWEET_FB_TE_LINE / 4] & 0xffff;
 		if (line + 16 < prev) {
-			if (starts++ == 0) {
-				first = t;
+			if (starts++ != 0) {
+				iv[n++] = t - prevStart;
 			}
-			last = t;
+			prevStart = t;
 		}
 		prev = line;
 	}
-	uint64_t ns = 0;
-	if (starts >= 3) {
-		absolutetime_to_nanoseconds(last - first, &ns);
-		ns /= starts - 1;
+	uint64_t shortest = 0;
+	for (unsigned i = 0; i < n; i++) {
+		uint64_t ins = 0;
+		absolutetime_to_nanoseconds(iv[i], &ins);
+		iv[i] = ins;
+		if (ins >= 5000000 && (shortest == 0 || ins < shortest)) {      /* < 5 ms: not a frame (200 Hz) */
+			shortest = ins;
+		}
 	}
-	if (ns < 8000000 || ns > 25000000) {       /* 40 - 125 Hz, or nothing */
-		IOLog("SWEET FB: panel refresh: %u frame starts in 300 ms (%llu ns each): 60 Hz\n", starts, ns);
-		map->release();
-		md->release();
+	unsigned agree = 0;
+	uint64_t sum = 0;
+	for (unsigned i = 0; i < n; i++) {
+		if (shortest != 0 && iv[i] >= shortest && iv[i] <= shortest + shortest / 50) {
+			agree++;
+			sum += iv[i];
+		}
+	}
+	uint64_t ns = agree != 0 ? sum / agree : 0;
+	if (agree < 3 || ns < 8000000 || ns > 25000000) {       /* 40 - 125 Hz */
+		char why[160];
+		snprintf(why, sizeof(why), "%u frame starts in 300 ms, shortest %llu ns, %u agree (%llu %llu %llu %llu ns ...)",
+		    starts, shortest, agree, n > 0 ? iv[0] : 0, n > 1 ? iv[1] : 0, n > 2 ? iv[2] : 0, n > 3 ? iv[3] : 0);
+		sweet_fb_refresh_note(why);
+		OSSafeReleaseNULL(map);
+		OSSafeReleaseNULL(md);
 		return false;
 	}
-	sweet_fb_te = te;                       /* md and map stay for good */
+	if (sweet_fb_te == NULL) {
+		sweet_fb_te = te;               /* md and map stay for good */
+	}
 	sweet_fb_te_height = height;
 	sweet_fb_period_ns = ns;
-	IOLog("SWEET FB: panel refresh measured: %llu ns a frame = %llu.%03llu Hz (%u lines, %u frame starts)\n", ns,
-	    1000000000000ull / ns / 1000, 1000000000000ull / ns % 1000, height, starts);
+	char got[128];
+	snprintf(got, sizeof(got), "measured %llu ns from %u of %u intervals (%u frame starts)", ns, agree, n, starts);
+	sweet_fb_refresh_note(got);
+	IOLog("SWEET FB: panel refresh measured: %llu ns a frame = %llu.%03llu Hz (%u lines, %u of %u intervals)\n", ns,
+	    1000000000000ull / ns / 1000, 1000000000000ull / ns % 1000, height, agree, n);
 	return true;
 }
+
+/* 2026-12-19: up to 6 attempts, 100 ms apart (see sweet_fb_refresh_why); force: measure even when already locked */
+static bool
+sweet_fb_measure_refresh_retry(bool force)
+{
+	if (!force && sweet_fb_te != NULL) {
+		return true;
+	}
+	sweet_fb_refresh_why[0] = 0;
+	for (sweet_fb_refresh_tries = 1; sweet_fb_refresh_tries <= 6; sweet_fb_refresh_tries++) {
+		if (sweet_fb_measure_refresh()) {
+			return true;
+		}
+		uint32_t lock = 1;
+		(void)PE_parse_boot_argn("sweetfblock", &lock, sizeof(lock));
+		if (!lock) {
+			return false;
+		}
+		IOSleep(100);
+	}
+	sweet_fb_refresh_tries = 6;
+	return false;
+}
+
+static int
+sysctl_sweet_fb_refresh SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[400];
+	uint64_t ns = sweet_fb_period_ns;
+	int n;
+	if (sweet_fb_te != NULL && ns != 0) {
+		n = snprintf(buf, sizeof(buf), "locked to the panel: %llu ns = %llu.%03llu Hz, timer %u us, %u attempt(s)%s%s",
+		    ns, 1000000000000ull / ns / 1000, 1000000000000ull / ns % 1000, sweet_fb_vsync_us, sweet_fb_refresh_tries,
+		    sweet_fb_refresh_why[0] ? "; earlier: " : "", sweet_fb_refresh_why);
+	} else {
+		n = snprintf(buf, sizeof(buf), "NOT locked (%s): timer %u us, %u attempt(s); %s",
+		    sweet_fb_vsync_arg ? "sweetfb_vsync" : "measurement failed", sweet_fb_vsync_us, sweet_fb_refresh_tries,
+		    sweet_fb_refresh_why[0] ? sweet_fb_refresh_why : "no reason recorded");
+	}
+	if (n < 0) {
+		n = 0;
+	} else if ((size_t)n >= sizeof(buf)) {
+		n = sizeof(buf) - 1;
+	}
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_refresh, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
+    sysctl_sweet_fb_refresh, "A", "SweetFramebuffer: the panel refresh lock, and why it failed if it did (2026-12-19)");
 
 /*
  * 0199: the panel's 90 Hz mode. The OnePlus 7 Pro's Samsung panel takes DCS 0x53 (write CTRL display) 0x30 for
@@ -403,19 +511,89 @@ extern "C" void sweet_hid_set_clamshell(int active, uint32_t width, uint32_t hei
 #define FBDP_DMA0_STRIDE        0x23024u
 #define FBDP_SPLASH_PA          0x9d200000ull   /* cont-splash 0x9c000000 + 0x1200000 */
 #define FBDP_SPLASH_END         0x9e400000ull   /* cont-splash end (0x2400000 long) */
-static uint32_t sweet_fbdp_mode;                /* boot-arg sweetfb_dp */
+static uint32_t sweet_fbdp_mode;                /* boot-arg sweetfb_dp (macOS default 1: DP allowed) */
 static int sweet_fbdp_on;                       /* kern.sweet_fb_dp_on */
+/*
+ * 2026-12-14: DP display modes. The DP desktop was 1920x1080 at 60 Hz for the whole boot (boot-arg sweetfb_dp), the
+ * phone panel showed it stretched when undocked, and macOS saw one mode. Now the mode follows the monitor: dpaux
+ * writes the EDID modes it can drive (kern.sweet_fb_dp_modes) and the mode it trained (kern.sweet_fb_dp_mode) before
+ * it turns the DP desktop on; the framebuffer then takes that size, publishes the monitor's modes (TimingElements)
+ * and tells WindowServer (hotplug notification). A mode WindowServer picks (SetDigitalOutMode, selector 0x17) is left
+ * in kern.sweet_fb_dp_want for relish-dockd, which retimes the link with dpaux. Undocked, the panel at its own size.
+ * sweet_fbdp_retiming: frames are held while dpaux changes the timing (the panel stays off, no hotplug).
+ */
+static uint32_t sweet_fbdp_w = FBDP_W, sweet_fbdp_h = FBDP_H, sweet_fbdp_mhz = 60000;
+static int sweet_fbdp_retiming;
+struct sweet_fbdp_modeent {
+	uint32_t w, h, mhz;
+	bool pref;
+};
+#define SWEET_FBDP_MODES        24
+#define SWEET_FBDP_ID0          100u            /* TimingElements ID of DP mode 0 (the panel's mode is ID 1) */
+static struct sweet_fbdp_modeent sweet_fbdp_modes[SWEET_FBDP_MODES];
+static unsigned sweet_fbdp_nmodes;
+static uint32_t sweet_fbdp_want_id;             /* a DP mode WindowServer chose that is not on the link yet */
+static uint64_t sweet_fbdp_panel_pa, sweet_fbdp_panel_bytes;    /* the panel's memory: second buffer while docked */
+static uintptr_t sweet_fbdp_panel_cpu;
+static inline bool
+sweet_fbdp_active(void)
+{
+	return sweet_fbdp_on || sweet_fbdp_retiming;    /* the DP desktop owns the frames (and the panel's memory) */
+}
+static void sweet_fbdp_changed(int on, bool retimed);   /* after the class: the framebuffer takes the new state */
 static struct {
 	IOMemoryMap *bufmap[2];
 	uint64_t pa[2];
 	uint8_t *cpu[2];
 	uint32_t pitch;
+	IOMemoryMap *regmap;                    /* the splash region's upper half, mapped once */
+	uint8_t *regcpu;
 	unsigned front;                         /* the buffer DMA0 was last flipped to */
 	volatile uint32_t *mdp;
 	IOMemoryMap *map;
 	uint64_t flips, waits, dropped;
 	const uint32_t *last;                   /* the compose buffer, for the first frame on enable */
 } sweet_fbdp;
+
+/*
+ * The DP buffers for a w x h desktop (2026-12-14: any size, was 1920x1080 only). Both in the upper half of the
+ * splash region when two fit (up to ~1920x1200); otherwise buffer 0 there and buffer 1 in the panel's own memory,
+ * which nothing shows while docked (up to ~2560x1600). false: the size does not fit; nothing changed.
+ */
+static bool
+fbdp_layout(uint32_t w, uint32_t h)
+{
+	if (sweet_fbdp.regcpu == NULL || w < 320 || h < 200 || w > 4096 || h > 4096) {
+		return false;
+	}
+	const uint32_t pitch = w * 4;
+	const uint64_t len = round_page_64((uint64_t)pitch * h), region = FBDP_SPLASH_END - FBDP_SPLASH_PA;
+	const uint64_t second = (len + 0xffffull) & ~0xffffull;
+	uint64_t pa1;
+	uint8_t *cpu1;
+	if (second + len <= region) {
+		pa1 = FBDP_SPLASH_PA + second;
+		cpu1 = sweet_fbdp.regcpu + second;
+	} else if (len <= region && sweet_fbdp_panel_cpu != 0 && len <= sweet_fbdp_panel_bytes) {
+		pa1 = sweet_fbdp_panel_pa;
+		cpu1 = (uint8_t *)sweet_fbdp_panel_cpu;
+	} else {
+		IOLog("SWEET FB: DP: %ux%u does not fit the buffers (%llu KB each)\n", w, h, len >> 10);
+		return false;
+	}
+	sweet_fbdp.pa[0] = FBDP_SPLASH_PA;
+	sweet_fbdp.cpu[0] = sweet_fbdp.regcpu;
+	sweet_fbdp.pa[1] = pa1;
+	sweet_fbdp.cpu[1] = cpu1;
+	sweet_fbdp.pitch = pitch;
+	sweet_fbdp_w = w;
+	sweet_fbdp_h = h;
+	bzero(sweet_fbdp.cpu[0], (size_t)pitch * h);
+	bzero(sweet_fbdp.cpu[1], (size_t)pitch * h);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	IOLog("SWEET FB: DP: buffers %#llx and %#llx for %ux%u (pitch %u)\n", sweet_fbdp.pa[0], sweet_fbdp.pa[1], w, h, pitch);
+	return true;
+}
 
 static void
 fbdp_alloc(void)
@@ -424,39 +602,28 @@ fbdp_alloc(void)
 	 * In the upper half of the bootloader's 36 MB cont-splash region (0x9c000000 + 0x2400000, reserved, never XNU's):
 	 * the panel frame ends at 0x9d122000, the DSI packet page is 0x9d124000. The display controller already reads
 	 * this region (its IOMMU may map only the splash). 2026-12-09 v52: a contiguous IOBufferMemoryDescriptor below
-	 * 4 GB was not available at boot (pa 0).
+	 * 4 GB was not available at boot (pa 0). 2026-12-14: the whole upper half mapped once; fbdp_layout cuts it up.
 	 */
-	sweet_fbdp.pitch = FBDP_W * 4;
-	const uint64_t len = round_page_64((uint64_t)sweet_fbdp.pitch * FBDP_H);
-	const uint64_t pa[2] = { FBDP_SPLASH_PA, FBDP_SPLASH_PA + ((len + 0xffffull) & ~0xffffull) };
-	if (pa[1] + len > FBDP_SPLASH_END) {
-		IOLog("SWEET FB: DP: buffers do not fit the splash region\n");
+	const uint64_t region = FBDP_SPLASH_END - FBDP_SPLASH_PA;
+	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(FBDP_SPLASH_PA, region, kIODirectionInOut);
+	IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
+	if (map == NULL) {
+		IOLog("SWEET FB: DP: splash region %#llx not mapped\n", FBDP_SPLASH_PA);
+		OSSafeReleaseNULL(md);
 		return;
 	}
-	for (unsigned i = 0; i < 2; i++) {
-		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa[i], len, kIODirectionInOut);
-		IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
-		if (map == NULL) {
-			IOLog("SWEET FB: DP: buffer %u at %#llx not mapped\n", i, pa[i]);
-			OSSafeReleaseNULL(md);
-			sweet_fbdp.pa[0] = sweet_fbdp.pa[1] = 0;
-			return;
-		}
-		sweet_fbdp.bufmap[i] = map;
-		sweet_fbdp.cpu[i] = (uint8_t *)map->getVirtualAddress();
-		bzero(sweet_fbdp.cpu[i], (size_t)len);
-		sweet_fbdp.pa[i] = pa[i];
+	sweet_fbdp.regmap = map;
+	sweet_fbdp.regcpu = (uint8_t *)map->getVirtualAddress();
+	if (!fbdp_layout(sweet_fbdp_w, sweet_fbdp_h)) {
+		sweet_fbdp.pa[0] = sweet_fbdp.pa[1] = 0;
 	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	IOLog("SWEET FB: DP: buffers %#llx and %#llx (%u x %u, pitch %u, in the splash region)\n", sweet_fbdp.pa[0],
-	    sweet_fbdp.pa[1], FBDP_W, FBDP_H, sweet_fbdp.pitch);
 }
 
 /* one composed 1920x1080 frame into the hidden buffer, then DMA0 flipped to it; false: not on */
 static bool
 fbdp_present(const uint32_t *frame, uint32_t w, uint32_t h)
 {
-	if (!sweet_fbdp_on || sweet_fbdp.mdp == NULL || frame == NULL || w != FBDP_W || h != FBDP_H) {
+	if (!sweet_fbdp_on || sweet_fbdp.mdp == NULL || frame == NULL || w != sweet_fbdp_w || h != sweet_fbdp_h) {
 		return false;
 	}
 	volatile uint32_t *mdp = sweet_fbdp.mdp;
@@ -490,7 +657,7 @@ sysctl_sweet_fb_dp SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char buf[256];
 	int n = snprintf(buf, sizeof(buf), "mode %u w %u h %u pitch %u pa0 %#llx pa1 %#llx on %d front %u flips %llu waits %llu "
-	    "dropped %llu dma0", sweet_fbdp_mode, FBDP_W, FBDP_H, sweet_fbdp.pitch, sweet_fbdp.pa[0], sweet_fbdp.pa[1], sweet_fbdp_on,
+	    "dropped %llu dma0", sweet_fbdp_mode, sweet_fbdp_w, sweet_fbdp_h, sweet_fbdp.pitch, sweet_fbdp.pa[0], sweet_fbdp.pa[1], sweet_fbdp_on,
 	    sweet_fbdp.front, sweet_fbdp.flips, sweet_fbdp.waits, sweet_fbdp.dropped);
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
@@ -507,10 +674,15 @@ sysctl_sweet_fb_dp_on SYSCTL_HANDLER_ARGS
 		return err;
 	}
 	if (v == 0) {
+		bool was = sweet_fbdp_active();
 		sweet_fbdp_on = 0;
+		sweet_fbdp_retiming = 0;
 		/* Restore absolute touch mapping as the external scanout is taken offline. */
 		sweet_hid_set_clamshell(0, 0, 0);
 		IOLog("SWEET FB: DP: off (%llu flips)\n", sweet_fbdp.flips);
+		if (was) {
+			sweet_fbdp_changed(0, false);   /* back to the panel's mode, WindowServer told */
+		}
 		return 0;
 	}
 	if (!sweet_fbdp_mode || sweet_fbdp.pa[0] == 0 || sweet_fbdp.pa[1] == 0) {
@@ -528,26 +700,39 @@ sysctl_sweet_fb_dp_on SYSCTL_HANDLER_ARGS
 	}
 	volatile uint32_t *mdp = sweet_fbdp.mdp;
 	uint32_t size = mdp[FBDP_DMA0_SRC_SIZE / 4], src = mdp[FBDP_DMA0_SRC0 / 4], stride = mdp[FBDP_DMA0_STRIDE / 4];
-	if (size != ((FBDP_H << 16) | FBDP_W) || stride != sweet_fbdp.pitch || (src != (uint32_t)sweet_fbdp.pa[0] &&
+	if (size != ((sweet_fbdp_h << 16) | sweet_fbdp_w) || stride != sweet_fbdp.pitch || (src != (uint32_t)sweet_fbdp.pa[0] &&
 	    src != (uint32_t)sweet_fbdp.pa[1])) {
 		IOLog("SWEET FB: DP: DMA0 not set up for the DP buffers (size %08x src %08x stride %u): not on\n", size, src,
 		    stride);
 		return EINVAL;
 	}
 	sweet_fbdp.front = src == (uint32_t)sweet_fbdp.pa[1] ? 1u : 0u;
-	if (sweet_fbdp.last != NULL) {
-		memcpy(sweet_fbdp.cpu[0], sweet_fbdp.last, (size_t)FBDP_W * FBDP_H * 4);
-		memcpy(sweet_fbdp.cpu[1], sweet_fbdp.last, (size_t)FBDP_W * FBDP_H * 4);
-		__asm__ volatile ("dsb sy" ::: "memory");
-	}
+	bool retimed = sweet_fbdp_retiming != 0;
+	sweet_fbdp_retiming = 0;
 	sweet_fbdp_on = 1;
 	/* Switch the same touch stream before reporting the external scanout active. */
-	sweet_hid_set_clamshell(1, FBDP_W, FBDP_H);
-	IOLog("SWEET FB: DP: on, DMA0 on buffer %u\n", sweet_fbdp.front);
+	sweet_hid_set_clamshell(1, sweet_fbdp_w, sweet_fbdp_h);
+	IOLog("SWEET FB: DP: on at %ux%u %u.%03u Hz, DMA0 on buffer %u%s\n", sweet_fbdp_w, sweet_fbdp_h, sweet_fbdp_mhz / 1000,
+	    sweet_fbdp_mhz % 1000, sweet_fbdp.front, retimed ? " (retimed)" : "");
+	sweet_fbdp_changed(1, retimed);         /* the desktop takes the DP size; WindowServer told unless it asked */
 	return 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_fb_dp_on, "I",
     "SweetFramebuffer: frames to the DisplayPort buffers");
+#endif
+
+#if XNU_TARGET_OS_OSX
+/*
+ * 2026-12-13: DP frames at swap. A swap's frame waited for the 60 Hz timer below, which composed it and flipped the
+ * DisplayPort buffer; SwapWait held WindowServer until then (12 ms a call, 5 s of every 5 s while a window was
+ * dragged), and the timer itself slipped to ~48 Hz (each timeout counted from after the tick's own 3.4 ms compose):
+ * 215 of 314 swaps shown, ~43 fps. With kern.sweet_fb_dp_at_swap=1 (default) a swap wakes the DP present worker
+ * (sweet_fbdp_worker, 2026-12-14), which waits for the frame's GPU work, composes and flips at once; the MDP takes the
+ * flip at its own vsync, and the timer only shows what a busy present left behind. 0: at the timer only, as before.
+ */
+static int sweet_fb_dp_at_swap = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_fb_dp_at_swap, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_dp_at_swap, 0,
+    "SweetFramebuffer DP: compose and flip a frame at its swap (1, default) or at the 60 Hz timer only (0)");
 #endif
 
 /* 0198: the vsync timer's next timeout, so that it fires at the start of the panel's next frame */
@@ -556,7 +741,23 @@ sweet_fb_next_tick_us(void)
 {
 #if XNU_TARGET_OS_OSX
 	if (sweet_fbdp_on || sweet_fb_force_timer_vsync) {
-		return 16667;                   /* DP: the panel's TE no longer runs */
+		/*
+		 * DP: the panel's TE no longer runs. Ticks on a fixed 16.667 ms grid (2026-12-13): a timeout counted
+		 * from the end of the tick's work ran the timer at ~48 Hz; a missed tick is skipped, not crowded in.
+		 */
+		static uint64_t next;
+		uint64_t period = 0;
+		/* 2026-12-14: at the DP mode's refresh (kern.sweet_fb_dp_mode), 60 Hz otherwise */
+		uint32_t mhz = sweet_fbdp_on && sweet_fbdp_mhz >= 24000 && sweet_fbdp_mhz <= 240000 ? sweet_fbdp_mhz : 60000;
+		nanoseconds_to_absolutetime(1000000000000ull / mhz, &period);
+		uint64_t now = mach_absolute_time();
+		next = (next == 0 || next + period < now) ? now + period : next + period;
+		while (next <= now) {
+			next += period;
+		}
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(next - now, &ns);
+		return (uint32_t)(ns / 1000) + 1;
 	}
 #endif
 	if (sweet_fb_te == NULL) {
@@ -639,6 +840,8 @@ class IOMobileFramebuffer : public IOService {
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
 
 class IOMobileFramebufferUserClient;
+class AppleCLCD;
+static AppleCLCD *gSweetCLCD;           /* the framebuffer, for the DP mode sysctls (2026-12-14) and kern.sweet_fb_relock */
 
 class AppleCLCD : public IOMobileFramebuffer {
 	OSDeclareDefaultStructors(AppleCLCD);
@@ -693,6 +896,10 @@ public:
 	void          presentRotated(uintptr_t dst);
 	void pauseConsole(void);
 	void publishRefresh(void);
+	uint32_t      fPanelLW, fPanelLH;       /* macOS: the panel's logical size (the undocked mode) */
+	vm_size_t     fComposeBytes, fComposeXBytes;    /* what fCompose / fComposeX were allocated with */
+	void          applyDisplayMode(uint32_t w, uint32_t h);
+	void          notifyHotplug(uint64_t a0, uint64_t a1);
 	bool presentScaled(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy,
 	    int32_t w, int32_t h);
 };
@@ -852,15 +1059,17 @@ AppleCLCD::start(IOService *provider)
 		sweet_fb_logical_w = fWidth / div;
 		sweet_fb_logical_h = fHeight / div;
 	}
+	/*
+	 * 2026-12-14: DP is allowed by default (sweetfb_dp=0 turns it off), and the desktop no longer takes the DP size
+	 * for the whole boot: undocked it is the panel's (sweetfb_rot/sweetfb_div above; rot 0 div 1 = native 1440x3120,
+	 * drawn 1:1), docked the monitor's mode (sweet_fbdp_changed).
+	 */
+	sweet_fbdp_mode = 1;
 	(void)PE_parse_boot_argn("sweetfb_dp", &sweet_fbdp_mode, sizeof(sweet_fbdp_mode));
-	if (sweet_fbdp_mode) {
-		sweet_fbdp_mode = 1;
-		sweet_fb_logical_w = FBDP_W;    /* 2026-12-09: the DP desktop; the panel shows it stretched until DP is up */
-		sweet_fb_logical_h = FBDP_H;
-	}
+	sweet_fbdp_mode = sweet_fbdp_mode ? 1 : 0;
 	fRotA = NULL;
 	fRotB = NULL;
-	if (fRot != 0 || div != 1 || sweet_fbdp_mode) {
+	if (fRot != 0 || div != 1) {
 		fRotA = (uint32_t *)IOMallocData((vm_size_t)fWidth * 4);
 		fRotB = (uint32_t *)IOMallocData((vm_size_t)fHeight * 4);
 		if (fRotA == NULL || fRotB == NULL) {
@@ -938,6 +1147,15 @@ AppleCLCD::start(IOService *provider)
 	fClients = OSArray::withCapacity(4);
 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
+#if XNU_TARGET_OS_OSX
+	/* 2026-12-14: the panel's mode, to return to on undock; the panel's memory as the second DP buffer */
+	fPanelLW = fLogicalW;
+	fPanelLH = fLogicalH;
+	sweet_fbdp_panel_pa = fPhys;
+	sweet_fbdp_panel_cpu = fPixels;
+	sweet_fbdp_panel_bytes = (uint64_t)fRowBytes * fHeight;
+#endif
+	gSweetCLCD = this;
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
 		IOLog("SWEET FB: setup failed\n");
@@ -971,7 +1189,8 @@ AppleCLCD::start(IOService *provider)
 	}
 	sweet_fb_vsync_us = 1000000 / vsyncHz;
 	sweet_fb_panel_90hz();                          /* 0199: before the panel's refresh is measured */
-	if (sweet_fb_measure_refresh() && !vsyncArg) {   /* 0198 */
+	sweet_fb_vsync_arg = vsyncArg;
+	if (!vsyncArg && sweet_fb_measure_refresh_retry(false)) {   /* 0198; 2026-12-19: retried, not measured at all with sweetfb_vsync */
 		sweet_fb_vsync_us = (uint32_t)(sweet_fb_period_ns / 1000);
 		IOLog("SWEET FB: vsync from the panel: %u us, at each frame's start\n", sweet_fb_vsync_us);
 	} else {
@@ -1578,6 +1797,11 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		 * (~0.5 s), each under fPresentLock so no present runs at the same time; nothing presents while off.
 		 */
 		uint32_t step = fb->fFadeStep;
+#if XNU_TARGET_OS_OSX
+		if (sweet_fbdp_active()) {
+			step = SWEET_FB_OFF_CLEARS;     /* 2026-12-14: docked, the panel's memory may be a DP buffer */
+		}
+#endif
 		if (step < SWEET_FB_OFF_CLEARS) {
 			fb->fFadeStep = step + 1;
 		}
@@ -1678,8 +1902,17 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 				sender->setTimeoutUS(sweet_fb_next_tick_us());
 				return;
 			}
-			if (!flipped && !fb->presentComposed(rec)) {        /* 0170 */
-				fb->present(rec);
+			/* 2026-12-13: under the present lock (a DP frame at swap composes in fCompose too) */
+			if (!flipped) {
+				if (fb->fPresentLock != NULL) {
+					IOLockLock(fb->fPresentLock);
+				}
+				if (!fb->presentComposed(rec)) {        /* 0170 */
+					fb->present(rec);
+				}
+				if (fb->fPresentLock != NULL) {
+					IOLockUnlock(fb->fPresentLock);
+				}
 			}
 		}
 		fb->shown(rec);                         /* 0169 */
@@ -1767,6 +2000,65 @@ put32(uint8_t *p, uint32_t off, uint32_t v)
 }
 
 static uint32_t sweet_fb_persist_logged;
+
+#if XNU_TARGET_OS_OSX
+/*
+ * 2026-12-14: the DP present worker (sweet_fb_dp_at_swap). relish18 composed and flipped in the swapping thread itself:
+ * WindowServer then waited there for its frame's GPU work, the 3.4 ms compose and the flip of the frame before (13 ms
+ * a swap), and its frames came every 45-50 ms instead of 24. Now swap() only wakes this kernel thread, which takes the
+ * newest pending frame, waits for its GPU work (at most 50 ms), composes and flips; SwapWait waits for that, not for
+ * a timer tick.
+ */
+static int sweet_fbdp_worker_wake;      /* the event swap() wakes */
+static int sweet_fbdp_worker_started;
+
+static void
+sweet_fbdp_worker(void *arg, wait_result_t wr __unused)
+{
+	AppleCLCD *fb = (AppleCLCD *)arg;
+	uint8_t *rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+	if (rec == NULL) {
+		IOLog("SWEET FB: DP present worker: no memory; frames at the timer only\n");
+		__atomic_store_n(&sweet_fbdp_worker_started, 0, __ATOMIC_RELAXED);
+		return;
+	}
+	IOLog("SWEET FB: DP present worker running\n");
+	for (;;) {
+		IOLockLock(fb->fLock);
+		bool have = fb->fDirty && !fb->fPowerOff && sweet_fbdp_on && sweet_fb_dp_at_swap;
+		uint32_t fence = fb->fPendingFence;
+		if (have) {
+			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+		} else {
+			assert_wait((event_t)&sweet_fbdp_worker_wake, THREAD_UNINT);
+		}
+		IOLockUnlock(fb->fLock);
+		if (!have) {
+			thread_block(THREAD_CONTINUE_NULL);
+			continue;
+		}
+		if (fence != 0) {
+			(void)sweet_gpu_wait_fence_ns(fence, 50000000ull);
+		}
+		IOLockLock(fb->fPresentLock);
+		IOLockLock(fb->fLock);
+		bool still = fb->fDirty && memcmp(fb->fPending, rec, SWEET_FB_SWAP_REC_SIZE) == 0;
+		if (still) {
+			fb->fDirty = false;
+		}
+		IOLockUnlock(fb->fLock);
+		if (still && !fb->presentComposed(rec)) {
+			fb->present(rec);
+		}
+		IOLockUnlock(fb->fPresentLock);
+		if (still) {
+			sweet_fb_stats.at_swap++;
+			fb->shown(rec);
+		}
+		/* not still: a newer frame came meanwhile; the loop takes it */
+	}
+}
+#endif
 
 void
 AppleCLCD::swap(const uint8_t *rec_in)
@@ -1913,6 +2205,21 @@ AppleCLCD::swap(const uint8_t *rec_in)
 			this->shown(rec);               /* 0169 */
 		}
 	}
+#if XNU_TARGET_OS_OSX
+	/* DP frames at swap: the present worker (sweet_fbdp_worker above) takes it; this thread goes on at once */
+	if (sweet_fbdp_on && sweet_fb_dp_at_swap && !fPowerOff && fPresentLock != NULL) {
+		int zero = 0;
+		if (__atomic_compare_exchange_n(&sweet_fbdp_worker_started, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+			thread_t t = THREAD_NULL;
+			if (kernel_thread_start(sweet_fbdp_worker, this, &t) == KERN_SUCCESS) {
+				thread_deallocate(t);
+			} else {
+				IOLog("SWEET FB: DP present worker did not start; frames at the timer only\n");
+			}
+		}
+		thread_wakeup((event_t)&sweet_fbdp_worker_wake);
+	}
+#endif
 }
 
 /*
@@ -2263,6 +2570,54 @@ sweet_fb_number(OSDictionary *d, const char *key, uint64_t value)
  * MiniIOMobileFramebuffer found for the same userland (oosexgang/hakios-xnu-kernel, publishRefresh/publishModes,
  * APSL), written here for this driver. Boot-arg sweetfb_refresh=N (default 60).
  */
+/* one TimingElements entry (SkyLight reads ID, Score, IsVirtual, HorizontalAttributes and VerticalAttributes: Active and
+ * PreciseSyncRate, Hz in 16.16; the rest as hakios published them) */
+static OSDictionary *
+sweet_fb_timing(uint32_t id, uint32_t w, uint32_t h, uint64_t rate16, uint32_t score, OSArray *colors)
+{
+	OSDictionary *timing = OSDictionary::withCapacity(8);
+	OSDictionary *horizontal = OSDictionary::withCapacity(4);
+	OSDictionary *vertical = OSDictionary::withCapacity(4);
+	if (timing == NULL || horizontal == NULL || vertical == NULL) {
+		OSSafeReleaseNULL(timing);
+		OSSafeReleaseNULL(horizontal);
+		OSSafeReleaseNULL(vertical);
+		return NULL;
+	}
+	sweet_fb_number(horizontal, "Active", w);
+	sweet_fb_number(horizontal, "Total", w);
+	sweet_fb_number(horizontal, "SyncRate", rate16);
+	sweet_fb_number(horizontal, "PreciseSyncRate", rate16);
+	sweet_fb_number(vertical, "Active", h);
+	sweet_fb_number(vertical, "Total", h);
+	sweet_fb_number(vertical, "SyncRate", rate16);
+	sweet_fb_number(vertical, "PreciseSyncRate", rate16);
+	sweet_fb_number(timing, "ID", id);
+	sweet_fb_number(timing, "Score", score);
+	timing->setObject("IsVirtual", kOSBooleanFalse);
+	timing->setObject("IsOverscanned", kOSBooleanFalse);
+	timing->setObject("HorizontalAttributes", horizontal);
+	timing->setObject("VerticalAttributes", vertical);
+	timing->setObject("ColorModes", colors);
+	horizontal->release();
+	vertical->release();
+	return timing;
+}
+
+/*
+ * 0154: the refresh CoreAnimation clocks its frames by. iOS 16's window server never asks this driver for vsync
+ * notifications (mtl2 run 14: selector 72 never called, 0 vsyncs sent; per frame SwapBegin, SwapEnd, two
+ * SwapWait); it runs a clock of its own at the rate it reads from the property IOMFBDisplayRefresh
+ * (displayMinRefreshInterval, displayMaxRefreshInterval, displayRefreshStep in 2^-32 s; displayRefreshStepMachTime
+ * in mach_absolute_time ticks), and takes the display's modes from TimingElements/ColorElements (SyncRate 16.16 Hz).
+ * We published neither, and swaps came 34-50 ms apart with the CPU and the GPU idle. What hakios's
+ * MiniIOMobileFramebuffer found for the same userland (oosexgang/hakios-xnu-kernel, publishRefresh/publishModes,
+ * APSL), written here for this driver. Boot-arg sweetfb_refresh=N (default 60).
+ * macOS 2026-12-14: called again on every dock, undock and DP mode change. Undocked: the panel's one mode (native,
+ * drawn 1:1; macOS offers its own scaled "looks like" sizes on top, the 2x fake mode is gone: it was a 720x1560
+ * pixel mode, drawn blurry). Docked: the monitor's modes from dpaux (IDs from SWEET_FBDP_ID0, the EDID's preferred
+ * one Score 90, the others 10), at the DP mode's refresh.
+ */
 void
 AppleCLCD::publishRefresh(void)
 {
@@ -2272,20 +2627,23 @@ AppleCLCD::publishRefresh(void)
 		hz = 60;
 	}
 	/* 0198: the panel's measured period, unless sweetfb_refresh asks for a rate */
-	const uint64_t period_ns = (!hzArg && sweet_fb_period_ns != 0) ? sweet_fb_period_ns : NSEC_PER_SEC / hz;
+	uint64_t period_ns = (!hzArg && sweet_fb_period_ns != 0) ? sweet_fb_period_ns : NSEC_PER_SEC / hz;
+#if XNU_TARGET_OS_OSX
+	const bool dp = sweet_fbdp_active();
+	if (dp && sweet_fbdp_mhz >= 24000 && sweet_fbdp_mhz <= 240000) {
+		period_ns = 1000000000000ull / sweet_fbdp_mhz;
+	}
+#endif
 	uint64_t ticks = 0;
 	nanoseconds_to_absolutetime(period_ns, &ticks);
 	const uint64_t interval = (period_ns << 32) / NSEC_PER_SEC;
 	const uint64_t rate16 = ((uint64_t)NSEC_PER_SEC << 16) / period_ns;      /* Hz, 16.16 */
 	OSDictionary *refresh = OSDictionary::withCapacity(4);
-	OSDictionary *timing = OSDictionary::withCapacity(8);
-	OSDictionary *horizontal = OSDictionary::withCapacity(4);
-	OSDictionary *vertical = OSDictionary::withCapacity(4);
 	OSDictionary *color = OSDictionary::withCapacity(8);
-	OSArray *timings = OSArray::withCapacity(1);
+	OSArray *timings = OSArray::withCapacity(32);
 	OSArray *colors = OSArray::withCapacity(1);
-	if (refresh != NULL && timing != NULL && horizontal != NULL && vertical != NULL && color != NULL &&
-	    timings != NULL && colors != NULL) {
+	unsigned n = 0;
+	if (refresh != NULL && color != NULL && timings != NULL && colors != NULL) {
 		sweet_fb_number(refresh, "displayMinRefreshInterval", interval);
 		sweet_fb_number(refresh, "displayMaxRefreshInterval", interval);
 		sweet_fb_number(refresh, "displayRefreshStep", interval);
@@ -2301,71 +2659,369 @@ AppleCLCD::publishRefresh(void)
 		sweet_fb_number(color, "Score", 1);
 		color->setObject("IsVirtual", kOSBooleanFalse);
 		colors->setObject(color);
-		sweet_fb_number(horizontal, "Active", fLogicalW);
-		sweet_fb_number(horizontal, "Total", fLogicalW);
-		sweet_fb_number(horizontal, "SyncRate", rate16);
-		sweet_fb_number(horizontal, "PreciseSyncRate", rate16);
-		sweet_fb_number(vertical, "Active", fLogicalH);
-		sweet_fb_number(vertical, "Total", fLogicalH);
-		sweet_fb_number(vertical, "SyncRate", rate16);
-		sweet_fb_number(vertical, "PreciseSyncRate", rate16);
-		sweet_fb_number(timing, "ID", 1);
-		sweet_fb_number(timing, "Score", 1);
-		timing->setObject("IsVirtual", kOSBooleanFalse);
-		timing->setObject("IsOverscanned", kOSBooleanFalse);
-		timing->setObject("HorizontalAttributes", horizontal);
-		timing->setObject("VerticalAttributes", vertical);
-		timing->setObject("ColorModes", colors);
-		timings->setObject(timing);
-	#if XNU_TARGET_OS_OSX
-		/* Also advertise a 2x logical HiDPI mode for clients that prefer a
-		 * 720x1560 point space over the full 1440x3120 pixel mode. */
-		OSDictionary *hidpi = OSDictionary::withCapacity(8);
-		OSDictionary *hidpiHorizontal = OSDictionary::withCapacity(4);
-		OSDictionary *hidpiVertical = OSDictionary::withCapacity(4);
-		if (hidpi != NULL && hidpiHorizontal != NULL && hidpiVertical != NULL) {
-			sweet_fb_number(hidpiHorizontal, "Active", fLogicalW / 2);
-			sweet_fb_number(hidpiHorizontal, "Total", fLogicalW / 2);
-			sweet_fb_number(hidpiHorizontal, "SyncRate", rate16);
-			sweet_fb_number(hidpiHorizontal, "PreciseSyncRate", rate16);
-			sweet_fb_number(hidpiVertical, "Active", fLogicalH / 2);
-			sweet_fb_number(hidpiVertical, "Total", fLogicalH / 2);
-			sweet_fb_number(hidpiVertical, "SyncRate", rate16);
-			sweet_fb_number(hidpiVertical, "PreciseSyncRate", rate16);
-			sweet_fb_number(hidpi, "ID", 2);
-			sweet_fb_number(hidpi, "Score", 1);
-			sweet_fb_number(hidpi, "Scale", 2);
-			hidpi->setObject("IsHiDPI", kOSBooleanTrue);
-			hidpi->setObject("IsVirtual", kOSBooleanFalse);
-			hidpi->setObject("IsOverscanned", kOSBooleanFalse);
-			hidpi->setObject("HorizontalAttributes", hidpiHorizontal);
-			hidpi->setObject("VerticalAttributes", hidpiVertical);
-			hidpi->setObject("ColorModes", colors);
-			timings->setObject(hidpi);
+#if XNU_TARGET_OS_OSX
+		if (dp) {
+			bool current = false;
+			for (unsigned i = 0; i < sweet_fbdp_nmodes; i++) {
+				const struct sweet_fbdp_modeent *m = &sweet_fbdp_modes[i];
+				const uint64_t r16 = ((uint64_t)m->mhz << 16) / 1000;
+				OSDictionary *t = sweet_fb_timing(SWEET_FBDP_ID0 + i, m->w, m->h, r16, m->pref ? 90 : 10, colors);
+				if (t != NULL) {
+					timings->setObject(t);
+					t->release();
+					n++;
+				}
+				current |= m->w == sweet_fbdp_w && m->h == sweet_fbdp_h && m->mhz == sweet_fbdp_mhz;
+			}
+			if (!current) {
+				/* the mode on the link is always offered (dpaux gave no list, or one without it) */
+				OSDictionary *t = sweet_fb_timing(SWEET_FBDP_ID0 + SWEET_FBDP_MODES, sweet_fbdp_w, sweet_fbdp_h, rate16,
+				    sweet_fbdp_nmodes ? 10 : 90, colors);
+				if (t != NULL) {
+					timings->setObject(t);
+					t->release();
+					n++;
+				}
+			}
+		} else
+#endif
+		{
+			OSDictionary *t = sweet_fb_timing(1, fLogicalW, fLogicalH, rate16, 90, colors);
+			if (t != NULL) {
+				timings->setObject(t);
+				t->release();
+				n++;
+			}
 		}
-		OSSafeReleaseNULL(hidpi);
-		OSSafeReleaseNULL(hidpiHorizontal);
-		OSSafeReleaseNULL(hidpiVertical);
-	#endif
 		setProperty("TimingElements", timings);
 		setProperty("ColorElements", colors);
-		IOLog("SWEET FB: IOMFBDisplayRefresh %llu.%03llu Hz (interval %llu of 2^-32 s, %llu ticks), %ux%u%s mode(s)\n",
-		    rate16 >> 16, ((rate16 & 0xffff) * 1000) >> 16, interval, ticks, fLogicalW, fLogicalH,
-	#if XNU_TARGET_OS_OSX
-		    " plus 2x HiDPI"
-	#else
-		    ""
-	#endif
-		    );
+		IOLog("SWEET FB: IOMFBDisplayRefresh %llu.%03llu Hz (interval %llu of 2^-32 s, %llu ticks), %ux%u, %u mode(s)\n",
+		    rate16 >> 16, ((rate16 & 0xffff) * 1000) >> 16, interval, ticks, fLogicalW, fLogicalH, n);
 	}
 	OSSafeReleaseNULL(refresh);
-	OSSafeReleaseNULL(timing);
-	OSSafeReleaseNULL(horizontal);
-	OSSafeReleaseNULL(vertical);
 	OSSafeReleaseNULL(color);
 	OSSafeReleaseNULL(timings);
 	OSSafeReleaseNULL(colors);
 }
+
+/*
+ * 2026-12-19: kern.sweet_fb_relock. 1: measure the panel's refresh again (even when locked: the boot-time measurement
+ * can be wrong, relish20 locked to 41 Hz on an 89.7 Hz panel); N >= 4000: take N us as the period (vsyncprobe's
+ * figure) and keep the timer's ticks at the frame's start. Then the timer runs at it and IOMFBDisplayRefresh is
+ * republished; backboardd reads that when it starts, so respring after (killall backboardd). Reads back the period
+ * in us (0: not locked). Nothing happens with boot-arg sweetfb_vsync (a fixed rate).
+ */
+static int
+sysctl_sweet_fb_relock SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int v = sweet_fb_te != NULL ? (int)(sweet_fb_period_ns / 1000) : 0;
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL || v <= 0 || sweet_fb_vsync_arg) {
+		return err;
+	}
+	if (v >= 4000) {
+		if (v > 50000) {
+			return EINVAL;
+		}
+		if (sweet_fb_te == NULL && !sweet_fb_measure_refresh_retry(false)) {
+			/* not even the registers: a plain timer at that rate */
+			sweet_fb_vsync_us = (uint32_t)v;
+			sweet_fb_period_ns = (uint64_t)v * 1000;
+		} else {
+			sweet_fb_period_ns = (uint64_t)v * 1000;
+			sweet_fb_vsync_us = (uint32_t)v;
+		}
+		char why[64];
+		snprintf(why, sizeof(why), "set by hand to %d us", v);
+		sweet_fb_refresh_note(why);
+	} else if (!sweet_fb_measure_refresh_retry(true)) {
+		IOLog("SWEET FB: relock: not measured (%s)\n", sweet_fb_refresh_why);
+		return 0;
+	} else {
+		sweet_fb_vsync_us = (uint32_t)(sweet_fb_period_ns / 1000);
+	}
+	IOLog("SWEET FB: relock: vsync %u us\n", sweet_fb_vsync_us);
+	if (gSweetCLCD != NULL) {
+		gSweetCLCD->publishRefresh();
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_relock, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+    sysctl_sweet_fb_relock, "I", "SweetFramebuffer: 1 = measure the panel refresh again; N >= 4000 = N us (2026-12-19)");
+
+#if XNU_TARGET_OS_OSX
+/*
+ * 2026-12-14: the desktop takes a new size (dock, undock, DP mode change). Under the present lock, so no compose runs
+ * with the old buffers; fCompose and fComposeX are allocated again at the new size by the next compose.
+ */
+void
+AppleCLCD::applyDisplayMode(uint32_t w, uint32_t h)
+{
+	IOLockLock(fPresentLock);
+	IOLockLock(fLock);
+	uint32_t ow = fLogicalW, oh = fLogicalH;
+	if (w != fLogicalW || h != fLogicalH) {
+		if (fCompose != NULL) {
+			IOFreeData(fCompose, fComposeBytes);
+		}
+		if (fComposeX != NULL) {
+			IOFreeData(fComposeX, fComposeXBytes);
+		}
+		fCompose = NULL;
+		fComposeX = NULL;
+		fComposeBytes = fComposeXBytes = 0;
+		sweet_fbdp.last = NULL;
+		fLogicalW = w;
+		fLogicalH = h;
+		sweet_fb_logical_w = w;
+		sweet_fb_logical_h = h;
+		fDirty = fLayerMask != 0;       /* the screen's layers again, at the new size */
+	}
+	IOLockUnlock(fLock);
+	IOLockUnlock(fPresentLock);
+	IOLog("SWEET FB: desktop %ux%u -> %ux%u (%s)\n", ow, oh, w, h, sweet_fbdp_active() ? "DP" : "panel");
+}
+
+/* hotplug notification (type 0) to every client that asked for it: WindowServer reads the modes again */
+void
+AppleCLCD::notifyHotplug(uint64_t a0, uint64_t a1)
+{
+	uint64_t values[2] = { a0, a1 };
+	unsigned sent = 0;
+	IOLockLock(fLock);
+	for (unsigned int i = 0; i < fClients->getCount(); i++) {
+		IOMobileFramebufferUserClient *client = (IOMobileFramebufferUserClient *)fClients->getObject(i);
+		if (client->fFunc[SWEET_FB_NOTIFY_HOTPLUG] != 0) {
+			client->notify(SWEET_FB_NOTIFY_HOTPLUG, values, 2);
+			sent++;
+		}
+	}
+	IOLockUnlock(fLock);
+	IOLog("SWEET FB: hotplug notification (%llu, %llu) to %u client(s)\n", a0, a1, sent);
+}
+
+static void
+sweet_fbdp_changed(int on, bool retimed)
+{
+	AppleCLCD *fb = gSweetCLCD;
+	if (fb == NULL) {
+		return;
+	}
+	if (on) {
+		fb->applyDisplayMode(sweet_fbdp_w, sweet_fbdp_h);
+		if (sweet_fbdp_want_id >= SWEET_FBDP_ID0 && sweet_fbdp_want_id < SWEET_FBDP_ID0 + sweet_fbdp_nmodes) {
+			const struct sweet_fbdp_modeent *m = &sweet_fbdp_modes[sweet_fbdp_want_id - SWEET_FBDP_ID0];
+			if (m->w == sweet_fbdp_w && m->h == sweet_fbdp_h && m->mhz == sweet_fbdp_mhz) {
+				sweet_fbdp_want_id = 0;
+			}
+		}
+	} else {
+		fb->applyDisplayMode(fb->fPanelLW, fb->fPanelLH);
+		sweet_fbdp_want_id = 0;
+	}
+	fb->publishRefresh();
+	if (!retimed) {
+		fb->notifyHotplug(1, 0);        /* a retime is WindowServer's own choice: nothing new to read */
+	}
+}
+
+static int
+sweet_fbdp_parse_uints(const char *s, uint32_t *v, unsigned max)
+{
+	unsigned n = 0;
+	while (*s != 0 && n < max) {
+		while (*s != 0 && (*s < '0' || *s > '9')) {
+			s++;
+		}
+		if (*s == 0) {
+			break;
+		}
+		uint64_t x = 0;
+		while (*s >= '0' && *s <= '9') {
+			x = x * 10 + (uint64_t)(*s - '0');
+			if (x > 0xffffffffull) {
+				return -1;
+			}
+			s++;
+		}
+		v[n++] = (uint32_t)x;
+	}
+	return (int)n;
+}
+
+/*
+ * kern.sweet_fb_dp_modes: the monitor modes dpaux can drive, "WxH@mHz" each, "*" after the EDID's preferred one,
+ * separated by spaces (written by dpaux before it turns the DP desktop on; read back the same way).
+ */
+static int
+sysctl_sweet_fb_dp_modes SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[SWEET_FBDP_MODES * 24 + 1];
+	int at = 0;
+	for (unsigned i = 0; i < sweet_fbdp_nmodes && at < (int)sizeof(buf) - 24; i++) {
+		at += snprintf(buf + at, sizeof(buf) - (size_t)at, "%s%ux%u@%u%s", i ? " " : "", sweet_fbdp_modes[i].w,
+		    sweet_fbdp_modes[i].h, sweet_fbdp_modes[i].mhz, sweet_fbdp_modes[i].pref ? "*" : "");
+	}
+	buf[at] = 0;
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, buf, (size_t)at + 1);
+	}
+	char in[SWEET_FBDP_MODES * 24 + 1];
+	size_t len = req->newlen < sizeof(in) - 1 ? req->newlen : sizeof(in) - 1;
+	int err = SYSCTL_IN(req, in, len);
+	if (err != 0) {
+		return err;
+	}
+	in[len] = 0;
+	struct sweet_fbdp_modeent list[SWEET_FBDP_MODES];
+	unsigned n = 0;
+	const char *p = in;
+	while (*p != 0 && n < SWEET_FBDP_MODES) {
+		uint32_t v[3];
+		const char *tok = p;
+		while (*p != 0 && *p != ' ' && *p != ',' && *p != ';' && *p != '\n') {
+			p++;
+		}
+		char one[32];
+		size_t tl = (size_t)(p - tok) < sizeof(one) - 1 ? (size_t)(p - tok) : sizeof(one) - 1;
+		memcpy(one, tok, tl);
+		one[tl] = 0;
+		while (*p == ' ' || *p == ',' || *p == ';' || *p == '\n') {
+			p++;
+		}
+		if (tl == 0 || sweet_fbdp_parse_uints(one, v, 3) != 3) {
+			continue;
+		}
+		if (v[0] < 320 || v[1] < 200 || v[0] > 4096 || v[1] > 4096 || v[2] < 24000 || v[2] > 240000) {
+			continue;
+		}
+		list[n].w = v[0];
+		list[n].h = v[1];
+		list[n].mhz = v[2];
+		list[n].pref = strchr(one, '*') != NULL;
+		n++;
+	}
+	memcpy(sweet_fbdp_modes, list, sizeof(list[0]) * n);
+	sweet_fbdp_nmodes = n;
+	sweet_fbdp_want_id = 0;
+	IOLog("SWEET FB: DP: %u monitor mode(s) from dpaux\n", n);
+	if (sweet_fbdp_on && gSweetCLCD != NULL) {
+		gSweetCLCD->publishRefresh();
+		gSweetCLCD->notifyHotplug(1, 0);
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp_modes, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_fb_dp_modes, "A", "SweetFramebuffer DP: monitor modes dpaux drives, WxH@mHz (* = preferred)");
+
+/*
+ * kern.sweet_fb_dp_mode: "W H mHz", the mode dpaux is about to drive (before kern.sweet_fb_dp_on=1; the DP buffers
+ * are laid out for it and kern.sweet_fb_dp shows where). Written while the DP desktop is on (a retime): frames are
+ * held until dpaux turns it on again with the new timing; the panel stays off and WindowServer is not told.
+ */
+static int
+sysctl_sweet_fb_dp_mode SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[48];
+	int n = snprintf(buf, sizeof(buf), "%u %u %u", sweet_fbdp_w, sweet_fbdp_h, sweet_fbdp_mhz);
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, buf, (size_t)n + 1);
+	}
+	char in[48];
+	size_t len = req->newlen < sizeof(in) - 1 ? req->newlen : sizeof(in) - 1;
+	int err = SYSCTL_IN(req, in, len);
+	if (err != 0) {
+		return err;
+	}
+	in[len] = 0;
+	uint32_t v[3];
+	if (sweet_fbdp_parse_uints(in, v, 3) != 3 || v[2] < 24000 || v[2] > 240000) {
+		return EINVAL;
+	}
+	AppleCLCD *fb = gSweetCLCD;
+	if (fb == NULL || fb->fPresentLock == NULL) {
+		return ENODEV;
+	}
+	int was = sweet_fbdp_on;
+	if (was) {
+		sweet_fbdp_retiming = 1;        /* the DP desktop keeps the frames (never the panel) while held */
+		sweet_fbdp_on = 0;
+	}
+	IOLockLock(fb->fPresentLock);
+	bool ok = fbdp_layout(v[0], v[1]);
+	if (ok) {
+		sweet_fbdp_mhz = v[2];
+	}
+	IOLockUnlock(fb->fPresentLock);
+	if (!ok) {
+		if (was) {
+			sweet_fbdp_retiming = 0;
+			sweet_fbdp_on = 1;      /* the old timing is still on the link: carry on */
+		}
+		return EINVAL;
+	}
+	IOLog("SWEET FB: DP: mode %ux%u %u.%03u Hz%s\n", v[0], v[1], v[2] / 1000, v[2] % 1000,
+	    was ? " (retime: frames held until kern.sweet_fb_dp_on=1)" : "");
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp_mode, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_fb_dp_mode, "A", "SweetFramebuffer DP: the mode on the link, W H mHz");
+
+/* kern.sweet_fb_dp_want: "ID W H mHz" of the mode WindowServer picked that the link does not have yet, "0" when
+ * none (relish-dockd retimes with dpaux); any write clears it */
+static int
+sysctl_sweet_fb_dp_want SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[64];
+	int n;
+	uint32_t id = sweet_fbdp_want_id;
+	if (id >= SWEET_FBDP_ID0 && id < SWEET_FBDP_ID0 + sweet_fbdp_nmodes) {
+		const struct sweet_fbdp_modeent *m = &sweet_fbdp_modes[id - SWEET_FBDP_ID0];
+		n = snprintf(buf, sizeof(buf), "%u %u %u %u", id, m->w, m->h, m->mhz);
+	} else {
+		n = snprintf(buf, sizeof(buf), "0");
+	}
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, buf, (size_t)n + 1);
+	}
+	sweet_fbdp_want_id = 0;
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp_want, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_fb_dp_want, "A", "SweetFramebuffer DP: the mode WindowServer asked for (ID W H mHz) or 0");
+
+/* kern.sweet_fb_hotplug: "A0 A1" publishes the modes again and sends a hotplug notification with these values (a
+ * test: how WindowServer takes a mode list change) */
+static int
+sysctl_sweet_fb_hotplug SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, "", 1);
+	}
+	char in[48];
+	size_t len = req->newlen < sizeof(in) - 1 ? req->newlen : sizeof(in) - 1;
+	int err = SYSCTL_IN(req, in, len);
+	if (err != 0) {
+		return err;
+	}
+	in[len] = 0;
+	uint32_t v[2] = { 1, 0 };
+	(void)sweet_fbdp_parse_uints(in, v, 2);
+	if (gSweetCLCD == NULL) {
+		return ENODEV;
+	}
+	gSweetCLCD->publishRefresh();
+	gSweetCLCD->notifyHotplug(v[0], v[1]);
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_hotplug, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_fb_hotplug, "A", "SweetFramebuffer: publish the modes and send a hotplug notification, A0 A1");
+#endif
 
 /* From the first macOS GUI swap: the kernel video console stops drawing over the GUI. */
 void
@@ -3113,11 +3769,11 @@ AppleCLCD::presentComposed(const uint8_t *rec, uintptr_t dst, bool force)
 	}
 #if XNU_TARGET_OS_OSX
 	/* The macOS mode is panel-native (composed 1:1) or rotated/scaled by presentRotated (2026-11-22). */
-	if ((fLogicalW != fWidth || fLogicalH != fHeight) && fRotA == NULL) {
+	if ((fLogicalW != fWidth || fLogicalH != fHeight) && fRotA == NULL && !sweet_fbdp_active()) {
 		return false;
 	}
-	if (fRotA != NULL) {
-		force = true;           /* every frame goes through fCompose, one layer or not */
+	if (fRotA != NULL || sweet_fbdp_active()) {
+		force = true;           /* every frame goes through fCompose, one layer or not (DP: always) */
 	}
 	static uint32_t macosComposeRouteLogged;
 	if (macosComposeRouteLogged < 16) {
@@ -3156,8 +3812,10 @@ AppleCLCD::presentComposed(const uint8_t *rec, uintptr_t dst, bool force)
 		return false;
 	}
 	if (fCompose == NULL) {
-		fCompose = (uint32_t *)IOMallocData((vm_size_t)fLogicalW * fLogicalH * 4);
-		fComposeX = (uint32_t *)IOMallocData((vm_size_t)fLogicalW * 4);
+		fComposeBytes = (vm_size_t)fLogicalW * fLogicalH * 4;
+		fComposeXBytes = (vm_size_t)fLogicalW * 4;
+		fCompose = (uint32_t *)IOMallocData(fComposeBytes);
+		fComposeX = (uint32_t *)IOMallocData(fComposeXBytes);
 		if (fCompose == NULL || fComposeX == NULL) {
 			IOLog("SWEET FB: no memory to compose frames: layers pasted as before\n");
 			sweet_fb_compose = false;
@@ -3337,7 +3995,10 @@ AppleCLCD::presentComposed(const uint8_t *rec, uintptr_t dst, bool force)
 	}
 #if XNU_TARGET_OS_OSX
 	sweet_fbdp.last = fCompose;
-	if (fbdp_present(fCompose, fLogicalW, fLogicalH)) {
+	if (sweet_fbdp_active()) {
+		/* 2026-12-14: never onto the panel while docked (its memory may be the second DP buffer); a frame of the
+		 * wrong size (mid mode change) or during a retime is dropped */
+		(void)fbdp_present(fCompose, fLogicalW, fLogicalH);
 		sweet_fb_stats.composed++;
 		sweet_fb_stats.comp_time += mach_absolute_time() - began;
 		sweet_fb_compose_record(composeReason, began);
@@ -3400,8 +4061,8 @@ AppleCLCD::present(const uint8_t *rec)
 {
 	uint32_t mask = get32(rec, 0x104);
 #if XNU_TARGET_OS_OSX
-	if (fRotA != NULL) {
-		return;                 /* rotated/scaled: only presentComposed can draw it */
+	if (fRotA != NULL || sweet_fbdp_active()) {
+		return;                 /* rotated/scaled or docked: only presentComposed can draw it */
 	}
 #endif
 
@@ -3690,6 +4351,27 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		out[0] = 0;
 		outCount = 1;
 		break;
+	case kSweetFBSetDigitalOutMode: {
+#if XNU_TARGET_OS_OSX
+		/* 2026-12-14: WindowServer's mode choice (a TimingElements ID); a DP mode not on the link is left for
+		 * relish-dockd (kern.sweet_fb_dp_want), which retimes it with dpaux */
+		uint32_t id = args->scalarInputCount >= 1 ? (uint32_t)args->scalarInput[0] : 0;
+		uint32_t cid = args->scalarInputCount >= 2 ? (uint32_t)args->scalarInput[1] : 0;
+		const char *what = "kept";
+		if (sweet_fbdp_active() && id >= SWEET_FBDP_ID0 && id < SWEET_FBDP_ID0 + sweet_fbdp_nmodes) {
+			const struct sweet_fbdp_modeent *m = &sweet_fbdp_modes[id - SWEET_FBDP_ID0];
+			if (m->w == sweet_fbdp_w && m->h == sweet_fbdp_h && m->mhz == sweet_fbdp_mhz) {
+				sweet_fbdp_want_id = 0;
+				what = "already on the link";
+			} else {
+				sweet_fbdp_want_id = id;
+				what = "left for relish-dockd (kern.sweet_fb_dp_want)";
+			}
+		}
+		IOLog("SWEET FB: SetDigitalOutMode timing %u color %u: %s\n", id, cid, what);
+#endif
+		break;
+	}
 	case kSweetFBGetDisplaySize:
 		out[0] = fFB->fLogicalW;
 		out[1] = fFB->fLogicalH;
@@ -3701,6 +4383,11 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		break;
 	case kSweetFBGetDotPitch:
 		out[0] = SWEET_FB_DOT_PITCH;
+#if XNU_TARGET_OS_OSX
+		if (sweet_fbdp_active()) {
+			out[0] = 100;   /* 2026-12-14: a desk monitor, not the phone's 458 ppi (macOS sizes its UI by it) */
+		}
+#endif
 		outCount = 1;
 		break;
 	case kSweetFBNotifications:

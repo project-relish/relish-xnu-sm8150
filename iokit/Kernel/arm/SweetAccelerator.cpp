@@ -28,6 +28,7 @@
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>     /* 2026-12-11: unified GPU memory fallback */
 #include <pexpert/pexpert.h>
 #include "SweetGPUABI.h"
 #include <sys/sysctl.h>     /* 2026-12-07: kern.sweet_gpu_surfgen */
@@ -247,6 +248,243 @@ sysctl_sweet_sg_stats SYSCTL_HANDLER_ARGS
  * (sweetgpureserve, 256 MB) is still kept out of reach. 0 = no cap.
  */
 static int sweet_gpu_cap_mb = 1024;
+/*
+ * 2026-12-11 unified GPU memory, step 1 (default off: boot-arg sweetgpuum=1 or kern.sweet_gpu_um=1).
+ * When the carved pool has no run long enough, a buffer object comes from ordinary XNU pages instead: an
+ * IOBufferMemoryDescriptor (wired, any 4K pages; BoMap already maps a descriptor segment by segment, as it does for
+ * imports). The pages' cacheable physmap alias is zeroed, then cleaned and invalidated to PoC and never touched again;
+ * the client still maps them write-combined (clientMemoryForType), the GPU non-cacheable, like pool memory.
+ * Per-process caps (sweetgpucap) still apply. kern.sweet_gpu_um_bytes: XNU bytes held by GPU buffers now.
+ * Step 2 (2026-12-11): sweetgpuum=2 takes XNU pages first and the pool only when that fails (build.sh -gpuum, with the
+ * pool's high range given to XNU). kern.sweet_gpu_um_stats: buffers made from XNU pages, from the pool, and refusals.
+ */
+extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
+extern "C" int sweet_gpu_um_adt(void);
+static int sweet_gpu_um = -1;           /* -1: boot-arg not read yet */
+static int64_t sweet_gpu_um_bytes;
+static uint64_t sweet_gpu_um_count[4];  /* XNU-page buffers, pool buffers, XNU allocations failed, refused outright */
+/* relish11 had 677 failed of 1148: why (IOBMD, bad segment, too many ranges, range descriptor, owner table) */
+static uint64_t sweet_gpu_um_why[5];
+static uint64_t sweet_gpu_um_contig;    /* buffers asked as one physical span (always pool) */
+static void
+sweet_um_fail(unsigned why, uint64_t len, uint64_t detail)
+{
+	static const char *const name[5] = { "IOBMD", "segment", "ranges", "descriptor", "owner table" };
+	uint64_t n = OSIncrementAtomic64((volatile SInt64 *)&sweet_gpu_um_why[why]);
+	OSIncrementAtomic64((volatile SInt64 *)&sweet_gpu_um_count[2]);
+	if (n < 8) {
+		printf("SWEET GPU: unified memory: %s failed for %llu bytes (%#llx)\n", name[why], len, detail);
+	}
+}
+SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_um, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_um, 0,
+    "GPU buffers from XNU pages: 0 never, 1 when the pool is full, 2 first (pool as fallback)");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_gpu_um_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_gpu_um_bytes,
+    "bytes of XNU memory held by GPU buffers");
+
+static bool
+sweet_um_enabled(void)
+{
+	if (sweet_gpu_um < 0) {
+		int v = sweet_gpu_um_adt();     /* the device tree's default (mkadt --gpuum), then the boot-arg */
+		v = v < 0 ? 0 : v;
+		(void)PE_parse_boot_argn("sweetgpuum", &v, sizeof(v));
+		sweet_gpu_um = v < 0 ? 0 : v > 2 ? 2 : v;
+		printf("SWEET GPU: unified memory %s\n", sweet_gpu_um == 2 ? "first (XNU pages, pool as fallback)" :
+		    sweet_gpu_um == 1 ? "as the pool's fallback" : "off");
+	}
+	return sweet_gpu_um > 0;
+}
+
+/*
+ * 2026-12-11 (relish9 test: wallpaper gone, corruption with sweetgpuum=2): the client's mapping of an
+ * IOBufferMemoryDescriptor follows the descriptor's own cache mode (fixed when it is made), so clientMemoryForType's
+ * kIOMapWriteCombineCache did nothing: a cacheable CPU view the GPU (non-cacheable) does not see.
+ * relish10 made the buffer itself write-combined: some allocations failed and the boot stopped at the logo.
+ * Now (relish11) the pages come from an ordinary cacheable IOBufferMemoryDescriptor (the "owner", kept by the kernel,
+ * zeroed and cleaned + invalidated to PoC, then never touched) and the buffer object is a physical-ranges descriptor over
+ * those pages: mapped exactly like pool memory (write-combined for the client, non-cacheable for the GPU).
+ * kern.sweet_gpu_um_wc=0: the relish9 behaviour (the owner itself as the buffer), for comparison.
+ */
+static int sweet_gpu_um_wc = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_um_wc, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_um_wc, 0,
+    "unified GPU buffers mapped like pool memory (1) or cacheable as in relish9 (0)");
+
+/* physical-ranges descriptor -> its owner, so freeing the buffer frees the pages */
+struct sweet_um_owner {
+	IOMemoryDescriptor *md;
+	IOBufferMemoryDescriptor *owner;
+};
+static IOLock *sweet_um_lock;
+static OSArray *sweet_um_owners;        /* OSData {sweet_um_owner} */
+
+static bool
+sweet_um_remember(IOMemoryDescriptor *md, IOBufferMemoryDescriptor *owner)
+{
+	if (sweet_um_lock == NULL) {
+		IOLock *l = IOLockAlloc();
+		if (!OSCompareAndSwapPtr(NULL, l, &sweet_um_lock)) {
+			IOLockFree(l);
+		}
+	}
+	struct sweet_um_owner o = { md, owner };
+	IOLockLock(sweet_um_lock);
+	if (sweet_um_owners == NULL) {
+		sweet_um_owners = OSArray::withCapacity(256);
+	}
+	OSData *d = OSData::withBytes(&o, sizeof(o));
+	bool ok = d != NULL && sweet_um_owners != NULL && sweet_um_owners->setObject(d);
+	OSSafeReleaseNULL(d);
+	IOLockUnlock(sweet_um_lock);
+	return ok;
+}
+
+/* before md->release(): takes md's owner out of the table (NULL if md has none: a relish9-style buffer) */
+static IOBufferMemoryDescriptor *
+sweet_um_take_owner(IOMemoryDescriptor *md)
+{
+	IOBufferMemoryDescriptor *owner = NULL;
+	if (sweet_um_lock == NULL) {
+		return NULL;
+	}
+	IOLockLock(sweet_um_lock);
+	for (unsigned i = 0; sweet_um_owners != NULL && i < sweet_um_owners->getCount(); i++) {
+		OSData *d = OSDynamicCast(OSData, sweet_um_owners->getObject(i));
+		const struct sweet_um_owner *o = d != NULL ? (const struct sweet_um_owner *)d->getBytesNoCopy() : NULL;
+		if (o != NULL && o->md == md) {
+			owner = o->owner;
+			sweet_um_owners->removeObject(i);
+			break;
+		}
+	}
+	IOLockUnlock(sweet_um_lock);
+	return owner;
+}
+
+/* frees a buffer made by sweet_um_alloc */
+static void
+sweet_um_free(IOMemoryDescriptor *md, uint64_t len)
+{
+	IOBufferMemoryDescriptor *owner = sweet_um_take_owner(md);
+	md->release();
+	if (owner != NULL) {
+		owner->complete();      /* unwire the client-task pages */
+		owner->release();
+	}
+	OSAddAtomic64(-(SInt64)len, &sweet_gpu_um_bytes);
+}
+
+/*
+ * relish12: relish11's kernel IOBufferMemoryDescriptors failed 677 times of 1148 (and IOSurface creation, which uses the
+ * same kind of kernel buffer, then failed in WindowServer: WSIOSurfaceDebugTallyAndAbort): the kernel's shared-data VA
+ * range is the likely limit. The pages now belong to the client task (pageable memory there, wired by prepare(): no
+ * kernel VA, and they count in the app's own footprint); the client never learns that mapping's address, and the
+ * buffer it uses is the physical-ranges descriptor below. The pages are cleaned + invalidated to PoC by physical address
+ * once wired (the VM zeroed them through the cacheable physmap).
+ */
+static IOMemoryDescriptor *
+sweet_um_alloc(uint64_t len, task_t task)
+{
+	if (!sweet_um_enabled()) {
+		return NULL;
+	}
+	const bool phys = sweet_gpu_um_wc != 0;
+	IOBufferMemoryDescriptor *b = NULL;
+	if (!phys) {                    /* relish9: a kernel buffer, the buffer object itself */
+		b = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, len, 4096);
+		void *va = b != NULL ? b->getBytesNoCopy() : NULL;
+		if (va == NULL || b->getLength() < len) {
+			sweet_um_fail(0, len, b != NULL ? b->getLength() : 0);
+			OSSafeReleaseNULL(b);
+			return NULL;
+		}
+		bzero(va, len);
+		flush_dcache64((addr64_t)(uintptr_t)va, (unsigned)len, 0);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		OSAddAtomic64((SInt64)len, &sweet_gpu_um_bytes);
+		OSIncrementAtomic64((volatile SInt64 *)&sweet_gpu_um_count[0]);
+		return b;
+	}
+	b = IOBufferMemoryDescriptor::inTaskWithOptions(task, kIODirectionInOut | kIOMemoryPageable, len, page_size);
+	if (b == NULL || b->getLength() < len) {
+		sweet_um_fail(0, len, b != NULL ? b->getLength() : 0);
+		OSSafeReleaseNULL(b);
+		return NULL;
+	}
+	if (b->prepare() != kIOReturnSuccess) {
+		sweet_um_fail(0, len, 1);
+		b->release();
+		return NULL;
+	}
+	/* the pages as physical ranges, contiguous runs merged */
+	uint32_t max = (uint32_t)(len / 4096), n = 0;
+	IOAddressRange *r = (IOAddressRange *)IOMalloc(max * sizeof(IOAddressRange));
+	unsigned why = r != NULL ? 9 : 2;
+	uint64_t detail = 0;
+	for (uint64_t off = 0; why == 9 && off < len;) {
+		IOByteCount seg = 0;
+		addr64_t pa = b->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
+		if (pa == 0 || seg == 0 || (pa & 4095)) {
+			why = 1;
+			detail = pa ? pa : off;
+			break;
+		}
+		if (seg > len - off) {
+			seg = len - off;
+		}
+		flush_dcache64(pa, (unsigned)seg, 1);   /* the VM zeroed it through the cacheable physmap */
+		if (n && r[n - 1].address + r[n - 1].length == pa) {
+			r[n - 1].length += seg;
+		} else if (n < max) {
+			r[n].address = pa;
+			r[n].length = seg;
+			n++;
+		} else {
+			why = 2;
+			detail = n;
+		}
+		off += seg;
+	}
+	IOMemoryDescriptor *md = why == 9 ? IOMemoryDescriptor::withAddressRanges(r, n, kIODirectionInOut, TASK_NULL) : NULL;
+	if (why == 9 && md == NULL) {
+		why = 3;
+		detail = n;
+	}
+	if (r != NULL) {
+		IOFree(r, max * sizeof(IOAddressRange));
+	}
+	if (md != NULL && !sweet_um_remember(md, b)) {
+		why = 4;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (why != 9) {
+		sweet_um_fail(why, len, detail);
+		OSSafeReleaseNULL(md);
+		b->complete();
+		b->release();
+		return NULL;
+	}
+	OSAddAtomic64((SInt64)len, &sweet_gpu_um_bytes);
+	OSIncrementAtomic64((volatile SInt64 *)&sweet_gpu_um_count[0]);
+	return md;
+}
+
+static int
+sysctl_sweet_gpu_um_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[320];
+	int n = snprintf(buf, sizeof(buf), "mode %d | XNU-page buffers %llu (%lld MB held) | pool buffers %llu | "
+	    "XNU allocations failed %llu (IOBMD %llu, segment %llu, ranges %llu, descriptor %llu, owner %llu) | refused %llu"
+	    " | contiguous asks %llu",
+	    sweet_gpu_um, sweet_gpu_um_count[0], sweet_gpu_um_bytes >> 20, sweet_gpu_um_count[1], sweet_gpu_um_count[2],
+	    sweet_gpu_um_why[0], sweet_gpu_um_why[1], sweet_gpu_um_why[2], sweet_gpu_um_why[3], sweet_gpu_um_why[4],
+	    sweet_gpu_um_count[3], sweet_gpu_um_contig);
+	(void)n;
+	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_um_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_gpu_um_stats, "A", "unified GPU memory counters");
+
 SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_cap_mb, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_cap_mb, 0,
     "GPU pool a non-system process may hold, MB (0 = no cap)");
 SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_surfgen, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpu_surfgen, 0,
@@ -256,7 +494,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_surfgen_stats, CTLTYPE_STRING | CTLFLAG_R
 #define SWEET_V2_MAX_BOS        65536
 #define SWEET_V2_PAGEBUF        1024            /* 4K pages per sweet_gpu_map_at call */
 /* 0148: GPU VA is 64 GB now (sweet_gpu.c GVA_USER_END) */
-#define SWEET_V2_WIN_SYSTEM     0x100000000ull  /* backboardd, SpringBoard: 4 GB (every app's layers) */
+#define SWEET_V2_WIN_SYSTEM     0x100000000ull  /* the compositor (backboardd, SpringBoard, WindowServer): 4 GB */
 #define SWEET_V2_WIN_WEBKIT     0x80000000ull   /* WebKit's processes: 2 GB (pool buffers plus every imported page tile) */
 #define SWEET_V2_WIN_CLIENT     0x40000000ull   /* everyone else: 1 GB */
 
@@ -283,7 +521,7 @@ class SweetAcceleratorUserClient : public IOUserClient {
 	uint64_t fFaults;
 	uint64_t fPoolBytes, fPoolPeak; /* GPU pool memory this client holds */
 	char fName[32];
-	bool fSystem;                   /* backboardd / SpringBoard: no pool cap, and the reserve is theirs */
+	bool fSystem;                   /* the compositor (backboardd / SpringBoard / WindowServer): no pool cap, the reserve is theirs */
 	uint32_t fFailLogs;             /* 0174: failed methods logged */
 	int fPid;                       /* 2026-11-15: for the GPU pool census */
 	bool fInManifest;               /* 2026-12-07: the submit being run came with a manifest (method 19) */
@@ -352,7 +590,13 @@ SweetAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID, UI
 	fBO = IONewZero(SweetV2BO, fBOCap);
 	fPageBuf = IONew(uint64_t, SWEET_V2_PAGEBUF);
 	proc_selfname(fName, sizeof(fName));
-	fSystem = !strcmp(fName, "backboardd") || !strcmp(fName, "SpringBoard");
+	/*
+	 * The compositor: backboardd and SpringBoard on iOS, WindowServer on macOS. On macOS WindowServer was held to
+	 * the per-app cap, kept out of the reserve that exists for the compositor, and given a 1 GB window: when the Dock,
+	 * Spotlight and iconservicesagent redrew at once, its next 4 MB command-ring block was refused and Mesa crashed
+	 * on the NULL (relish-gpu, 2026-12-13).
+	 */
+	fSystem = !strcmp(fName, "backboardd") || !strcmp(fName, "SpringBoard") || !strcmp(fName, "WindowServer");
 	/*
 	 * mtl2 run 3: Safari's GPU process ran out of 256 MB with 130 MB of buffers and ~8 MB tiles
 	 * (OutOfMemory(Device)); run 4: WebContent too, once it draws the pages itself
@@ -381,7 +625,7 @@ static void sweet_census_remove(SweetAcceleratorUserClient *c);
 /*
  * The GPU pool is shared by every process: one app must not take what the compositor needs.
  * Others hold at most sweetgpucap MB per process (default 256) and never take the last sweetgpureserve MB
- * (default 256), which stay for backboardd and SpringBoard. A refused buffer is
+ * (default 256), which stay for the compositor (backboardd and SpringBoard; WindowServer on macOS). A refused buffer is
  * VK_ERROR_OUT_OF_DEVICE_MEMORY in Turnip.
  */
 /*
@@ -654,8 +898,12 @@ sweet_zombie_sweep(void)
 		const struct sweet_zombie *z = d != NULL ? (const struct sweet_zombie *)d->getBytesNoCopy() : NULL;
 		if (z != NULL && z->md->getRetainCount() <= 1) {
 			uint64_t len = z->md->getLength(), pa = z->pa;
-			z->md->release();
-			sweet_gpu_pool_free(pa, len);
+			if (pa != 0) {
+				z->md->release();
+				sweet_gpu_pool_free(pa, len);
+			} else {
+				sweet_um_free(z->md, len);
+			}
 			sweet_zombies->removeObject(i);
 			continue;
 		}
@@ -669,8 +917,12 @@ sweet_pool_release(IOMemoryDescriptor *md, uint64_t pa)
 {
 	if (md->getRetainCount() <= 1) {
 		uint64_t len = md->getLength();
-		md->release();
-		sweet_gpu_pool_free(pa, len);
+		if (pa != 0) {
+			md->release();
+			sweet_gpu_pool_free(pa, len);
+		} else {
+			sweet_um_free(md, len);
+		}
 		return true;
 	}
 	if (sweet_zombie_lock == NULL) {
@@ -863,22 +1115,39 @@ SweetAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t i
 		if (!v2PoolAllowed(len)) {
 			return kIOReturnNoMemory;
 		}
-		if (sweet_gpu_pool_alloc(len, &pa)) {
-			sweet_census_log("no run of free pool chunks that long");
-			v2PoolUnreserve(len);
-			return kIOReturnNoMemory;
+		IOMemoryDescriptor *md = NULL;
+		/* reads sweetgpuum on the first allocation, so the sysctl shows 0/1/2 from then on; pa 0 = XNU pages */
+		/* relish13: a buffer asked as one physical span (rq->contiguous) always comes from the pool, as before */
+		if (sweet_um_enabled() && sweet_gpu_um >= 2 && !rq->contiguous) {
+			md = sweet_um_alloc(len, fTask);
 		}
-		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
-		IOMemoryMap *km = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
-		if (km == NULL) {
-			OSSafeReleaseNULL(md);
-			sweet_gpu_pool_free(pa, len);
-			v2PoolUnreserve(len);
-			return kIOReturnNoMemory;
+		if (rq->contiguous) {
+			OSIncrementAtomic64((volatile SInt64 *)&sweet_gpu_um_contig);
 		}
-		bzero((void *)km->getVirtualAddress(), len);
-		__asm__ volatile ("dsb sy" ::: "memory");
-		km->release();
+		if (md == NULL && sweet_gpu_pool_alloc(len, &pa)) {
+			pa = 0;
+			md = sweet_gpu_um == 1 && !rq->contiguous ? sweet_um_alloc(len, fTask) : NULL;
+			if (md == NULL) {
+				OSIncrementAtomic64((volatile SInt64 *)&sweet_gpu_um_count[3]);
+				sweet_census_log(sweet_gpu_um ? "no XNU pages and no run of free pool chunks that long" :
+				    "no run of free pool chunks that long");
+				v2PoolUnreserve(len);
+				return kIOReturnNoMemory;
+			}
+		} else if (md == NULL) {
+			OSIncrementAtomic64((volatile SInt64 *)&sweet_gpu_um_count[1]);
+			md = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
+			IOMemoryMap *km = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
+			if (km == NULL) {
+				OSSafeReleaseNULL(md);
+				sweet_gpu_pool_free(pa, len);
+				v2PoolUnreserve(len);
+				return kIOReturnNoMemory;
+			}
+			bzero((void *)km->getVirtualAddress(), len);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			km->release();
+		}
 		IOLockLock(fLock);
 		uint64_t h = 0;
 		IOReturn r = v2NewSlot(md, rq->bytes, false, &h);
@@ -892,8 +1161,12 @@ SweetAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t i
 		}
 		IOLockUnlock(fLock);
 		if (r != kIOReturnSuccess) {
-			md->release();
-			sweet_gpu_pool_free(pa, len);
+			if (pa != 0) {
+				md->release();
+				sweet_gpu_pool_free(pa, len);
+			} else {
+				sweet_um_free(md, len);
+			}
 			v2PoolUnreserve(len);
 			return r;
 		}

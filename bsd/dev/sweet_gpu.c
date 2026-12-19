@@ -3193,6 +3193,21 @@ gpu_pool_pa(uint64_t chunk)
 	return 0;
 }
 
+/* 2026-12-11: ADT /sweet-gpu unified-memory (u32, written by mkadt --gpuum): the default for sweetgpuum, -1 if absent */
+int sweet_gpu_um_adt(void);
+int
+sweet_gpu_um_adt(void)
+{
+	DTEntry node;
+	void const *prop;
+	unsigned int size;
+	if (SecureDTLookupEntry(NULL, "/sweet-gpu", &node) != kSuccess ||
+	    SecureDTGetProperty(node, "unified-memory", &prop, &size) != kSuccess || size != 4) {
+		return -1;
+	}
+	return (int)*(const uint32_t *)prop;
+}
+
 /* ADT /sweet-gpu pool-ranges into gpu_pool_ranges; false (nothing changed) if absent or unusable */
 static bool
 gpu_pool_from_adt(void)
@@ -3313,6 +3328,31 @@ sweet_gpu_pool_avail(void)
 	lck_mtx_unlock(gpu_be_lock);
 	return gpu_pool_free_bytes;
 }
+
+/* 2026-12-11: kern.sweet_gpu_pool: the pool's size, free and largest free run (MB), and its ranges */
+static int
+sysctl_sweet_gpu_pool SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char s[512];
+	int n;
+	uint64_t run = 0, best = 0;
+	lck_mtx_lock(gpu_be_lock);
+	gpu_pool_setup();
+	for (uint64_t c = 0; c < gpu_pool_nchunks; c++) {
+		run = gpu_pool_used[c] || (run && gpu_pool_pa(c) != gpu_pool_pa(c - 1) + GPU_POOL_CHUNK) ? !gpu_pool_used[c] : run + 1;
+		best = run > best ? run : best;
+	}
+	n = snprintf(s, sizeof(s), "pool %llu MB, free %llu MB, largest free run %llu MB, %u ranges:",
+	    (gpu_pool_nchunks * GPU_POOL_CHUNK) >> 20, gpu_pool_free_bytes >> 20, (best * GPU_POOL_CHUNK) >> 20, gpu_pool_nranges);
+	for (unsigned r = 0; r < gpu_pool_nranges && n > 0 && (size_t)n < sizeof(s) - 48; r++) {
+		n += snprintf(s + n, sizeof(s) - (size_t)n, " %#llx-%#llx", gpu_pool_ranges[r].start, gpu_pool_ranges[r].end);
+	}
+	lck_mtx_unlock(gpu_be_lock);
+	return SYSCTL_OUT(req, s, strlen(s) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_pool, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_gpu_pool, "A", "GPU memory pool: size, free, largest free run, ranges");
 
 /*
  * A client's GPU VA window (the client picks addresses inside it): 256 MB slots in
@@ -3522,6 +3562,16 @@ gpu_irq_start(void)
 	    mask, grd((vm_offset_t)be_gpu, 0x38));
 }
 
+/*
+ * 2026-12-19: how long a blocking wait spins before it sleeps on the fence interrupt. The 2 ms spin was 9.6% of
+ * backboardd's samples in an iOS profile (prof269: relish's completion thread waiting on every command buffer, ~50 a
+ * second), CPU taken from the little cores the UI runs on. kern.sweet_gpu_spin_us sets it at run time (0: sleep at
+ * once; the interrupt wakes the waiter, kern.sweet_gpu_irq counts wakes and late fallbacks).
+ */
+static int gpu_spin_us = 2000;
+SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_spin_us, 0,
+    "GPU fence wait: microseconds of spinning before sleeping on the fence interrupt (2026-12-19)");
+
 /* 0 when the fence has passed; ETIMEDOUT after timeout_ns (0: just look) */
 int
 sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
@@ -3535,7 +3585,8 @@ sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
 	 * Keep the spin bounded, and only do it for a blocking, preemptible caller. */
 	if (timeout_ns != 0 && get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
 		uint64_t spinEnd;
-		nanoseconds_to_absolutetime(2000000ull, &spinEnd);
+		uint64_t spinUs = gpu_spin_us > 0 ? (uint64_t)gpu_spin_us : 0;
+		nanoseconds_to_absolutetime((spinUs > 100000 ? 100000 : spinUs) * 1000ull, &spinEnd);
 		spinEnd += mach_absolute_time();
 		if (spinEnd > deadline) spinEnd = deadline;
 		while (mach_absolute_time() < spinEnd) {
