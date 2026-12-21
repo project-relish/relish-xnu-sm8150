@@ -46,6 +46,15 @@ extern "C" int sweet_ufs_sync(void);
 /* 2026-12-07 (APFS root): the root device (ufsroot partition or root file) as the APFS disk */
 extern "C" int sweet_ufs_root_io(uint64_t off, uint32_t count, void *kbuf, int write);
 extern "C" uint64_t sweet_ufs_size_bytes(void);
+/* 2026-12-21: the root's fast path (bsd/dev/sweet_ufs.c): DMA straight to the request's pages, several commands in
+ * flight, completion on the sweet_ufs thread. ENOTSUP: not taken, use sweet_ufs_root_io. */
+struct sweet_ufs_seg {
+	uint64_t pa;
+	uint32_t len;
+	uint32_t pad;
+};
+extern "C" int sweet_ufs_root_dma(uint64_t off, uint32_t count, const struct sweet_ufs_seg *segs, uint32_t nsegs,
+    int write, void (*done)(void *ctx, int error), void *ctx);
 static bool gSweetAPFSRoot;
 extern "C" void sweet_root_status(const char *fmt, ...);
 /* 2026-12-07: 4 KiB blocks (the UFS device block). With 512-byte sectors a read at a 512-byte offset inside a
@@ -122,6 +131,9 @@ public:
 };
 OSDefineMetaClassAndStructors(SweetAPFSMediaDriver, IOBlockStorageDriver);
 
+static bool sweet_apfs_try_fast(IOMemoryDescriptor *buffer, UInt64 block, UInt64 total, bool write,
+    IOStorageCompletion *completion, uint32_t nread);
+
 IOReturn
 SweetAPFSDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
 	IOStorageAttributes *, IOStorageCompletion *completion)
@@ -141,6 +153,8 @@ SweetAPFSDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64
 	if (!buffer || block > nb || nblks > nb - block || total > buffer->getLength() ||
 	    (buffer->getDirection() != kIODirectionIn && buffer->getDirection() != kIODirectionOut)) {
 		result = kIOReturnNotPermitted;
+	} else if (gSweetAPFSRoot && sweet_apfs_try_fast(buffer, block, total, write, completion, nread)) {
+		return kIOReturnSuccess;        /* 2026-12-21: completes on the sweet_ufs thread */
 	} else if (gSweetAPFSRoot) {
 		/*
 		 * 2026-12-07: the bounce chunk is sized to the request (most APFS I/O is 4-64 KiB). It was a 4 MiB
@@ -209,6 +223,152 @@ SweetAPFSDisk::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64
 }
 
 static bool sweet_apfs_attach_disk(const char *what);
+
+#define SAPFS_FAST_SEGS 512u
+#define SAPFS_BOUNCE_MAX (1u << 20)
+#include <IOKit/IOBufferMemoryDescriptor.h>
+extern "C" void sweet_ufs_fast_note(unsigned why);
+/* bsd/dev/sweet_ufs.c UF_WHY_*: why a request is not taken (or was bounced), counted for kern.sweet_ufs_stats */
+enum { SAPFS_WHY_PREPARE = 8, SAPFS_WHY_BIG, SAPFS_WHY_FRAG, SAPFS_WHY_NOPHYS, SAPFS_WHY_BOUNCED, SAPFS_WHY_BOUNCE_FAIL };
+
+struct SweetAPFSFast {
+	IOMemoryDescriptor *buffer;
+	IOBufferMemoryDescriptor *bounce;       /* 2026-12-21b: unaligned / fragmented requests up to 1 MiB */
+	IOStorageCompletion completion;
+	UInt64 total;
+	UInt64 block;
+	uint32_t nread;
+	uint32_t nsegs;
+	bool write;
+	struct sweet_ufs_seg segs[SAPFS_FAST_SEGS];
+};
+
+static void
+sweet_apfs_fast_done(void *p, int err)
+{
+	SweetAPFSFast *f = (SweetAPFSFast *)p;
+	IOStorageCompletion completion = f->completion;
+	UInt64 total = f->total;
+	if (f->bounce) {
+		if (!err && !f->write && f->buffer->writeBytes(0, f->bounce->getBytesNoCopy(), total) != total) {
+			err = EIO;
+		}
+		f->bounce->release();
+	}
+	f->buffer->complete();
+	f->buffer->release();
+	if (err) {
+		sweet_root_status("APFS disk0 io #%u %s failed err=%d at block %llu (fast path)", f->nread,
+		    f->write ? "WRITE" : "read", err, f->block);
+	}
+	IOFreeType(f, SweetAPFSFast);
+	IOStorage::complete(&completion, err ? kIOReturnIOError : kIOReturnSuccess, err ? 0 : total);
+}
+
+/* true: the request was taken (its completion runs later on the sweet_ufs_cb thread); false: use the polled path */
+static bool
+sweet_apfs_try_fast(IOMemoryDescriptor *buffer, UInt64 block, UInt64 total, bool write, IOStorageCompletion *completion,
+    uint32_t nread)
+{
+	if (total == 0) {
+		return false;
+	}
+	if (total > (64u << 20)) {
+		sweet_ufs_fast_note(SAPFS_WHY_BIG);
+		return false;
+	}
+	if (buffer->prepare() != kIOReturnSuccess) {
+		sweet_ufs_fast_note(SAPFS_WHY_PREPARE);
+		return false;
+	}
+	SweetAPFSFast *f = IOMallocType(SweetAPFSFast);
+	if (!f) {
+		buffer->complete();
+		return false;
+	}
+	uint32_t n = 0;
+	unsigned why = 0;                       /* 0: the pages themselves can be the DMA target */
+	for (UInt64 off = 0; off < total;) {
+		IOByteCount len = 0;
+		addr64_t pa = buffer->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
+		if (!pa || !len) {
+			why = SAPFS_WHY_NOPHYS;
+			break;
+		}
+		if (len > total - off) {
+			len = (IOByteCount)(total - off);
+		}
+		if (n && f->segs[n - 1].pa + f->segs[n - 1].len == pa && (uint64_t)f->segs[n - 1].len + len <= UINT32_MAX) {
+			f->segs[n - 1].len += (uint32_t)len;
+		} else if (n < SAPFS_FAST_SEGS && len <= UINT32_MAX) {
+			f->segs[n].pa = pa;
+			f->segs[n].len = (uint32_t)len;
+			f->segs[n].pad = 0;
+			n++;
+		} else {
+			why = SAPFS_WHY_FRAG;
+			break;
+		}
+		off += len;
+	}
+	if (!why) {
+		for (uint32_t i = 0; i < n; i++) {
+			if ((f->segs[i].pa & 63) || (f->segs[i].len & 63)) {
+				why = SAPFS_WHY_BOUNCED;       /* not 64-byte aligned: the host's DMA and the CPU caches would collide */
+				break;
+			}
+		}
+	}
+	f->bounce = NULL;
+	if (why) {
+		/* a physically contiguous bounce buffer: one segment, page aligned */
+		IOBufferMemoryDescriptor *b = total <= SAPFS_BOUNCE_MAX ?
+		    IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+		    total, 0x0000000FFFFFF000ULL) : NULL;
+		IOByteCount blen = 0;
+		addr64_t bpa = b ? b->getPhysicalSegment(0, &blen, kIOMemoryMapperNone) : 0;
+		if (!b || !bpa || blen < total || (write && buffer->readBytes(0, b->getBytesNoCopy(), total) != total)) {
+			if (b) {
+				b->release();
+			}
+			sweet_ufs_fast_note(why == SAPFS_WHY_BOUNCED ? SAPFS_WHY_BOUNCE_FAIL : why);
+			IOFreeType(f, SweetAPFSFast);
+			buffer->complete();
+			return false;
+		}
+		f->bounce = b;
+		f->segs[0].pa = bpa;
+		f->segs[0].len = (uint32_t)total;
+		f->segs[0].pad = 0;
+		n = 1;
+		sweet_ufs_fast_note(SAPFS_WHY_BOUNCED);
+	}
+	f->buffer = buffer;
+	f->completion = *completion;
+	f->total = total;
+	f->block = block;
+	f->nread = nread;
+	f->nsegs = n;
+	f->write = write;
+	buffer->retain();
+	int err = sweet_ufs_root_dma(block * SAPFS_BLOCK, (uint32_t)total, f->segs, n, write, sweet_apfs_fast_done, f);
+	if (err == 0) {
+		return true;
+	}
+	if (f->bounce) {
+		f->bounce->release();
+	}
+	buffer->release();
+	buffer->complete();
+	IOFreeType(f, SweetAPFSFast);
+	if (err == ENOTSUP) {
+		return false;
+	}
+	sweet_root_status("APFS disk0 io #%u %s refused err=%d at block %llu (fast path)", nread, write ? "WRITE" : "read",
+	    err, block);
+	IOStorage::complete(completion, kIOReturnIOError, 0);
+	return true;
+}
 
 /*
  * 2026-12-07: APFS root. Called from IOFindBSDRoot (iokit/bsddev/IOKitBSDInit.cpp) when the ufsroot0 device

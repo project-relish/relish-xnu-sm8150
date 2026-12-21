@@ -3568,9 +3568,9 @@ gpu_irq_start(void)
  * second), CPU taken from the little cores the UI runs on. kern.sweet_gpu_spin_us sets it at run time (0: sleep at
  * once; the interrupt wakes the waiter, kern.sweet_gpu_irq counts wakes and late fallbacks).
  */
-static int gpu_spin_us = 2000;
+static int gpu_spin_us = 0;           /* 2026-12-19: 0 by default (tested live on iOS: fence wait 9.9% -> 2.8%) */
 SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu_spin_us, 0,
-    "GPU fence wait: microseconds of spinning before sleeping on the fence interrupt (2026-12-19)");
+    "GPU fence wait: microseconds of spinning before sleeping on the fence interrupt (default 0; 2026-12-19)");
 
 /* 0 when the fence has passed; ETIMEDOUT after timeout_ns (0: just look) */
 int
