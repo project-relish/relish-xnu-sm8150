@@ -211,6 +211,58 @@ sweet_kstack_print_thread(thread_t th, const char *tag)
  * the fp chain from cpu_int_state. A CPU that never answers has interrupts masked.
  */
 #define SKS_SFRAMES 10
+/*
+ * relish59, for the slow-frame recorder (bsd/dev/sweet_hitch.c): what TASK's main thread and thread swap_tid are blocked on in
+ * the kernel, as "K tid hint event pc..." lines (unslid) into s. Returns the length written.
+ */
+int sweet_hitch_blocked(task_t task, uint32_t swap_tid, char *s, int cap);
+int
+sweet_hitch_blocked(task_t task, uint32_t swap_tid, char *s, int cap)
+{
+	static uint64_t pcs[SKS_FRAMES];
+	thread_t th;
+	int len = 0;
+	bool first = true;
+
+	task_lock(task);
+	queue_iterate(&task->threads, th, thread_t, task_threads) {
+		const bool want = first || (uint32_t)thread_tid(th) == swap_tid;
+		first = false;
+		if (!want || (th->state & TH_WAIT) == 0) {
+			continue;
+		}
+		const int n = sks_walk(th, pcs);
+		if (n == 0 || len > cap - 60) {
+			continue;       /* waiting with no kernel stack: a message, nothing to explain */
+		}
+		len += scnprintf(s + len, (size_t)(cap - len), "K %u %u 0x%llx", (uint32_t)thread_tid(th), th->block_hint,
+		    (uint64_t)VM_KERNEL_UNSLIDE_OR_PERM(th->wait_event));
+		for (int i = 0; i < n && i < 16; i++) {
+			len += scnprintf(s + len, (size_t)(cap - len), " %llx", (uint64_t)VM_KERNEL_UNSLIDE(pcs[i]));
+		}
+		len += scnprintf(s + len, (size_t)(cap - len), "\n");
+	}
+	task_unlock(task);
+	return len;
+}
+
+/* the name of kernel thread TID, "" if it has none or is gone; b holds MAXTHREADNAMESIZE */
+void sweet_hitch_kname(uint32_t tid, char *b);
+void
+sweet_hitch_kname(uint32_t tid, char *b)
+{
+	thread_t th;
+	b[0] = 0;
+	task_lock(kernel_task);
+	queue_iterate(&kernel_task->threads, th, thread_t, task_threads) {
+		if ((uint32_t)thread_tid(th) == tid) {
+			thread_get_thread_name(th, b);
+			break;
+		}
+	}
+	task_unlock(kernel_task);
+}
+
 static struct sks_cpu {
 	volatile uint32_t done;
 	uint32_t hit, n;

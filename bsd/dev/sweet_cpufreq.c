@@ -147,7 +147,16 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_frame_boost, CTLFLAG_RW | CTLFLAG_LOCKED, &swe
     "renew the touch boost on every frame for 100 ms, within 2 s of the last touch: 1 (default), 0 = off");
 void sweet_cpufreq_frame(void);
 
-/* Touchdown boost: raise perfcl to at least its third-highest step and perfpcl to max for 300 ms. */
+/*
+ * relish52: the boost for every domain's top row. Typing in Notes (tsample, relish51): the app's main thread was busy
+ * 37% of the time, once ~1.5 s without a break (keys queued up); the perfcl cores stopped two rows short and the A55s (the keyboard's helpers,
+ * XPC peers) got no boost. kern.sweet_boost_all=0: as before (perfcl third-highest, A55 by load).
+ */
+static int sweet_boost_all = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_boost_all, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_boost_all, 0,
+    "touch boost: 1 every CPU domain on its top row (default), 0 prime core on top, perfcl third-highest, A55 by load");
+
+/* Touchdown boost, 300 ms: every domain to max (sweet_boost_all), or perfcl to its third-highest step and perfpcl to max. */
 void
 sweet_cpufreq_boost(void)
 {
@@ -164,7 +173,8 @@ sweet_cpufreq_boost(void)
 	thread_wakeup((event_t)&gov_b);
 	if (now >= gov_boost_log_after) {
 		clock_interval_to_deadline(1000, NSEC_PER_MSEC, &gov_boost_log_after);
-		printf("SWEET CPUFREQ: touch boost 300 ms (perfcl >= 3rd-highest, prime=max)\n");
+		printf("SWEET CPUFREQ: touch boost 300 ms (%s)\n",
+		    sweet_boost_all ? "all max" : "perfcl >= 3rd-highest, prime=max");
 	}
 }
 
@@ -251,7 +261,9 @@ gov_thread(__unused void *arg, __unused wait_result_t wr)
 			while (want < top && gov_khz[d][want] < need) {
 				want++;
 			}
-			if (boost && d == 1 && gov_rows[d] >= 3) {
+			if (boost && sweet_boost_all) {
+				want = top;
+			} else if (boost && d == 1 && gov_rows[d] >= 3) {
 				want = MAX(want, gov_rows[d] - 3);
 			} else if (boost && d == 2) {
 				want = top;
@@ -333,6 +345,16 @@ sysctl_sweet_sched_info(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_sched_info, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_sweet_sched_info, "A", "scheduler masks and per-thread last CPU/QoS; write PID or NAME:=PID then read");
+
+/* relish58: each domain's clock now, MHz (sweet_hitch.c) */
+void sweet_cpufreq_mhz(uint32_t mhz[3]);
+void
+sweet_cpufreq_mhz(uint32_t mhz[3])
+{
+	for (unsigned d = 0; d < GOV_DOMAINS; d++) {
+		mhz[d] = gov_domain_on[d] ? gov_khz[d][gov_row[d]] / 1000 : 0;
+	}
+}
 
 static int
 sysctl_sweet_cpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,

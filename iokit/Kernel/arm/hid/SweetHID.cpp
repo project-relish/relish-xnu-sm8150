@@ -52,6 +52,8 @@
 extern "C" uint64_t mach_absolute_time(void);
 extern "C" int sweet_hid_motion(const void *bytes, size_t length);
 extern "C" void sweet_cpufreq_boost(void);
+extern "C" int sweet_display_off;               /* bsd/dev/sweet_keys.c, set by SweetFramebuffer.cpp */
+static volatile bool gSweetProximityNear;       /* the last proximity sample from slpid */
 #if XNU_TARGET_OS_OSX
 static void sweet_usb_input_boost(uint64_t now);    /* below (macOS): USB mice and keyboards boost like a touch */
 #endif
@@ -452,6 +454,7 @@ private:
 	int fLogicalW, fLogicalH, fOffX, fOffY;
 	bool fDown[SWEET_TOUCH_FINGERS];
 	bool fEdge[SWEET_TOUCH_FINGERS];
+	bool fWake[SWEET_TOUCH_FINGERS];
 	IOFixed fX[SWEET_TOUCH_FINGERS];
 	IOFixed fY[SWEET_TOUCH_FINGERS];
 };
@@ -487,6 +490,7 @@ public:
 	    IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
 	virtual void free(void) APPLE_KEXT_OVERRIDE;
 	void emit(const sweet_motion_sample *sample);
+	void emitReport(UInt64 timestamp, const UInt8 *data, UInt32 length);
 protected:
 	IOHIDEvent *fLastEvent;
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE {
@@ -654,8 +658,37 @@ SWEET_HID_MOTION_ALIAS(SweetHIDMotionGyro, 2, SWEET_HID_PAGE_APPLE_MOTION, 8, 10
 static SweetHIDButtons *gSweetButtons;
 static SweetHIDKeyboard *gSweetKeyboard;
 static SweetHIDTouch *gSweetTouch;
-static SweetHIDMotionService *gSweetMotion[16];
+/* CLGyro's own service (deg/s): iOS 27.2's CoreMotion opens the gyro only here */
+class SweetHIDVendorGyro : public SweetHIDMotionService {
+	OSDeclareDefaultStructors(SweetHIDVendorGyro);
+protected:
+	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return SWEET_HID_PAGE_APPLE_VENDOR; }
+	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return 9; }
+	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 20; }
+	virtual UInt32 getKind() APPLE_KEXT_OVERRIDE { return 2; }
+	virtual UInt32 getSlot() APPLE_KEXT_OVERRIDE { return 16; }
+};
+OSDefineMetaClassAndStructors(SweetHIDVendorGyro, SweetHIDMotionService);
+
+#define SWEET_MOTION_SLOTS 17
+static SweetHIDMotionService *gSweetMotion[SWEET_MOTION_SLOTS];
+static volatile UInt32 gSweetMotionInterval[SWEET_MOTION_SLOTS];        /* us, what the HID system last asked for; 0: nobody */
 static volatile UInt32 gSweetMotionSequence[7];
+/*
+ * relish59: slots that stay registered but send nothing, a bit each. CoreMotion 27.2's own table of what lives at each page and
+ * usage (disassembled) says these are not motion sensors: FF0C/3 (slot 1) is the wake-gesture service, FF0C/21 (5) the MagSafe
+ * mount, FF0C/1 (9) the camera's motion data and the home hub, FF0C/22 (12) inertial odometry. CLGestureService got an event
+ * for every accelerometer sample, could not decode it, logged it, and then acted on a gesture made from uninitialized memory:
+ * audiomxd aborted in +[CMWakeGestureManager toPropertyC:] seconds to minutes after every start. The accelerometer
+ * CoreMotion opens is FF00/3 (slot 7), its gyro FF00/9 (16), its magnetometer FF00/10 (8), the orientation 20/8A (11): they
+ * send. FF0C/4 (slot 2), FF0C/5 (3) and FF0C/26 (6) take finished device motion, not samples: sweet_hid_motion_report.
+ * relish61: 26 is the lock screen's ("6AxisAlwaysOnSPU"); our samples there were "Bad device motion report", 50 a second, and
+ * no parallax. FF0C/8 (10) is another such report, one we do not make: it sends nothing.
+ */
+static uint32_t gSweetMotionMute = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 6) | (1u << 9) |
+    (1u << 10) | (1u << 12);
+SYSCTL_UINT(_kern, OID_AUTO, sweet_hid_motion_mute, CTLFLAG_RW | CTLFLAG_LOCKED, &gSweetMotionMute, 0,
+    "motion services that send no events, a bit per slot (SweetHID.cpp gSweetMotion)");
 static IOLock *gSweetMotionPropertyLock;
 static OSArray *gSweetMotionLoggedProperties;
 static volatile UInt32 gSweetOrientation = 1;
@@ -1273,6 +1306,23 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 	if (!was && down) {
 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
 		    y < SWEET_TOUCH_EDGE_PX || y > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
+		/*
+		 * relish63, tap to wake: with the backlight off backboardd ignores every touch ("ignoring touch event (backlight
+		 * dim/off)") but those whose event mask has the Tap bit, as Apple's controller sets it on a tap in its low-power
+		 * mode ("received tapToWake"). One finger that came down with the display off carries it until it lifts; not with
+		 * something over the proximity sensor (pocket).
+		 */
+		fWake[finger] = false;
+#if !XNU_TARGET_OS_OSX
+		if (sweet_display_off && !gSweetProximityNear) {
+			fWake[finger] = true;
+			for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
+				if (i != finger && fDown[i]) {
+					fWake[finger] = false;
+				}
+			}
+		}
+#endif
 	}
 
 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
@@ -1305,6 +1355,9 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 			}
 			if (!was && down) {
 				mask |= kIOHIDDigitizerEventIdentity;
+			}
+			if (fWake[i]) {
+				mask |= kIOHIDDigitizerEventTap;
 			}
 		}
 		child->setIntegerValue(kIOHIDEventFieldDigitizerIndex, i);
@@ -1528,16 +1581,20 @@ SweetHIDMotionService::start(IOService *provider)
 	}
 	/* Slot values are also the gSweetMotion routing indices. Keep each product
 	 * name aligned with its class/usage; the old array was short and shifted. */
-	static const char *const products[16] = {
+	static const char *const products[SWEET_MOTION_SLOTS] = {
 		"", "Sweet accelerometer", "Sweet gyroscope", "Sweet compass",
 		"Sweet Apple motion orientation", "Sweet 6-axis gyroscope", "Sweet 6-axis motion",
 		"Sweet vendor accelerometer", "Sweet vendor compass", "Sweet motion accelerometer",
 		"Sweet motion gyro", "Sweet Sensor-page orientation", "Sweet Apple device state",
-		"Sweet Sensor-page accelerometer", "Sweet Apple ambient light", "Sweet Apple proximity"
+		"Sweet Sensor-page accelerometer", "Sweet Apple ambient light", "Sweet Apple proximity",
+		"Sweet vendor gyroscope"
 	};
 	UInt32 slot = getSlot();
 	if (slot >= sizeof(gSweetMotion) / sizeof(gSweetMotion[0]) || slot >= sizeof(products) / sizeof(products[0])) return false;
 	setProperty(kIOHIDProductKey, products[slot]);
+	/* relish61: the HID system takes this as the interval when no app gives one, and set the 10 ms default on the accelerometer,
+	 * gyro and magnetometer for good: slpid ran the sensors at 100 Hz all the time. 20 Hz unless somebody asks for more. */
+	if (kind <= 3) setProperty("ReportInterval", 50000ULL, 32);
 	if (kind == 5) setProperty("ReportInterval", 100000ULL, 32);
 	if (kind == 6) {
 		/* Redfin 0971: locationd/backboardd require these before accepting built-in proximity. */
@@ -1582,6 +1639,13 @@ SweetHIDMotionService::start(IOService *provider)
 		OSSafeReleaseNULL(usage);
 		OSSafeReleaseNULL(pairs);
 	}
+	if (slot == 8) {
+		/* relish61: locationd and CoreLocation (CLPlatformInfo::supportsCompass) say the phone has a compass only when a
+		 * service matches IOPropertyMatch { name = compass }, as the magnetometer of Apple's sensor coprocessor does;
+		 * MobileGestalt looks for one by that name. Without it: "Compass service missing" and no heading at all. */
+		setName("compass");
+		setProperty("name", "compass");
+	}
 	gSweetMotion[slot] = this;
 	registerService();
 	static const char *const eventTypes[] = { "none", "accelerometer", "gyro", "compass", "orientation", "ambient-light", "proximity" };
@@ -1605,6 +1669,10 @@ SweetHIDMotionService::setProperties(OSObject *properties)
 	while ((key = OSDynamicCast(OSString, iterator->getNextObject())) != NULL) {
 		OSObject *value = dictionary->getObject(key);
 		if (value) setProperty(key, value);
+		OSNumber *number = OSDynamicCast(OSNumber, value);
+		if (number && key->isEqualTo("ReportInterval") && getSlot() < SWEET_MOTION_SLOTS) {
+			gSweetMotionInterval[getSlot()] = number->unsigned32BitValue();
+		}
 		if (sweet_hid_log_property_once(key)) {
 			IOLog("SWEET HID: stored motion property %s\n", key->getCStringNoCopy());
 		}
@@ -1862,6 +1930,13 @@ SweetHIDMotionService::emit(const sweet_motion_sample *sample)
 			}
 			break;
 		case 2:
+			if (getSlot() == 16) {  /* CLGyro takes degrees a second */
+				const float deg = 57.2957795f;
+				if (!sweet_hid_motion_fixed(sample->v[0] * deg, &x) || !sweet_hid_motion_fixed(sample->v[1] * deg, &y) ||
+				    !sweet_hid_motion_fixed(sample->v[2] * deg, &z)) {
+					return;
+				}
+			}
 			event = IOHIDEvent::gyroEvent(timestamp, x, y, z, kIOHIDMotionTypeNormal,
 			    (IOHIDMotionPath)0, seq);
 			break;
@@ -1887,6 +1962,78 @@ SweetHIDMotionService::emit(const sweet_motion_sample *sample)
 	}
 }
 
+/* one of CoreMotion's own report formats (relish-userland ios/adsp/fusion.h) as a vendor event */
+void
+SweetHIDMotionService::emitReport(UInt64 timestamp, const UInt8 *data, UInt32 length)
+{
+	IOHIDEvent *event = IOHIDEvent::vendorDefinedEvent(timestamp, getPrimaryUsagePage(), getPrimaryUsage(), 0,
+	    const_cast<UInt8 *>(data), length);
+	if (event) {
+		dispatchEvent(event);
+		event->release();
+	}
+}
+
+struct sweet_motion_report {
+	uint32_t slot, len;
+	uint64_t ts;
+	uint8_t d[112];
+};
+
+/* device motion from slpid: slots 3 and 6 the six-axis report (60 bytes, type 3), slot 2 the nine-axis one (108 bytes, type 2) */
+extern "C" int sweet_hid_motion_report(const void *bytes, size_t length);
+extern "C" int
+sweet_hid_motion_report(const void *bytes, size_t length)
+{
+	sweet_motion_report r;
+	if (!bytes || length != sizeof(r)) {
+		return EINVAL;
+	}
+	memcpy(&r, bytes, sizeof(r));
+	/* CoreMotion trusts the type byte and the length: only the two pairs it takes */
+	const bool wake = r.slot == 1 && r.len == 26 && r.d[0] == 6;    /* raise to wake: FF0C/3, relish-userland ios/adsp/raise.h */
+	if (!wake && !((r.slot == 3 || r.slot == 6) && r.len == 60 && r.d[0] == 3) && !(r.slot == 2 && r.len == 108 && r.d[0] == 2)) {
+		return EINVAL;
+	}
+	SweetHIDMotionService *service = gSweetMotion[r.slot];
+	if (service == NULL || (!wake && gSweetMotionInterval[r.slot] == 0)) {
+		return ENXIO;           /* nobody asked for it */
+	}
+	service->emitReport(r.ts ? r.ts : mach_absolute_time(), r.d, r.len);
+	return 0;
+}
+
+/* the shortest interval asked of a service that sends, in us; 0: none. slpid sets the sensor DSP's rate by it */
+extern "C" uint32_t sweet_hid_motion_want(void);
+extern "C" uint32_t
+sweet_hid_motion_want(void)
+{
+	static const UInt8 slots[] = { 2, 3, 6, 7, 8, 16 };
+	uint32_t want = 0;
+	for (unsigned i = 0; i < sizeof(slots); i++) {
+		const uint32_t v = gSweetMotionInterval[slots[i]];
+		if (v != 0 && (want == 0 || v < want)) {
+			want = v;
+		}
+	}
+	return want;
+}
+
+/* the same per slot, for slpid-install.sh --log: "slot:us" of every service somebody set an interval on */
+extern "C" size_t sweet_hid_motion_asked(char *buf, size_t size);
+extern "C" size_t
+sweet_hid_motion_asked(char *buf, size_t size)
+{
+	size_t n = 0;
+	buf[0] = 0;
+	for (unsigned i = 1; i < SWEET_MOTION_SLOTS && n + 24 < size; i++) {
+		if (gSweetMotionInterval[i] != 0) {
+			n += (size_t)scnprintf(buf + n, size - n, "%s%u:%u", n ? " " : "", i, (unsigned)gSweetMotionInterval[i]);
+		}
+	}
+	return n;
+}
+
 extern "C" int
 sweet_hid_motion(const void *bytes, size_t length)
 {
@@ -1898,9 +2045,12 @@ sweet_hid_motion(const void *bytes, size_t length)
 	if (sample.kind < 1 || sample.kind > 6) {
 		return EINVAL;
 	}
+	if (sample.kind == 6) {
+		gSweetProximityNear = sample.v[0] > 0.5f;
+	}
 	bool found = false;
 	static const UInt32 slotsByKind[7][5] = {
-		{ 0, 0, 0, 0, 0 }, { 1, 6, 7, 9, 13 }, { 2, 5, 10, 0, 0 },
+		{ 0, 0, 0, 0, 0 }, { 1, 6, 7, 9, 13 }, { 2, 5, 10, 16, 0 },
 		{ 3, 8, 0, 0, 0 }, { 4, 11, 12, 0, 0 }, { 14, 0, 0, 0, 0 }, { 15, 0, 0, 0, 0 }
 	};
 	for (unsigned i = 0; i < 5; i++) {
@@ -1909,6 +2059,7 @@ sweet_hid_motion(const void *bytes, size_t length)
 		SweetHIDMotionService *service = gSweetMotion[slot];
 		if (service != NULL) {
 			found = true;
+			if (gSweetMotionMute & (1u << slot)) continue;
 			service->emit(&sample);
 		}
 	}

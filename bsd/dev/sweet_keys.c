@@ -34,6 +34,9 @@ extern void sweet_hid_key(int key, int down);
 extern unsigned sweet_hid_ringer(int silent);
 extern int sweet_hid_type(const char *text, size_t length);
 extern int sweet_hid_motion(const void *bytes, size_t length);
+extern int sweet_hid_motion_report(const void *bytes, size_t length);
+extern uint32_t sweet_hid_motion_want(void);
+extern size_t sweet_hid_motion_asked(char *buf, size_t size);
 void sweet_keys_init(void);
 
 #define KEYS_CORE_PA     0x0c440000u
@@ -112,6 +115,52 @@ sysctl_sweet_hid_motion(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 SYSCTL_PROC(_kern, OID_AUTO, sweet_hid_motion, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
 	NULL, 0, sysctl_sweet_hid_motion, "S,sweet_motion_sample",
 	"SWEET HID: root-only 32-byte motion/ALS/proximity sample");
+
+/* relish62: 1 while iOS has the display off (SweetFramebuffer.cpp, RequestPowerChange) */
+int sweet_display_off;
+SYSCTL_INT(_kern, OID_AUTO, sweet_display_off, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_display_off, 0,
+	"SWEET FB: the display is off");
+
+/* relish60: device motion as CoreMotion's own reports, from slpid (SweetHID.cpp, sweet_hid_motion_report) */
+static int
+sysctl_sweet_hid_motion_report(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+	struct sysctl_req *req)
+{
+	uint64_t report[16];            /* struct sweet_motion_report: 128 bytes */
+	if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(report)) {
+		return EINVAL;
+	}
+	if (proc_suser(req->p) != 0) {
+		return EPERM;
+	}
+	int error = SYSCTL_IN(req, report, sizeof(report));
+	return error ? error : sweet_hid_motion_report(report, sizeof(report));
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_hid_motion_report, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED,
+	NULL, 0, sysctl_sweet_hid_motion_report, "S,sweet_motion_report",
+	"SWEET HID: root-only device motion report (slot 2 nine axes, 3 six axes)");
+
+static int
+sysctl_sweet_hid_motion_want(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+	struct sysctl_req *req)
+{
+	uint32_t us = sweet_hid_motion_want();
+	return SYSCTL_OUT(req, &us, sizeof(us));
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_hid_motion_want, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+	NULL, 0, sysctl_sweet_hid_motion_want, "IU",
+	"SWEET HID: the shortest motion interval an app asked for, us (0 none)");
+
+static int
+sysctl_sweet_hid_motion_asked(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+	struct sysctl_req *req)
+{
+	char buf[256];
+	size_t n = sweet_hid_motion_asked(buf, sizeof(buf));
+	return SYSCTL_OUT(req, buf, n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_hid_motion_asked, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+	NULL, 0, sysctl_sweet_hid_motion_asked, "A", "SWEET HID: slot:interval (us) of the motion services in use");
 
 static vm_offset_t keys_core, keys_obs, keys_cnfg;
 static uint16_t keys_pon_apid = KEYS_NO_APID, keys_vup_apid = KEYS_NO_APID,

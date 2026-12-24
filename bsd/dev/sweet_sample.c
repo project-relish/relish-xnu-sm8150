@@ -131,6 +131,27 @@ extern int sweet_fast_abstime;
 SYSCTL_INT(_kern, OID_AUTO, sweet_fast_abstime, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fast_abstime, 0,
     "1: mach_absolute_time / mach_continuous_time traps answered at the exception vector");
 
+/* 2026-12-24: 24 MHz mach timebase on the 19.2 MHz counter (osfmk/arm64/machine_routines.c) */
+extern int sweet_tb24;
+SYSCTL_INT(_kern, OID_AUTO, sweet_tb24, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_tb24, 0, "1: 24 MHz mach timebase");
+extern unsigned sweet_tb24_traps;
+SYSCTL_UINT(_kern, OID_AUTO, sweet_tb24_traps, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_tb24_traps, 0,
+    "user reads of CNTVCT/CNTFRQ answered by the kernel");
+extern int sweet_tb_user_get(void);
+extern void sweet_tb_user_set(int on);
+static int
+sysctl_sweet_tb_user(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	int v = sweet_tb_user_get();
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err == 0 && req->newptr) {
+		sweet_tb_user_set(v != 0);
+	}
+	return err;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_tb_user, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_tb_user,
+    "I", "1: the patched mach_absolute_time scales the counter itself, 0: it traps");
+
 extern int sweet_profile_stacks(task_t task, uint64_t *out, int max_threads, int depth);
 extern int sweet_profile_images(task_t task, uint64_t cache_lo, uint64_t cache_hi, char *s, int cap);
 extern void sweet_profile_task_info(task_t task, uint64_t *slide, uint64_t *mh);

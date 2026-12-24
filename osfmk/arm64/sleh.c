@@ -3504,6 +3504,7 @@ handle_mach_continuous_time_trap(arm_saved_state_t *state)
 #include <pexpert/pexpert.h>
 extern int sweet_tb24;  /* osfmk/arm64/machine_routines.c */
 static unsigned sweet_tb24_logged;
+unsigned sweet_tb24_traps;       /* sysctl kern.sweet_tb24_traps */
 
 /*
  * sweet 2026-11-17: with the 24 MHz timebase (pexpert/arm/pe_identify_machine.c) EL0 has no access to the generic
@@ -3523,16 +3524,18 @@ sweet_tb24_mrs(arm_saved_state_t *state, uint64_t esr)
 	if (!sweet_tb24 || !(iss & 1) || op0 != 3 || op1 != 3 || crn != 14 || crm != 0) {
 		return false;
 	}
+	/* 2026-12-24: EL0 reads these itself now (sweet_tb_user_allowed()), raw; should one still trap, answer the same */
 	switch (op2) {
 	case 0:
-		v = gPEClockFrequencyInfo.timebase_frequency_hz;
+		v = __builtin_arm_rsr64("CNTFRQ_EL0");
 		what = "CNTFRQ_EL0";
 		break;
 	case 1:
 	case 2:
 	case 5:
 	case 6:
-		v = mach_absolute_time();
+		__builtin_arm_isb(ISB_SY);
+		v = __builtin_arm_rsr64("CNTVCT_EL0");
 		what = op2 == 1 ? "CNTPCT_EL0" : op2 == 2 ? "CNTVCT_EL0" : op2 == 5 ? "CNTPCTSS_EL0" : "CNTVCTSS_EL0";
 		break;
 	default:
@@ -3542,11 +3545,12 @@ sweet_tb24_mrs(arm_saved_state_t *state, uint64_t esr)
 		saved_state64(state)->x[rt] = v;
 	}
 	add_saved_state_pc(state, 4);
+	sweet_tb24_traps++;
 	if (sweet_tb24_logged < 16) {
 		sweet_tb24_logged++;
 		char name[32];
 		proc_selfname(name, sizeof(name));
-		printf("SWEET TB24: EL0 read of %s in %s pc 0x%llx (emulated, 24 MHz)\n", what, name,
+		printf("SWEET TB24: EL0 read of %s in %s pc 0x%llx (emulated, raw)\n", what, name,
 		    (uint64_t)get_saved_state_pc(state) - 4);
 	}
 	return true;

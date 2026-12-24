@@ -46,6 +46,7 @@
 extern void sweet_apfs_test_start(void);
 
 extern void sweet_media_publish(const char *name, int major, int minor, uint64_t bytes, uint32_t blockSize, int writable);
+extern void sweet_venus_start(void);           /* bsd/dev/sweet_venus.c: publishes SweetVenus (2026-12-21) */
 extern void sweet_syscfg_publish(void);         /* iokit/Kernel/arm/SweetSysCfg.cpp (2026-12-21) */
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
@@ -1819,7 +1820,12 @@ sweet_ufs_init(void)
 	    su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK, su.secsize, su.writable);
 	sweet_apfs_test_start();
 #endif
+#if XNU_TARGET_OS_OSX
+	/* 2026-12-21: macOS only. On iOS (relish27) the lock screen looped on unlock with it published: iOS keeps
+	 * MobileGestalt's answers cached and has its own syscfg users, which took the stand-in's refusal as an error. */
 	sweet_syscfg_publish();
+#endif
+	sweet_venus_start();
 
 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB%s, %s, DMA at 0x%llx\n",
 	    want, su.lun, su.first_block, (su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK) >> 20,
@@ -2200,6 +2206,70 @@ sweet_log_panic_flush(void)
 	lck_mtx_unlock(&sweet_ufs_lock);
 }
 
+/*
+ * relish39 (2026-12-21): the previous boot's console log, readable on the phone: before this boot's writer starts
+ * overwriting the ring, its last 256 KiB (where a panic's text lands, written by sweet_log_panic_flush) is read from
+ * the disk into memory. sysctl kern.sweet_log_prev shows it; no TWRP or Android pull needed for a panic.
+ */
+#define SWEET_LOG_PREV_MAX      (256u << 10)
+static char *sweet_log_prev;
+static uint32_t sweet_log_prev_len;
+
+static void
+sweet_log_read_prev(void)
+{
+	uint64_t base = su.log_base ? su.log_base : su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
+	void *bounce = (void *)(su.dma + DMA_BOUNCE);
+	struct sweet_log_header h;
+	lck_mtx_lock(&sweet_ufs_lock);
+	int error = ufs_read_blocks(base, 1);
+	memcpy(&h, bounce, sizeof(h));
+	if (error || memcmp(h.magic, "SWEETLOG", 8) != 0 || h.size != SWEET_LOG_SIZE || h.total == 0) {
+		lck_mtx_unlock(&sweet_ufs_lock);
+		printf("SWEET LOG: no previous log on disk (error %d)\n", error);
+		return;
+	}
+	uint32_t want = (uint32_t)MIN(h.total, (uint64_t)SWEET_LOG_PREV_MAX);
+	char *buf = kalloc_data(want + 1, Z_WAITOK | Z_ZERO);
+	uint32_t got = 0;
+	uint64_t pos = h.total - want;
+	while (buf && got < want && !error) {
+		uint32_t off = (uint32_t)(pos % SWEET_LOG_SIZE), blk = off / UFS_BLOCK, in = off % UFS_BLOCK;
+		uint32_t n = MIN((uint32_t)(BOUNCE_SIZE / UFS_BLOCK), SWEET_LOG_SIZE / UFS_BLOCK - blk);
+		error = ufs_read_blocks(base + 1 + blk, n);
+		uint32_t take = MIN(n * UFS_BLOCK - in, want - got);
+		if (!error) {
+			memcpy(buf + got, (char *)bounce + in, take);
+		}
+		got += take;
+		pos += take;
+	}
+	lck_mtx_unlock(&sweet_ufs_lock);
+	if (!buf || error) {
+		if (buf) {
+			kfree_data(buf, want + 1);
+		}
+		printf("SWEET LOG: previous log not read (error %d)\n", error);
+		return;
+	}
+	sweet_log_prev = buf;
+	sweet_log_prev_len = want;
+	printf("SWEET LOG: previous boot's last %u KiB kept (sysctl kern.sweet_log_prev)\n", want >> 10);
+}
+
+static int
+sysctl_sweet_log_prev SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (!sweet_log_prev) {
+		static const char none[] = "no previous log\n";
+		return SYSCTL_OUT(req, none, sizeof(none));
+	}
+	return SYSCTL_OUT(req, sweet_log_prev, sweet_log_prev_len);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_log_prev, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_log_prev, "A", "the previous boot's last 256 KiB of console log (a panic's text included)");
+
 static void
 sweet_log_start(void)
 {
@@ -2221,6 +2291,7 @@ sweet_log_start(void)
 	if (sweet_log_secs == 0 || sweet_log_secs > 60) {
 		sweet_log_secs = SWEET_LOG_SECS;
 	}
+	sweet_log_read_prev();
 	if (kernel_thread_start(sweet_log_thread, NULL, &thread) == KERN_SUCCESS) {
 		sweet_log_running = true;
 		thread_deallocate(thread);

@@ -518,6 +518,22 @@ sweet_tb_up(uint64_t hw)
 }
 #endif
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * 2026-12-24: 24 MHz without a trap per clock read. EL0 may read the counter, and the patched mach_absolute_time
+ * (ProjectRelish scripts/ios/tb24-patch.py) computes floor(CNTVCT * 5 / 4) + the commpage's offset, as sweet_tb_up()
+ * does here. The commpage still says USER_TIMEBASE_NONE, so an unpatched one traps and is right too. Code that reads
+ * the counter inline (JavaScriptCore) divides by CNTFRQ_EL0: both raw, 19.2 MHz, a consistent pair.
+ */
+int sweet_tb_user_allowed(void);
+
+int
+sweet_tb_user_allowed(void)
+{
+	return sweet_tb24 != 0;
+}
+#endif
+
 uint8_t
 user_timebase_type(void)
 {
@@ -2761,6 +2777,11 @@ _enable_timebase_event_stream(uint32_t bit_index)
 	if (user_timebase_type() != USER_TIMEBASE_NONE) {
 		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
 	}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	else if (sweet_tb_user_allowed()) {
+		cntkctl |= (CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN);
+	}
+#endif
 
 	__builtin_arm_wsr64(KERNEL_CNTKCTL_EL1, cntkctl);
 

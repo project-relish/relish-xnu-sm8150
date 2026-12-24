@@ -76,6 +76,10 @@ static int commpage_cpus( void );
 #endif
 
 
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+extern int sweet_tb_user_allowed(void);      /* osfmk/arm64/machine_routines.c */
+#endif
 static void commpage_init_cpu_capabilities( void );
 
 SECURITY_READ_ONLY_LATE(vm_address_t)   commPagePtr = 0;
@@ -143,6 +147,9 @@ commpage_populate(void)
 	*((uint32_t*)(_COMM_PAGE_DEV_FIRM_LEGACY + _COMM_PAGE_RW_OFFSET)) = (uint32_t)PE_i_can_has_debugger(NULL);
 	*((uint32_t*)(_COMM_PAGE_DEV_FIRM + _COMM_PAGE_RO_OFFSET)) = (uint32_t)PE_i_can_has_debugger(NULL);
 	*((uint8_t*)(_COMM_PAGE_USER_TIMEBASE + _COMM_PAGE_RW_OFFSET)) = user_timebase_type();
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	*((uint8_t*)(_COMM_PAGE_SWEET_TB24 + _COMM_PAGE_RW_OFFSET)) = (uint8_t)sweet_tb_user_allowed();
+#endif
 
 	// Populate logical CPU -> logical cluster table
 	ml_map_cpus_to_clusters((uint8_t*)(_COMM_PAGE_CPU_TO_CLUSTER + _COMM_PAGE_RW_OFFSET));
@@ -945,6 +952,26 @@ commpage_update_timebase(void)
 		*((uint64_t*)(_COMM_PAGE_TIMEBASE_OFFSET + _COMM_PAGE_RW_OFFSET)) = rtclock_base_abstime;
 	}
 }
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/* sysctl kern.sweet_tb_user: the patched mach_absolute_time reads the counter itself (1) or traps as before (0) */
+int sweet_tb_user_get(void);
+void sweet_tb_user_set(int on);
+
+int
+sweet_tb_user_get(void)
+{
+	return commPagePtr ? *((volatile uint8_t*)(_COMM_PAGE_SWEET_TB24 + _COMM_PAGE_RW_OFFSET)) : 0;
+}
+
+void
+sweet_tb_user_set(int on)
+{
+	if (commPagePtr) {
+		*((volatile uint8_t*)(_COMM_PAGE_SWEET_TB24 + _COMM_PAGE_RW_OFFSET)) = (uint8_t)(on && sweet_tb_user_allowed());
+	}
+}
+#endif
 
 /*
  * Update the commpage with current kdebug state: whether tracing is enabled, a

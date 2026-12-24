@@ -106,6 +106,7 @@ bsd/dev/memdev.c			standard
 bsd/dev/sweet_ufs.c			standard
 bsd/dev/sweet_pcie1.c			standard
 bsd/dev/sweet_sample.c			standard
+bsd/dev/sweet_hitch.c			standard
 bsd/dev/sweet_keys.c			standard
 bsd/dev/sweet_touch.c			standard
 bsd/dev/sweet_cpufreq.c			standard
@@ -125,6 +126,8 @@ bsd/dev/sweet_camhw.c			standard
 bsd/dev/sweet_passcode.c		standard
 bsd/dev/sweet_abp.c			standard
 bsd/dev/sweet_scaler.c			standard
+bsd/dev/sweet_venus.c			standard
+bsd/dev/sweet_mdpwb.c			standard
 bsd/dev/redwood_sta.c		standard
 bsd/dev/redwood_net.c		standard
 bsd/dev/redwood_apple80211.c	standard

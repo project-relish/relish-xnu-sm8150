@@ -77,6 +77,7 @@ type_name(int32_t type)
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
 		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 564, "FILTER_MONITOR_EVENTS" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -678,6 +679,29 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 564: {                             /* which events the client wants: a bitmap, 33 bytes on iOS 27.2 */
+		/*
+		 * relish53: nothing to do (every event is posted to everyone, and IO80211 drops what it did not ask for), but
+		 * it has to succeed. wifid's WiFiDeviceScheduleWithQueue gives up when it fails, before it makes the
+		 * SCDynamicStore session that tells it en0's address: en0 then never counted as routable, and wifid left every
+		 * network it had joined by itself after 60 s ("failed to become routable interface").
+		 */
+		uint8_t wanted[64];
+		unsigned events = 0;
+		int error;
+
+		if (request->req_len == 0 || request->req_len > sizeof(wanted)) {
+			return EINVAL;
+		}
+		if ((error = copyin(request->req_data, wanted, request->req_len)) != 0) {
+			return error;
+		}
+		for (unsigned i = 0; i < request->req_len; i++) {
+			events += (unsigned)__builtin_popcount(wanted[i]);
+		}
+		snprintf(said, said_size, " (%u kinds of event wanted)", events);
+		return 0;
+	}
 	default:
 		return EOPNOTSUPP;
 	}

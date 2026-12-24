@@ -35,6 +35,9 @@
  * the first swap on (it still reaches the persistent log; panics draw).
  */
 #include "SweetSurface.h"
+static void sweet_video_link_init(void);     /* relish57 */
+extern "C" void sweet_hitch_swap(uint64_t now);
+#include "../../../bsd/dev/sweet_mdpwb.h"      /* relish56: the video layer */
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void sweet_bootpic_draw(uintptr_t base, uint32_t rowbytes, uint32_t width, uint32_t height);
@@ -228,6 +231,7 @@ enum {
 #define SWEET_FB_NOTIFY_VSYNC           5
 #define SWEET_FB_NOTIFY_HOTPLUG         0       /* IOMobileFramebufferEnableHotPlugDetectNotifications */
 #define SWEET_FB_VSYNC_US               16667
+extern "C" int sweet_display_off;       /* kern.sweet_display_off (bsd/dev/sweet_keys.c): slpid's raise to wake */
 extern "C" int sweet_lowpower;          /* bsd/dev/sweet_cpufreq.c: Low Power Mode, set by sweet-displayd */
 extern "C" void sweet_cpufreq_frame(void);   /* bsd/dev/sweet_cpufreq.c frame boost */
 static uint32_t sweet_fb_vsync_us = SWEET_FB_VSYNC_US; /* adjustable synthetic display tick */
@@ -1144,6 +1148,7 @@ AppleCLCD::start(IOService *provider)
 	fOffY = fScaleUp ? 0 : (int32_t)(fLogicalH - fHeight) / 2;
 	fLock = IOLockAlloc();
 	fPresentLock = IOLockAlloc();
+	sweet_video_link_init();
 	fClients = OSArray::withCapacity(4);
 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
@@ -1361,8 +1366,241 @@ static struct {
 	unsigned pending;               /* 1 + the buffer to flip to once pending_fence passes; 0: none */
 	uint32_t pending_fence;
 	bool latching;                  /* flip written, FLUSH bits not yet taken */
+	uint32_t mask;                  /* relish56: the FLUSH bits the last flip wrote */
 	uint32_t flips, busy, cpu_back, slow, cpu_flip;
 } sweet_fbflip;
+
+/*
+ * relish56: video as a hardware layer. iOS hands a decoded picture over as a layer of its own ('420v'/'420f'); until
+ * now sweet_fb_draw_nv12 converted, scaled and blended it on the CPU, every pixel of every frame. Now VIG3 scans the
+ * surface out under the UI (bsd/dev/sweet_mdpwb.c sweet_mdpvid_stage), and the UI's layer goes into the page-flip buffer
+ * with its alpha, which the display blends over the video. Both change with the same CTL0 FLUSH. What it does not take
+ * (more than one other layer, one that does not cover the display, odd geometry) goes to the CPU path as before.
+ * All of this is under fPresentLock. A surface stays held until the flip that replaced it was taken.
+ */
+struct sweet_fbvid {
+	SweetSurface *s;                /* held; NULL: no video layer */
+	bool ui;                        /* the UI's pipes over it */
+	struct sweet_mdpvid v;
+};
+static struct sweet_fbvid fbvid_build, fbvid_next, fbvid_cur, fbvid_prev;      /* being made, with the pending flip, scanned, before */
+static struct { SweetSurface *s; uint32_t iova; uint64_t used; } fbvid_slot[SWEET_MDPVID_SLOTS];
+static uint64_t fbvid_off_at, fbvid_seq;
+#if XNU_TARGET_OS_OSX
+static int sweet_fb_video_hw = 0;       /* the docked desktop shares LM0/CTL0: not tried there */
+#else
+static int sweet_fb_video_hw = 1;
+#endif
+extern "C" char sweet_fb_video_why[128];        /* kern.sweet_fb_video (sweet_mdpwb.c) */
+char sweet_fb_video_why[128] = "none";
+extern "C" uint64_t sweet_fb_video_cpu;
+uint64_t sweet_fb_video_cpu;
+SYSCTL_INT(_kern, OID_AUTO, sweet_fb_video_hw, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_video_hw, 0,
+    "video layers scanned out by the display (1) or composed on the CPU (0)");
+
+static void
+fbvid_drop(struct sweet_fbvid *f)
+{
+	if (f->s != NULL) {
+		sweet_surface_unhold(f->s);
+	}
+	bzero(f, sizeof(*f));
+}
+
+/*
+ * relish57: the full picture behind the small copy. backboardd has each decoded picture scaled into a surface as wide as
+ * the UI's logical screen (828 pixels) and shows that; the panel has 1440. The scaler links the copy to its picture (in
+ * landscape: to the picture turned at its own size, in a buffer from fbvid_turned), held so that the decoder does not
+ * reuse it, and fbvid_prepare scans the picture. The copy is still made: for what falls back to it (a small player, two
+ * videos, the CPU path). Showing a copy drops the links made before it; the rest go after 0.5 s without being shown.
+ */
+#define FBVID_LINKS     4
+#define FBVID_TURNED    8
+struct fbvid_link_s {
+	SweetSurface *full, *copy;      /* held, retained; NULL: free */
+	struct sweet_video_rect from, to;
+	uint64_t seq, at;
+};
+static IOLock *fbvid_link_lock;         /* taken alone or under fPresentLock, nothing but surfaces under it */
+static struct fbvid_link_s fbvid_links[FBVID_LINKS];
+static SweetSurface *fbvid_turned[FBVID_TURNED];
+static uint64_t fbvid_turned_at, fbvid_link_seq;
+static bool fbvid_link_any;
+#if XNU_TARGET_OS_OSX
+static int sweet_fb_video_full = 0;
+#else
+static int sweet_fb_video_full = 1;
+#endif
+extern "C" uint64_t sweet_fb_video_nfull, sweet_fb_video_nlink, sweet_fb_video_noturn;
+uint64_t sweet_fb_video_nfull, sweet_fb_video_nlink, sweet_fb_video_noturn;
+extern "C" char sweet_fb_video_full_why[128];
+char sweet_fb_video_full_why[128] = "none";
+SYSCTL_INT(_kern, OID_AUTO, sweet_fb_video_full, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_video_full, 0,
+    "video layers from the decoded picture (1) or from CoreAnimation's smaller copy (0)");
+
+static void
+sweet_video_link_init(void)
+{
+	if (fbvid_link_lock == NULL) {
+		fbvid_link_lock = IOLockAlloc();
+	}
+}
+
+static void
+fbvid_link_free(struct fbvid_link_s *l)
+{
+	if (l->full != NULL) {
+		sweet_surface_unhold(l->full);
+		l->copy->release();
+	}
+	bzero(l, sizeof(*l));
+}
+
+void
+sweet_video_unlink(SweetSurface *copy)
+{
+	if (fbvid_link_lock == NULL || !fbvid_link_any) {
+		return;
+	}
+	IOLockLock(fbvid_link_lock);
+	for (unsigned i = 0; i < FBVID_LINKS; i++) {
+		if (fbvid_links[i].copy == copy) {
+			fbvid_link_free(&fbvid_links[i]);
+		}
+	}
+	IOLockUnlock(fbvid_link_lock);
+}
+
+void
+sweet_video_link(SweetSurface *full, const struct sweet_video_rect *from, SweetSurface *copy, const struct sweet_video_rect *to)
+{
+	if (fbvid_link_lock == NULL || full == NULL || copy == NULL || !from->w || !from->h || !to->w || !to->h) {
+		return;
+	}
+	IOLockLock(fbvid_link_lock);
+	unsigned k = 0;
+	for (unsigned i = 0; i < FBVID_LINKS; i++) {
+		if (fbvid_links[i].copy == copy) {
+			k = i;
+			break;
+		}
+		if (fbvid_links[i].seq < fbvid_links[k].seq) {  /* a free one is 0 */
+			k = i;
+		}
+	}
+	fbvid_link_free(&fbvid_links[k]);
+	sweet_surface_hold(full);
+	copy->retain();
+	fbvid_links[k].full = full;
+	fbvid_links[k].copy = copy;
+	fbvid_links[k].from = *from;
+	fbvid_links[k].to = *to;
+	fbvid_links[k].seq = ++fbvid_link_seq;
+	fbvid_links[k].at = mach_absolute_time();
+	fbvid_link_any = true;
+	sweet_fb_video_nlink++;
+	IOLockUnlock(fbvid_link_lock);
+}
+
+SweetSurface *
+sweet_video_turn_buffer(uint32_t w, uint32_t h, uint32_t pixelFormat)
+{
+	SweetSurface *r = NULL;
+	if (fbvid_link_lock == NULL) {
+		return NULL;
+	}
+	IOLockLock(fbvid_link_lock);
+	int spare = -1;
+	for (int i = 0; i < FBVID_TURNED && r == NULL; i++) {
+		SweetSurface *q = fbvid_turned[i];
+		if (q != NULL && sweet_surface_in_use(q)) {
+			continue;
+		}
+		if (q != NULL && q->width == w && q->height == h && q->pixelFormat == pixelFormat) {
+			r = q;
+		} else if (spare < 0 || (q == NULL && fbvid_turned[spare] != NULL)) {
+			spare = i;
+		}
+	}
+	if (r == NULL && spare >= 0 && (r = sweet_surface_create_yuv(w, h, pixelFormat)) != NULL) {
+		OSSafeReleaseNULL(fbvid_turned[spare]);
+		fbvid_turned[spare] = r;
+	}
+	if (r != NULL) {
+		sweet_surface_hold(r);
+		fbvid_turned_at = mach_absolute_time();
+		fbvid_link_any = true;
+	} else {
+		sweet_fb_video_noturn++;
+	}
+	IOLockUnlock(fbvid_link_lock);
+	return r;
+}
+
+/* the picture behind copy (held) and its rectangles; the links made before it are over */
+static SweetSurface *
+fbvid_link_find(SweetSurface *copy, struct sweet_video_rect *from, struct sweet_video_rect *to)
+{
+	SweetSurface *r = NULL;
+	if (fbvid_link_lock == NULL || !sweet_fb_video_full) {
+		return NULL;
+	}
+	IOLockLock(fbvid_link_lock);
+	for (unsigned i = 0; i < FBVID_LINKS && r == NULL; i++) {
+		struct fbvid_link_s *l = &fbvid_links[i];
+		if (l->copy != copy) {
+			continue;
+		}
+		r = l->full;
+		sweet_surface_hold(r);
+		*from = l->from;
+		*to = l->to;
+		l->at = mach_absolute_time();
+		for (unsigned k = 0; k < FBVID_LINKS; k++) {
+			if (fbvid_links[k].full != NULL && fbvid_links[k].seq < l->seq) {
+				fbvid_link_free(&fbvid_links[k]);
+			}
+		}
+	}
+	IOLockUnlock(fbvid_link_lock);
+	return r;
+}
+
+/* every vsync, under fPresentLock: links nobody shows, and the turned pictures 3 s after the last one was made */
+static void
+fbvid_links_idle(uint64_t now)
+{
+	if (!fbvid_link_any || fbvid_link_lock == NULL || !IOLockTryLock(fbvid_link_lock)) {
+		return;
+	}
+	bool any = false;
+	uint64_t ns = 0;
+	for (unsigned i = 0; i < FBVID_LINKS; i++) {
+		struct fbvid_link_s *l = &fbvid_links[i];
+		if (l->full == NULL) {
+			continue;
+		}
+		absolutetime_to_nanoseconds(now > l->at ? now - l->at : 0, &ns);
+		if (ns > 500000000ull && l->full != fbvid_cur.s && l->full != fbvid_next.s) {   /* a paused video keeps its own */
+			fbvid_link_free(l);
+		} else {
+			any = true;
+		}
+	}
+	absolutetime_to_nanoseconds(now > fbvid_turned_at ? now - fbvid_turned_at : 0, &ns);
+	for (unsigned i = 0; i < FBVID_TURNED; i++) {
+		if (fbvid_turned[i] == NULL) {
+			continue;
+		}
+		if (ns > 3000000000ull && !sweet_surface_in_use(fbvid_turned[i])) {
+			OSSafeReleaseNULL(fbvid_turned[i]);
+		} else {
+			any = true;
+		}
+	}
+	fbvid_link_any = any;
+	IOLockUnlock(fbvid_link_lock);
+}
 
 static inline uint32_t
 fbflip_rd(uint32_t off)
@@ -1400,6 +1638,14 @@ static struct {
 	uint32_t lw, lh, half, pitch, outw, outh, version;
 	uint32_t save_size[2], save_xy[2], save_stride[2], save_req[2][3], save_op[2];
 } sweet_fbscale;
+
+bool
+sweet_video_link_wanted(uint32_t w, uint32_t h)
+{
+	const uint32_t lw = sweet_fbscale.lw, lh = sweet_fbscale.lh;
+	return sweet_fb_video_hw && sweet_fb_video_full && fbvid_link_lock != NULL && w >= 64 && h >= 64 &&
+	       w <= 2560 && h <= 2560 && !(w == lw && h == lh) && !(w == lh && h == lw);
+}
 
 static void
 fbscale_program_pipes(void)
@@ -1443,6 +1689,7 @@ fbscale_panic_restore(void)
 	if (!sweet_fbflip.ok || sweet_fbflip.mdp == NULL) {
 		return;
 	}
+	sweet_mdpvid_panic();
 	for (unsigned p = 0; p < 2; p++) {
 		const uint32_t v = vig[p];
 		fbflip_wr(v + FBSCALE_QSEED3 + 0x04, sweet_fbscale.save_op[p]);
@@ -1459,6 +1706,113 @@ fbscale_panic_restore(void)
 	sweet_fbflip.front = 0;
 }
 
+/*
+ * relish51: tap to picture. Each finger down (a key's pop-up) and up (its letter) is timed until CoreAnimation's next
+ * swap and until the next page flip is given to the panel (which shows it at its next refresh). kern.sweet_touch_lag:
+ * median / 90% / worst, then the last 64. The first frame after a tap is taken as its answer: something else moving
+ * on the screen (a video, a scroll) makes the numbers look better than they are, and a flip still on its way from the
+ * frame before can count (at most a frame early). Times from the driver's reading: the touch IC and the 4 ms poll come on
+ * top.
+ */
+#define TLAG_N 64
+static struct { uint64_t t, swap, flip; uint32_t x, y; bool up; } tlag[TLAG_N];
+static uint32_t tlag_count;
+
+extern "C" void sweet_touch_lag(int up, int x, int y);
+extern "C" void
+sweet_touch_lag(int up, int x, int y)
+{
+	uint32_t n = tlag_count, i = n % TLAG_N;        /* one writer: the touch thread */
+	tlag[i].t = 0;
+	__asm__ volatile ("dmb ish" ::: "memory");
+	tlag[i].swap = tlag[i].flip = 0;
+	tlag[i].x = (uint32_t)x;
+	tlag[i].y = (uint32_t)y;
+	tlag[i].up = up != 0;
+	__asm__ volatile ("dmb ish" ::: "memory");
+	tlag[i].t = mach_absolute_time();
+	__atomic_store_n(&tlag_count, n + 1, __ATOMIC_RELEASE);
+}
+
+static void
+tlag_mark(bool flip)
+{
+	uint32_t c = __atomic_load_n(&tlag_count, __ATOMIC_ACQUIRE);
+	uint64_t now = mach_absolute_time();
+	for (uint32_t k = 0; k < 8 && k < c; k++) {     /* the newest few: older ones have their answer */
+		uint32_t i = (c - 1 - k) % TLAG_N;
+		if (tlag[i].t == 0) {
+			continue;
+		}
+		if (!flip && tlag[i].swap == 0) {
+			tlag[i].swap = now;
+		} else if (flip && tlag[i].swap != 0 && tlag[i].flip == 0) {
+			tlag[i].flip = now;
+		}
+	}
+}
+
+static uint32_t
+tlag_us(uint64_t from, uint64_t to)
+{
+	uint64_t ns = 0;
+	if (from == 0 || to <= from) {
+		return 0;
+	}
+	absolutetime_to_nanoseconds(to - from, &ns);
+	return ns / 1000 > 0xffffffffull ? 0xffffffffu : (uint32_t)(ns / 1000);
+}
+
+static int
+sysctl_sweet_touch_lag SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t cap = 8192;
+	char *b = (char *)IOMallocZeroData(cap);
+	if (b == NULL) {
+		return ENOMEM;
+	}
+	uint32_t c = __atomic_load_n(&tlag_count, __ATOMIC_ACQUIRE), have = c < TLAG_N ? c : TLAG_N;
+	size_t n = (size_t)snprintf(b, cap, "%u finger downs and ups since boot, the last %u:\n", c, have);
+	for (unsigned up = 0; up < 2; up++) {
+		uint32_t v[2][TLAG_N], m[2] = { 0, 0 };
+		for (uint32_t k = 0; k < have; k++) {
+			uint32_t i = (c - 1 - k) % TLAG_N;
+			if ((unsigned)tlag[i].up != up) {
+				continue;
+			}
+			for (unsigned w = 0; w < 2; w++) {
+				uint32_t us = tlag_us(tlag[i].t, w ? tlag[i].flip : tlag[i].swap), j;
+				if (us == 0) {
+					continue;
+				}
+				for (j = m[w]++; j > 0 && v[w][j - 1] > us; j--) {
+					v[w][j] = v[w][j - 1];
+				}
+				v[w][j] = us;
+			}
+		}
+		for (unsigned w = 0; w < 2 && n < cap - 200; w++) {
+			if (m[w] != 0) {
+				n += (size_t)snprintf(b + n, cap - n, "finger %s -> %s: median %u.%u ms, 90%% %u.%u ms, worst %u.%u ms (%u)\n",
+				    up ? "up" : "down", w ? "panel flip" : "next frame", v[w][m[w] / 2] / 1000, v[w][m[w] / 2] / 100 % 10,
+				    v[w][m[w] * 9 / 10] / 1000, v[w][m[w] * 9 / 10] / 100 % 10, v[w][m[w] - 1] / 1000,
+				    v[w][m[w] - 1] / 100 % 10, m[w]);
+			}
+		}
+	}
+	for (uint32_t k = have; k > 0 && n < cap - 120; k--) {
+		uint32_t i = (c - k) % TLAG_N, a = tlag_us(tlag[i].t, tlag[i].swap), f = tlag_us(tlag[i].t, tlag[i].flip);
+		n += (size_t)snprintf(b + n, cap - n, "%s %u,%u: frame %u.%u ms, flip %u.%u ms\n", tlag[i].up ? "up  " : "down",
+		    tlag[i].x, tlag[i].y, a / 1000, a / 100 % 10, f / 1000, f / 100 % 10);
+	}
+	int error = SYSCTL_OUT(req, b, strlen(b) + 1);
+	IOFreeData(b, cap);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_touch_lag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+	NULL, 0, sysctl_sweet_touch_lag, "A", "finger down / up to the next frame and to the panel flip (relish51)");
+
 static void
 fbflip_program(unsigned b)
 {
@@ -1467,10 +1821,21 @@ fbflip_program(unsigned b)
 	}
 	fbflip_wr(FBFLIP_VIG0 + FBFLIP_SRC0_ADDR, (uint32_t)sweet_fbflip.pa[b]);
 	fbflip_wr(FBFLIP_VIG1 + FBFLIP_SRC0_ADDR, (uint32_t)sweet_fbflip.pa[b]);
-	fbflip_wr(FBFLIP_CTL0_FLUSH, FBFLIP_FLUSH_BITS);
+	/* relish56: the video layer that goes with this frame, or none, in the same flush */
+	sweet_fbflip.mask = FBFLIP_FLUSH_BITS | sweet_mdpvid_stage(fbvid_next.s != NULL ? &fbvid_next.v : NULL, fbvid_next.ui);
+	fbflip_wr(FBFLIP_CTL0_FLUSH, sweet_fbflip.mask);
+	fbvid_drop(&fbvid_build);
+	fbvid_drop(&fbvid_prev);
+	fbvid_prev = fbvid_cur;
+	fbvid_cur = fbvid_next;
+	bzero(&fbvid_next, sizeof(fbvid_next));
+	if (fbvid_prev.s != NULL && fbvid_cur.s == NULL) {
+		fbvid_off_at = mach_absolute_time();
+	}
 	sweet_fbflip.front = b;
 	sweet_fbflip.latching = true;
 	sweet_fbflip.flips++;
+	tlag_mark(true);
 }
 
 /* Advance: program a flip whose blit has finished, notice a flip taken. True when nothing is outstanding. */
@@ -1488,12 +1853,33 @@ fbflip_settled(void)
 		sweet_fbflip.pending = 0;
 	}
 	if (sweet_fbflip.latching) {
-		if (fbflip_rd(FBFLIP_CTL0_FLUSH) & FBFLIP_FLUSH_BITS) {
+		if (fbflip_rd(FBFLIP_CTL0_FLUSH) & sweet_fbflip.mask) {
 			return false;
 		}
 		sweet_fbflip.latching = false;
+		fbvid_drop(&fbvid_prev);                /* the display has left it */
 	}
 	return true;
+}
+
+/* relish56: no video layer for 2 s: the display's clock back down, the mapped surfaces let go */
+static void
+fbvid_idle(uint64_t now)
+{
+	if (fbvid_off_at == 0 || fbvid_cur.s != NULL || fbvid_next.s != NULL || sweet_fbflip.latching) {
+		return;
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(now - fbvid_off_at, &ns);
+	if (now < fbvid_off_at || ns < 2000000000ull) {
+		return;
+	}
+	fbvid_off_at = 0;
+	fbvid_drop(&fbvid_build);
+	for (unsigned i = 0; i < SWEET_MDPVID_SLOTS; i++) {
+		OSSafeReleaseNULL(fbvid_slot[i].s);
+	}
+	(void)sweet_mdp_clock(0);
 }
 
 /*
@@ -1544,13 +1930,15 @@ fbflip_for_cpu(void)
 	if (sweet_fbflip.pending != 0 || sweet_fbflip.latching) {
 		sweet_fbflip.slow++;
 		sweet_fbflip.pending = 0;
+		fbvid_drop(&fbvid_next);
 	}
-	if (sweet_fbflip.front != 0) {
+	if (sweet_fbflip.front != 0 || fbvid_cur.s != NULL) {
 		fbflip_program(0);
-		for (int i = 0; i < 50 && (fbflip_rd(FBFLIP_CTL0_FLUSH) & FBFLIP_FLUSH_BITS); i++) {
+		for (int i = 0; i < 50 && (fbflip_rd(FBFLIP_CTL0_FLUSH) & sweet_fbflip.mask); i++) {
 			IODelay(1000);
 		}
 		sweet_fbflip.latching = false;
+		fbvid_drop(&fbvid_prev);
 		sweet_fbflip.cpu_back++;
 	}
 }
@@ -1661,6 +2049,8 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	uint64_t count = ++fb->fVsyncCount;
 	if (sweet_fbflip.ok && fb->fPresentLock != NULL && IOLockTryLock(fb->fPresentLock)) {
 		(void)fbflip_settled();                 /* a finished blit's flip goes in now, taken at the next frame */
+		fbvid_idle(now);
+		fbvid_links_idle(now);
 		IOLockUnlock(fb->fPresentLock);
 	}
 	sweet_fb_scanout_sample(fb, count);
@@ -2183,6 +2573,8 @@ AppleCLCD::swap(const uint8_t *rec_in)
 	}
 	sweet_fb_stats.last_swap = now;
 	sweet_fb_stats.swaps++;
+	tlag_mark(false);
+	sweet_hitch_swap(now);          /* relish58: was this frame late, and why (bsd/dev/sweet_hitch.c) */
 	sweet_cpufreq_frame();          /* 2026-12-07: keep the touch boost while touch-driven frames come (sweet_cpufreq.c) */
 	/*
 	 * 0150: the GPU present right away. The blit goes on the ring behind the frame's own drawing, which
@@ -3293,6 +3685,193 @@ sweet_fb_layer_black(SweetSurface *s, const uint8_t *a)
 static uint32_t sweet_fb_black_logged;
 static uint32_t sweet_fb_island_logged;   /* 0239 */
 
+static inline bool
+fbvid_format(uint32_t f)
+{
+	return f == 0x34323076u || f == 0x34323066u;            /* '420v', '420f' */
+}
+
+/* the IOVA of the surface's byte 0 in the display's window (mapped now if it is new), 0: no */
+static uint32_t
+fbvid_map(SweetSurface *s)
+{
+	int free_slot = -1;
+	for (unsigned i = 0; i < SWEET_MDPVID_SLOTS; i++) {
+		SweetSurface *q = fbvid_slot[i].s;
+		if (q == s) {
+			fbvid_slot[i].used = ++fbvid_seq;
+			return fbvid_slot[i].iova;
+		}
+		if (q != NULL && (q == fbvid_cur.s || q == fbvid_prev.s || q == fbvid_next.s)) {
+			continue;                       /* being scanned */
+		}
+		if (free_slot < 0 || (fbvid_slot[free_slot].s != NULL && (q == NULL || fbvid_slot[i].used < fbvid_slot[free_slot].used))) {
+			free_slot = (int)i;
+		}
+	}
+	const uint64_t len = s->memory->getLength();
+	const uint32_t n = (uint32_t)((len + 0xfff) >> 12);
+	if (free_slot < 0 || len == 0 || len > (uint64_t)SWEET_MDPVID_PAGES << 12) {
+		return 0;
+	}
+	uint64_t *pa = IONew(uint64_t, n);
+	if (pa == NULL) {
+		return 0;
+	}
+	bool ok = true;
+	for (uint32_t i = 0; i < n && ok;) {
+		IOByteCount seg = 0;
+		addr64_t p = s->memory->getPhysicalSegment((uint64_t)i << 12, &seg, kIOMemoryMapperNone);
+		ok = p != 0 && (p & 0xfff) == 0 && seg != 0;
+		for (uint64_t o = 0; ok && o < seg && i < n; o += 0x1000) {
+			pa[i++] = p + o;
+		}
+	}
+	OSSafeReleaseNULL(fbvid_slot[free_slot].s);
+	const uint32_t iova = ok ? sweet_mdpvid_map((unsigned)free_slot, pa, n) : 0;
+	IODelete(pa, uint64_t, n);
+	if (iova != 0) {
+		s->retain();
+		fbvid_slot[free_slot].s = s;            /* retained: the address is this surface's as long as it is here */
+		fbvid_slot[free_slot].iova = iova;
+		fbvid_slot[free_slot].used = ++fbvid_seq;
+	}
+	return iova;
+}
+
+/* logical [d, d + n) of size ln onto pn panel pixels, clipped to the panel (even), and the matching part of the source */
+static bool
+fbvid_axis(int32_t d, int32_t n, uint32_t ln, uint32_t pn, int32_t s, int32_t sn, uint32_t *od, uint32_t *on, uint32_t *os, uint32_t *osn)
+{
+	int64_t p0 = ((int64_t)d * pn + (int64_t)ln / 2) / ln, p1 = ((int64_t)(d + n) * pn + (int64_t)ln / 2) / ln;
+	p0 &= ~1ll;
+	p1 = (p1 + 1) & ~1ll;
+	int64_t c0 = p0 < 0 ? 0 : p0, c1 = p1 > (int64_t)pn ? (int64_t)pn : p1;
+	if (p1 <= p0 || c1 - c0 < 16) {
+		return false;
+	}
+	int64_t s0 = s + (c0 - p0) * sn / (p1 - p0), s1 = s + (c1 - p0) * sn / (p1 - p0);
+	s0 = (s0 + 1) & ~1ll;
+	s1 &= ~1ll;
+	if (s1 - s0 < 16) {
+		return false;
+	}
+	*od = (uint32_t)c0;
+	*on = (uint32_t)(c1 - c0);
+	*os = (uint32_t)s0;
+	*osn = (uint32_t)(s1 - s0);
+	return true;
+}
+
+/* s (the surface, or the picture it was made from) shown from sx,sy sw x sh at logical dx,dy dw x dh; into fbvid_build */
+static bool
+fbvid_try(AppleCLCD *fb, SweetSurface *s, int32_t sx, int32_t sy, int32_t sw, int32_t sh, int32_t dx, int32_t dy, int32_t dw,
+    int32_t dh, bool full, char *why, size_t whylen)
+{
+#define FBVID_NO(...)   do { snprintf(why, whylen, __VA_ARGS__); return false; } while (0)
+	if (s->memory == NULL || s->planeCount < 2) {
+		FBVID_NO("no surface");
+	}
+	const struct sweet_surface_plane *py = &s->planes[0], *pc = &s->planes[1];
+	const uint64_t len = s->memory->getLength();
+	if (py->bytesPerElement != 1 || pc->bytesPerElement != 2 || py->bytesPerRow == 0 || pc->bytesPerRow == 0 ||
+	    py->bytesPerRow > 0xffff || pc->bytesPerRow > 0xffff || py->width > 4096 || py->height > 4096 || sx < 0 || sy < 0 ||
+	    sw <= 0 || sh <= 0 ||
+	    (int64_t)sx + sw > (int64_t)py->width || (int64_t)sy + sh > (int64_t)py->height || dw > 16384 || dh > 16384 ||
+	    dx < -16384 || dy < -16384 || dx > 16384 || dy > 16384 ||
+	    (uint64_t)py->offset + (uint64_t)py->height * py->bytesPerRow > len ||
+	    (uint64_t)pc->offset + (uint64_t)((py->height + 1) / 2) * pc->bytesPerRow > len) {
+		FBVID_NO("surface %ux%u rows %u/%u, a %d,%d %dx%d", py->width, py->height, py->bytesPerRow, pc->bytesPerRow, sx, sy, sw, sh);
+	}
+	struct sweet_mdpvid v;
+	bzero(&v, sizeof(v));
+	if (!fbvid_axis(dx, dw, fb->fLogicalW, fb->fWidth, sx, sw, &v.dx, &v.dw, &v.sx, &v.sw) ||
+	    !fbvid_axis(dy, dh, fb->fLogicalH, fb->fHeight, sy, sh, &v.dy, &v.dh, &v.sy, &v.sh)) {
+		FBVID_NO("too small: a %dx%d b %d,%d %dx%d", sw, sh, dx, dy, dw, dh);
+	}
+	/* one pipe: at most 2x down at full width at 460 MHz (measured: the time is the output's pixels up to 3x down) */
+	if (v.sw > 2560 || v.sw > 3 * v.dw || v.sh > 2 * v.dh || v.dw > 20 * v.sw || v.dh > 20 * v.sh) {
+		FBVID_NO("scale %ux%u -> %ux%u", v.sw, v.sh, v.dw, v.dh);
+	}
+	if (sweet_mdp_clock(1) != 0) {
+		FBVID_NO("display clock not raised");
+	}
+	const uint32_t iova = fbvid_map(s);
+	if (iova == 0) {
+		FBVID_NO("surface not mapped (%llu bytes)", len);
+	}
+	v.src_w = py->width;
+	v.src_h = py->height;
+	v.y = iova + py->offset;
+	v.c = iova + pc->offset;
+	v.yp = py->bytesPerRow;
+	v.cp = pc->bytesPerRow;
+	v.full = s->pixelFormat == 0x34323066u;
+	if (!full) {                            /* what the CPU wrote, to memory; the scaler did it for the full picture */
+		s->memory->performOperation(kIOMemoryIncoherentIOFlush, 0, len);
+	}
+	sweet_surface_hold(s);
+	fbvid_build.s = s;
+	fbvid_build.ui = true;
+	fbvid_build.v = v;
+	return true;
+#undef FBVID_NO
+}
+
+/* layer l of rec into fbvid_build; false (sweet_fb_video_why): for the CPU path */
+static bool
+fbvid_prepare(AppleCLCD *fb, const uint8_t *rec, uint32_t l)
+{
+	fbvid_drop(&fbvid_build);
+	if (!sweet_fb_video_hw || !sweet_fb_yuv) {
+		snprintf(sweet_fb_video_why, sizeof(sweet_fb_video_why), "switched off");
+		return false;
+	}
+	if (!sweet_fbflip.ok || !sweet_fbscale.on || !sweet_mdpvid_ready()) {
+		snprintf(sweet_fb_video_why, sizeof(sweet_fb_video_why), "display not ready for it");
+		return false;
+	}
+	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * l));
+	if (s == NULL) {
+		snprintf(sweet_fb_video_why, sizeof(sweet_fb_video_why), "no surface");
+		return false;
+	}
+	const uint8_t *a = rec + 0x64 + 16 * l, *b = rec + 0xc4 + 16 * l;
+	int32_t sx = (int32_t)get32(a, 0), sy = (int32_t)get32(a, 4), sw = (int32_t)get32(a, 8), sh = (int32_t)get32(a, 12);
+	int32_t dx = (int32_t)get32(b, 0), dy = (int32_t)get32(b, 4), dw = (int32_t)get32(b, 8), dh = (int32_t)get32(b, 12);
+	if (sw <= 0 || sh <= 0) {
+		sw = (int32_t)s->width;
+		sh = (int32_t)s->height;
+	}
+	if (dw <= 0 || dh <= 0) {
+		dw = sw;
+		dh = sh;
+	}
+	bool ok = false;
+	struct sweet_video_rect from, to;
+	SweetSurface *full = fbvid_link_find(s, &from, &to);
+	if (full != NULL) {
+		/* the part of the copy that is shown, in the picture's pixels */
+		const int64_t x0 = (int64_t)sx - to.x, y0 = (int64_t)sy - to.y, x1 = x0 + sw, y1 = y0 + sh;
+		if (x0 < 0 || y0 < 0 || x1 > (int64_t)to.w || y1 > (int64_t)to.h) {
+			snprintf(sweet_fb_video_full_why, sizeof(sweet_fb_video_full_why), "shows %d,%d %dx%d of a copy written at %u,%u %ux%u",
+			    sx, sy, sw, sh, to.x, to.y, to.w, to.h);
+		} else {
+			const int32_t fx0 = (int32_t)(x0 * from.w / to.w), fx1 = (int32_t)(x1 * from.w / to.w);
+			const int32_t fy0 = (int32_t)(y0 * from.h / to.h), fy1 = (int32_t)(y1 * from.h / to.h);
+			ok = fbvid_try(fb, full, (int32_t)from.x + fx0, (int32_t)from.y + fy0, fx1 - fx0, fy1 - fy0, dx, dy, dw, dh, true,
+			    sweet_fb_video_full_why, sizeof(sweet_fb_video_full_why));
+			sweet_fb_video_nfull += ok;
+		}
+		sweet_surface_unhold(full);
+	}
+	if (!ok) {
+		ok = fbvid_try(fb, s, sx, sy, sw, sh, dx, dy, dw, dh, false, sweet_fb_video_why, sizeof(sweet_fb_video_why));
+	}
+	s->release();
+	return ok;
+}
+
 /* 1 shown (queued on the GPU), 0 not for the GPU (the CPU path shows it), -1 the GPU is busy: next vsync */
 int
 AppleCLCD::presentGPU(const uint8_t *rec)
@@ -3332,6 +3911,47 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	if (layers == 0) {
 		sweet_fb_stats.gpu_skip[2]++;
 		return 0;
+	}
+	/* relish56: a video layer goes to the display's own pipe, underneath (as presentComposed draws it) */
+	bool video = false;
+	for (uint32_t i = 0; i < layers; i++) {
+		SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * order[i]));
+		const bool yuv = s != NULL && fbvid_format(s->pixelFormat);
+		OSSafeReleaseNULL(s);
+		if (!yuv) {
+			continue;
+		}
+		if (!fbvid_prepare(this, rec, order[i])) {
+			sweet_fb_stats.gpu_skip[1]++;
+			return 0;
+		}
+		video = true;
+		layers--;
+		for (uint32_t k = i; k < layers; k++) {
+			order[k] = order[k + 1];
+		}
+		break;
+	}
+	if (video && layers == 0) {
+		/* nothing over it: the UI's pipes off, no blit */
+		fbvid_build.ui = false;
+		fbvid_next = fbvid_build;
+		bzero(&fbvid_build, sizeof(fbvid_build));
+		fbflip_program(sweet_fbflip.front);
+		if (fFlipTimer != NULL) {
+			fFlipTimer->setTimeoutUS(500);
+		}
+		return 1;
+	}
+	if (video) {
+		const uint8_t *b = rec + 0xc4 + 16 * order[0];
+		if (layers > 1 || get32(b, 0) != 0 || get32(b, 4) != 0 ||
+		    (get32(b, 8) != 0 && (get32(b, 8) != fLogicalW || get32(b, 12) != fLogicalH))) {
+			snprintf(sweet_fb_video_why, sizeof(sweet_fb_video_why), "%u other layers, the first %d,%d %ux%u", layers,
+			    (int32_t)get32(b, 0), (int32_t)get32(b, 4), get32(b, 8), get32(b, 12));
+			sweet_fb_stats.gpu_skip[1]++;
+			return 0;
+		}
 	}
 	struct sweet_fb_island island;
 	island.n = 0;
@@ -3417,7 +4037,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 		avoid = slot;
 		if (i == 0) {
 			/* 0173: is the picture the display is about to copy black already? */
-			uint32_t black = has_island ? 0 : sweet_fb_layer_black(s, a);
+			uint32_t black = has_island || video ? 0 : sweet_fb_layer_black(s, a);
 			bool game = rec[0x467 + l] != 0;
 			if (game) {
 				sweet_fb_stats.seen_game++;
@@ -3623,6 +4243,11 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	if (sweet_fbflip.ok) {
 		sweet_fbflip.pending = 1u + (sweet_fbflip.front ^ 1u);  /* shown once the blit is done (fbflip_settled) */
 		sweet_fbflip.pending_fence = fence;
+		fbvid_drop(&fbvid_next);
+		if (video) {
+			fbvid_next = fbvid_build;       /* on screen with this frame (fbflip_program) */
+			bzero(&fbvid_build, sizeof(fbvid_build));
+		}
 		if (fFlipTimer != NULL) {
 			fFlipTimer->setTimeoutUS(500);  /* program the flip as soon as the blit is done, not at the next tick */
 		}
@@ -3871,6 +4496,7 @@ AppleCLCD::presentComposed(const uint8_t *rec, uintptr_t dst, bool force)
 		OSSafeReleaseNULL(s);
 	}
 	if (videoLayerPresent) {
+		sweet_fb_video_cpu++;
 		composeReason = SWEET_FB_COMPOSE_VIDEO;
 	}
 	for (uint32_t n = 0; n < SWEET_FB_LAYERS; n++) {
@@ -4406,6 +5032,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kSweetFBRequestPowerChange:
 		if (args->scalarInputCount >= 1) {
 			bool off = args->scalarInput[0] == 0;
+			sweet_display_off = off;
 			IOLockLock(fFB->fLock);
 			if (off != fFB->fPowerOff) {
 				fFB->fPowerOff = off;

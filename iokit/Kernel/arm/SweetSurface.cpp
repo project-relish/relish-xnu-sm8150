@@ -101,6 +101,7 @@ SweetSurface::free()
 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
 	}
 	OSSafeReleaseNULL(kernelMap);
+	OSSafeReleaseNULL(kernelMapCached);
 	if (wrapped && memory != NULL) {
 		memory->complete();
 	}
@@ -124,6 +125,21 @@ SweetSurface::kernelAddress()
 	}
 	IOLockUnlock(sweet_surface_lock);
 	return kernelMap != NULL ? (uintptr_t)kernelMap->getVirtualAddress() : 0;
+}
+
+uintptr_t
+SweetSurface::kernelAddressCached()
+{
+	IOBufferMemoryDescriptor *buffer = OSDynamicCast(IOBufferMemoryDescriptor, memory);
+	if (buffer != NULL || wrapped) {
+		return kernelAddress();                         /* already a cacheable mapping */
+	}
+	IOLockLock(sweet_surface_lock);
+	if (kernelMapCached == NULL && memory != NULL) {
+		kernelMapCached = memory->map(kIOMapDefaultCache | (readOnly ? kIOMapReadOnly : 0));
+	}
+	IOLockUnlock(sweet_surface_lock);
+	return kernelMapCached != NULL ? (uintptr_t)kernelMapCached->getVirtualAddress() : 0;
 }
 
 static uint32_t *
@@ -298,6 +314,8 @@ sweet_row_bytes(uint32_t width, uint32_t ew, uint32_t bpe)
 	return (uint32_t)((row + SWEET_SURFACE_ROW_ALIGN - 1) & ~(uint64_t)(SWEET_SURFACE_ROW_ALIGN - 1));
 }
 
+extern "C" int sweet_surface_l10r;      /* kern.sweet_surface_l10r (bsd/dev/sweet_scaler.c) */
+
 /* Geometry from the creation properties (IOSurface.h keys). */
 static IOReturn
 sweet_surface_layout(SweetSurface *s, OSDictionary *props)
@@ -336,7 +354,33 @@ sweet_surface_layout(SweetSurface *s, OSDictionary *props)
 	if (keep10 == 3) {
 		proc_selfname(who10, sizeof(who10));
 	}
-	if (keep10 == 0 || (keep10 == 3 && strcmp(who10, "com.apple.WebKit.GPU") != 0)) {
+	/*
+	 * relish54 (iOS), relish55 (macOS too): 'l10r' is kept (BGR10A2, Metal format 94). The GPU drivers narrow the wide-colour formats
+	 * (550-555) to BGRA8 on both sides, but not 94: SpringBoard drew the lock screen clock's distance map as real
+	 * 10-bit texels, backboardd read this surface's 'BGRA' and sampled them as 8-bit (red = the low 4 bits of the
+	 * distance over the top 4 of green: one-pixel lines 4 px apart in the glass digits, with every GPU driver).
+	 * macOS: not for a screen-sized surface of WindowServer's own: SweetFramebuffer.cpp shows 8-bit frames only
+	 * (its frames are '&BGA' as far as seen, which never came through here).
+	 */
+	bool keep_l10r = false;
+	if (s->pixelFormat == 0x6C313072u && sweet_surface_l10r != 0) {
+		static uint32_t said = 0;
+		char who[32] = "";
+		proc_selfname(who, sizeof(who));
+		keep_l10r = true;
+#if XNU_TARGET_OS_OSX
+		uint32_t lo = s->width < s->height ? s->width : s->height;
+		uint32_t hi = s->width < s->height ? s->height : s->width;
+		if (strcmp(who, "WindowServer") == 0 && lo >= 1080 && hi >= 2340) {
+			keep_l10r = false;
+		}
+#endif
+		if (said < 12) {
+			said++;
+			IOLog("SWEET SURF: 'l10r' %s for %s: %ux%u\n", keep_l10r ? "kept" : "made BGRA", who, s->width, s->height);
+		}
+	}
+	if (!keep_l10r && (keep10 == 0 || (keep10 == 3 && strcmp(who10, "com.apple.WebKit.GPU") != 0))) {
 		if (s->pixelFormat == 0x77333072u || s->pixelFormat == 0x6C313072u ||
 		    s->pixelFormat == 0x77333052u) {
 			s->pixelFormat = 0x42475241u;           /* 'BGRA' */
@@ -453,6 +497,66 @@ sweet_surface_use_add(SweetSurface *s, uint32_t category, int32_t delta)
 	}
 	volatile SInt32 *c = (volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE + 4 * category);
 	OSAddAtomic(delta, c);
+}
+
+void
+sweet_surface_hold(SweetSurface *s)
+{
+	s->retain();
+	sweet_surface_use_add(s, 0, 1);
+}
+
+void
+sweet_surface_unhold(SweetSurface *s)
+{
+	sweet_surface_use_add(s, 0, -1);
+	s->release();
+}
+
+bool
+sweet_surface_in_use(SweetSurface *s)
+{
+	return *(volatile SInt32 *)((uint8_t *)s->state->getBytesNoCopy() + SWEET_SURFACE_STATE_USE) != 0;
+}
+
+SweetSurface *
+sweet_surface_create_yuv(uint32_t width, uint32_t height, uint32_t pixelFormat)
+{
+	SweetSurface *s = sweet_surface_alloc();
+	if (s == NULL) {
+		return NULL;
+	}
+	const uint32_t row = (width + 255u) & ~255u, rows = (height + 31u) & ~31u;
+	const uint32_t size = (uint32_t)round_page(row * rows + row * ((rows + 1) / 2));
+	IOBufferMemoryDescriptor *mem = NULL;
+	if ((uint64_t)OSAddAtomic64(size, (volatile SInt64 *)&sweet_surface_wired) + size <= SWEET_SURFACE_WIRED_MAX) {
+		mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, size, page_size);
+	}
+	if (mem == NULL) {
+		OSAddAtomic64(-(SInt64)size, (volatile SInt64 *)&sweet_surface_wired);
+		s->release();
+		return NULL;
+	}
+	s->memory = mem;                /* free() takes allocSize off the wired count */
+	s->allocSize = size;
+	s->mapCache = kIOMapDefaultCache;
+	s->width = width;
+	s->height = height;
+	s->bytesPerRow = row;
+	s->bytesPerElement = 1;
+	s->elementWidth = s->elementHeight = 1;
+	s->pixelFormat = pixelFormat;
+	s->planeCount = 2;
+	for (uint32_t i = 0; i < 2; i++) {
+		s->planes[i].width = i ? (width + 1) / 2 : width;
+		s->planes[i].height = i ? (height + 1) / 2 : height;
+		s->planes[i].bytesPerRow = row;
+		s->planes[i].offset = i ? row * rows : 0;
+		s->planes[i].size = i ? row * ((rows + 1) / 2) : row * rows;
+		s->planes[i].bytesPerElement = i ? 2 : 1;
+		s->planes[i].elementWidth = s->planes[i].elementHeight = 1;
+	}
+	return s;
 }
 
 void

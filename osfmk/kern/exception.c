@@ -1263,6 +1263,75 @@ sweet_profile_stacks(task_t task, uint64_t *out, int max_threads, int depth)
 }
 
 /*
+ * relish58 (bsd/dev/sweet_hitch.c): the user stacks of the threads that matter to a late frame, running or not: the main
+ * thread, the one that hands frames to the display (swap_tid), and whatever else of TASK is on a CPU. how[]: 'm' main,
+ * 's' the swapping thread, 'r' another running one; upper case: runnable now, lower case: blocked.
+ */
+int sweet_hitch_stacks(task_t task, uint32_t swap_tid, uint64_t *out, uint32_t *tids, char *how, int max_threads, int depth);
+
+int
+sweet_hitch_stacks(task_t task, uint32_t swap_tid, uint64_t *out, uint32_t *tids, char *how, int max_threads, int depth)
+{
+	vm_map_t map = get_task_map(task);
+	processor_t self = current_processor();
+	thread_t thread;
+	int nt = 0, kicked = 0;
+	bool first = true;
+
+	task_lock(task);
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		processor_t p = thread->last_processor;
+		if ((thread->state & (TH_RUN | TH_WAIT)) == TH_RUN && p != PROCESSOR_NULL && p != self &&
+		    p->active_thread == thread) {
+			cause_ast_check(p);
+			kicked++;
+		}
+	}
+	if (kicked) {
+		delay(20);
+	}
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		const bool is_main = first, runs = (thread->state & (TH_RUN | TH_WAIT)) == TH_RUN;
+		const uint32_t tid = (uint32_t)thread_tid(thread);
+		first = false;
+		if (nt >= max_threads) {
+			break;
+		}
+		if (!is_main && tid != swap_tid && !runs) {
+			continue;
+		}
+		arm_saved_state_t *ss = find_user_regs(thread);
+		if (ss == NULL || !is_saved_state64(ss)) {
+			continue;
+		}
+		uint64_t *o = out + (size_t)nt * (size_t)depth;
+		uint64_t fp = get_saved_state_fp(ss);
+		int i = 0;
+		o[i++] = get_saved_state_pc(ss);
+		o[i++] = get_saved_state_lr(ss);
+		while (i < depth && fp != 0 && (fp & 7) == 0) {
+			uint64_t frame[2];
+			if (vm_map_read_user(map, fp, frame, sizeof(frame)) != KERN_SUCCESS) {
+				break;
+			}
+			o[i++] = frame[1];
+			if (frame[0] <= fp) {
+				break;
+			}
+			fp = frame[0];
+		}
+		while (i < depth) {
+			o[i++] = 0;
+		}
+		tids[nt] = tid;
+		how[nt] = is_main ? (runs ? 'M' : 'm') : tid == swap_tid ? (runs ? 'S' : 's') : 'R';
+		nt++;
+	}
+	task_unlock(task);
+	return nt;
+}
+
+/*
  * The images dyld has loaded outside the shared cache (the main binary, plugins such as AdrenoMetal), from the
  * task's dyld_all_image_infos: "img LOAD PATH" lines into s. Returns the length written.
  */

@@ -25,6 +25,8 @@ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
+extern void sweet_touch_lag(int up, int x, int y);      /* SweetFramebuffer.cpp, relish51 */
+extern void sweet_hitch_touch(void);     /* sweet_hitch.c, relish58 */
 extern void sweet_cpufreq_boost(void);	/* 2026-11-26: the A76 domains on top for 300 ms (sweet_cpufreq.c governor) */
 extern void sweet_gpufreq_boost(void);
 void sweet_touch_init(void);
@@ -367,13 +369,18 @@ touch_report(uint32_t mask, const int *x, const int *y)
 		uint32_t bit = 1u << id;
 		if (mask & bit) {
 			if (!(st.active & bit) || x[id] != st.x[id] || y[id] != st.y[id]) {
+				if (!(st.active & bit)) {
+					sweet_touch_lag(0, x[id], y[id]);
+				}
 				sweet_hid_touch((int)id, 1, x[id], y[id]);
+				sweet_hitch_touch();
 				sweet_cpufreq_boost();
 				sweet_gpufreq_boost();
 			}
 			st.x[id] = x[id];
 			st.y[id] = y[id];
 		} else if (st.active & bit) {
+			sweet_touch_lag(1, st.x[id], st.y[id]);
 			sweet_hid_touch((int)id, 0, st.x[id], st.y[id]);
 		}
 	}

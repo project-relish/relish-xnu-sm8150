@@ -43,6 +43,11 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_scaler_swap, CTLFLAG_RW | CTLFLAG_LOCKED, &swe
 int sweet_scaler_wait_ms = 0;    /* 0 since IOSurface use counts work (SweetSurface.cpp, same day); 35 was the stopgap */
 SYSCTL_INT(_kern, OID_AUTO, sweet_scaler_wait_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_scaler_wait_ms, 0,
     "SweetM2Scaler: ms to wait before a rectangle copy from a YUV tile (test)");
+/* relish54 (iOS), relish55 (macOS): iokit/Kernel/arm/SweetSurface.cpp sweet_surface_layout: 'l10r' surfaces keep their 10-bit format (1) or
+ * become 'BGRA' as before (0). Applies to surfaces made afterwards. */
+int sweet_surface_l10r = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_surface_l10r, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_surface_l10r, 0,
+    "IOSurface: 1 keep 'l10r' (10-bit) as asked, 0 make it BGRA");
 uint8_t sweet_scaler_last[0x170];
 char sweet_scaler_last_what[160];
 uint32_t sweet_scaler_last_n;
@@ -149,4 +154,20 @@ sysctl_sweet_scaler_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_scaler_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_scaler_stats, "A",
     "SweetM2Scaler: counters");
+
+/* relish43: kern.sweet_scaler_fast: how many YUV -> RGB conversions took the fast same-size loops (full surface,
+ * rectangle) and how many the general per-pixel one, with the last reason a request missed the fast loops */
+extern uint64_t sweet_scaler_fast_full, sweet_scaler_fast_rect, sweet_scaler_slow_yuv;
+extern char sweet_scaler_slow_why[160];
+static int
+sysctl_sweet_scaler_fast(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char s[256];
+	snprintf(s, sizeof(s), "fast full %llu, fast rect %llu, general %llu (last: %s)", sweet_scaler_fast_full,
+	    sweet_scaler_fast_rect, sweet_scaler_slow_yuv, sweet_scaler_slow_why[0] ? sweet_scaler_slow_why : "none");
+	return SYSCTL_OUT(req, s, strlen(s) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_scaler_fast, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_scaler_fast, "A", "M2Scaler stand-in: fast YUV->RGB conversions and the last miss (relish43)");
+
 #endif /* ARM64_BOARD_CONFIG_SWEET */

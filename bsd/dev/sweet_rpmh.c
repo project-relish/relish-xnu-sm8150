@@ -1,7 +1,8 @@
 /*
  * SWEET PM6150L L11C bring-up; see report.md for DT and source evidence.
  * Sole XNU apps-DRV owner, called from thread context with deep idle disabled.
- * No sleep/wake programming, SPMI writes, GIC handler, or timeout recovery.
+ * No sleep/wake programming, SPMI writes or GIC handler. A vote that times out keeps only its own TCS;
+ * the other ACTIVE TCS serves the next votes, and the first is taken back once the hardware is done with it.
  */
 #if defined(ARM64_BOARD_CONFIG_SWEET)
 #include <sys/param.h>
@@ -9,9 +10,12 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
+#include <mach/mach_time.h>
 #include <machine/machine_routines.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+extern int get_preemption_level(void);   /* osfmk/arm/cpu_data.h */
 int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
 void sweet_rpmh_vote_note(const char *name, int error);
 int sweet_cmd_db_aux(const char *res, uint16_t *out, unsigned max, unsigned *count);
@@ -56,6 +60,8 @@ static uint32_t rh_db_size;
 static unsigned rh_ncpt;
 static unsigned rh_lock;
 static bool rh_poisoned;
+static uint32_t rh_stuck;               /* ACTIVE TCSs whose vote timed out (under rh_lock) */
+static unsigned rh_late, rh_timeouts, rh_reclaimed, rh_lock_waits;
 static bool rh_sh_dumped;
 #define RH_DIAG_KEEP 16u
 #define RH_SH_KEEP 128u
@@ -74,9 +80,11 @@ sysctl_sweet_rpmh_diag(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 {
     char line[256];
     unsigned diagCount = __atomic_load_n(&rh_diag_count, __ATOMIC_RELAXED);
-    int n = snprintf(line, sizeof(line), "events %u last-error %d busy %u poisoned %u\nlast 16 RPMh diagnostics:",
+    int n = snprintf(line, sizeof(line), "events %u last-error %d busy %u poisoned %u stuck %#x timeouts %u "
+        "taken-back %u unseen-start %u lock-waits %u\nlast 16 RPMh diagnostics:",
         diagCount, __atomic_load_n(&rh_diag_last_error, __ATOMIC_RELAXED),
-        __atomic_load_n(&rh_lock, __ATOMIC_RELAXED), rh_poisoned ? 1u : 0u);
+        __atomic_load_n(&rh_lock, __ATOMIC_RELAXED), rh_poisoned ? 1u : 0u,
+        rh_stuck, rh_timeouts, rh_reclaimed, rh_late, rh_lock_waits);
     int error = SYSCTL_OUT(req, line, (size_t)n);
     if (error) return error;
     unsigned first = diagCount > RH_DIAG_KEEP ? diagCount - RH_DIAG_KEEP : 0;
@@ -405,6 +413,74 @@ rh_free(unsigned t)
 	    !(rh_read(rh_tcs, RH_IRQ_STATUS) & (1u << t));
 }
 
+/*
+ * One vote at a time. A second caller waits for the first (it used to get EBUSY at once, and wland, adspd and
+ * slpid take any error as final). Sleeps when it may; at most 500 ms, as one vote takes at most 100.
+ */
+static bool
+rh_acquire(void)
+{
+	uint64_t now, end;
+
+	if (!__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	__atomic_fetch_add(&rh_lock_waits, 1, __ATOMIC_RELAXED);
+	clock_interval_to_deadline(500, NSEC_PER_MSEC, &end);
+	do {
+		if (get_preemption_level() == 0 && ml_get_interrupts_enabled()) {
+			(void)tsleep(&rh_lock, PZERO, "rpmh", 1);
+		} else {
+			delay(20);
+		}
+		if (!__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+		now = mach_absolute_time();
+	} while (now < end);
+	return false;
+}
+
+/* Free our own commands in TCS t: trigger off before the mode, then the enables and the interrupt status. */
+static bool
+rh_release(unsigned t)
+{
+	uint32_t b = t * RH_TCS_STRIDE, bit = 1u << t;
+
+	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
+	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
+		return false;
+	}
+	rh_write(rh_tcs, RH_IRQ_CLEAR, bit); /* W1C: never clear other TCS bits */
+	return !(rh_read(rh_tcs, RH_IRQ_STATUS) & bit);
+}
+
+/* A TCS whose vote timed out: take it back once the hardware says idle with every enabled command complete. */
+static void
+rh_reclaim(void)
+{
+	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
+		uint32_t b = t * RH_TCS_STRIDE;
+		if (!(rh_stuck & (1u << t))) {
+			continue;
+		}
+		uint32_t idle = rh_read(rh_tcs, b + RH_STATUS), enabled = rh_read(rh_tcs, b + RH_ENABLE);
+		bool complete = idle != 0 && idle != 0xffffffffu;
+		for (unsigned c = 0; c < rh_ncpt; ++c) {
+			if (enabled & (1u << c)) {
+				uint32_t st = rh_read(rh_tcs, b + RH_CMD_STATUS + c * RH_CMD_STRIDE);
+				complete &= st != 0xffffffffu &&
+				    (st & (RH_ISSUED | RH_COMPLETE)) == (RH_ISSUED | RH_COMPLETE);
+			}
+		}
+		if (complete && rh_release(t)) {
+			rh_stuck &= ~(1u << t);
+			++rh_reclaimed;
+			printf("SWEET RPMH: TCS%u finished late; taken back\n", t);
+		}
+	}
+}
+
 static int
 rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32_t *values)
 {
@@ -418,6 +494,7 @@ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32
 		rh_diag("RPMh BCM send", "BCM vote must be one command at the resource address", EINVAL);
 		return EINVAL;
 	}
+	rh_reclaim();
 	int chosen = -1;
 	for (unsigned t = 0; t < RH_ACTIVE_N; ++t) {
 		uint32_t b = t * RH_TCS_STRIDE;
@@ -461,7 +538,7 @@ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32
 		}
 		return EBUSY;
 	}
-	/* From here an uncertain write/timeout quarantines our slot for this boot. */
+	/* From here a register that does not read back stops all votes for this boot (a timeout does not). */
 	rh_poisoned = true;
 	uint32_t mask = (1u << n) - 1u;
 	printf("SWEET RPMH: TCS%u ACTIVE %u commands at %#x (first %#x=%u) irq-enable=%#x\n", t, n, address,
@@ -482,7 +559,11 @@ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32
 	rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
 	uint32_t irq = 0, idle = 0, status[4] = {0, 0, 0, 0};
 	bool done = false, progress = false;
-	for (unsigned us = 0; us < RH_TIMEOUT_US; ++us) {
+	uint64_t settled, end;
+	clock_interval_to_deadline(1, NSEC_PER_MSEC, &settled);
+	clock_interval_to_deadline(RH_TIMEOUT_US, NSEC_PER_USEC, &end);
+	for (;;) {
+		uint64_t now = mach_absolute_time();    /* before the reads: a pause after them only means one more round */
 		irq = rh_read(rh_tcs, RH_IRQ_STATUS);
 		idle = rh_read(rh_tcs, b + RH_STATUS);
 		bool complete = true;
@@ -493,9 +574,21 @@ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32
 		}
 		/* A fresh IRQ or observed execution transition excludes stale CMD_STATUS. */
 		progress |= idle == 0 || !complete;
+		/*
+		 * A vote takes microseconds. If this thread is preempted between the trigger and the first read, the
+		 * busy phase is over and never seen, and our IRQ is masked, so its status stays 0: a finished vote was
+		 * then called a timeout, and every later vote of the boot refused (no Wi-Fi, no sound). A millisecond
+		 * after the trigger, idle with all commands complete is this vote's own result.
+		 */
 		if (idle && idle != 0xffffffffu && irq != 0xffffffffu &&
-		    ((irq & bit) || progress) && complete) {
+		    ((irq & bit) || progress || now >= settled) && complete) {
+			if (!(irq & bit) && !progress) {
+				__atomic_fetch_add(&rh_late, 1, __ATOMIC_RELAXED);
+			}
 			done = true;
+			break;
+		}
+		if (now >= end) {
 			break;
 		}
 		delay(1);
@@ -503,16 +596,15 @@ rh_send_cmds(uint32_t address, unsigned n, const uint32_t *offsets, const uint32
 	printf("SWEET RPMH: TCS%u done=%d irq=%#x idle=%#x control=%#x cmd-status=%#x/%#x/%#x\n",
 	    t, done, irq, idle, rh_read(rh_tcs, b + RH_CONTROL), status[0], status[1], status[2]);
 	if (!done) {
-		printf("SWEET RPMH: timeout; TCS quarantined, IRQ remains masked; no reset/retry\n");
+		/* Only this TCS is out of use; rh_reclaim() takes it back if the hardware finishes. */
+		rh_stuck |= bit;
+		++rh_timeouts;
+		rh_poisoned = false;
+		printf("SWEET RPMH: timeout; TCS%u set aside, the next votes use the other one\n", t);
 		return ETIMEDOUT;
 	}
 	/* Proven completion: clear trigger before mode, then free only our commands. */
-	if (!rh_sync(b + RH_CONTROL, RH_AMC_EN) || !rh_sync(b + RH_CONTROL, 0) ||
-	    !rh_sync(b + RH_ENABLE, 0) || !rh_sync(b + RH_WAIT, 0)) {
-		return EIO;
-	}
-	rh_write(rh_tcs, RH_IRQ_CLEAR, bit); /* W1C: never clear other TCS bits */
-	if ((rh_read(rh_tcs, RH_IRQ_STATUS) & bit) ||
+	if (!rh_release(t) ||
 	    !rh_sync(RH_IRQ_EN, (rh_read(rh_tcs, RH_IRQ_EN) & ~bit) | (irq_en & bit))) {
 		return EIO;
 	}
@@ -544,7 +636,8 @@ sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uin
 		rh_diag(res, "invalid write arguments", EINVAL);
 		return EINVAL;
 	}
-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+	if (!rh_acquire()) {
+		rh_diag(res, "another vote held the RPMh lock for 500 ms", EBUSY);
 		return EBUSY;
 	}
 	int error = EIO;
@@ -573,7 +666,8 @@ sweet_rpmh_vreg_enable(const char *res, unsigned mv)
 		rh_diag(res, "invalid LDO helper resource or voltage", EINVAL);
 		return EINVAL;
 	}
-	if (__atomic_exchange_n(&rh_lock, 1, __ATOMIC_ACQUIRE)) {
+	if (!rh_acquire()) {
+		rh_diag(res, "another vote held the RPMh lock for 500 ms", EBUSY);
 		return EBUSY;
 	}
 	int error = EIO;

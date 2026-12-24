@@ -841,6 +841,68 @@ thread_timer_expire(void *p0, __unused void *p1)
 	thread_unlock(thread);
 }
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * relish58: the slow-frame recorder's history (bsd/dev/sweet_hitch.c, kern.sweet_hitch). Every thread switch and every
+ * wakeup, one ring per CPU, written with interrupts off by that CPU only. Off (the default) it is one load and a branch.
+ * The struct is declared in both files.
+ */
+struct sweet_hev {
+	uint64_t ts;            /* mach time; written last */
+	uint32_t tid;           /* kind 0: the thread switched to; 1: the thread woken */
+	int32_t pid;            /* its process; -1: the idle thread */
+	uint32_t arg;           /* kind 0: ticks it waited for a CPU; 1: the waking thread */
+	uint8_t kind;
+	uint8_t hint;           /* kind 0: what the thread switched away from waits on (block_hint_t) */
+	uint8_t pri;
+	uint8_t flag;           /* kind 0: 1 = the thread switched away from blocked, 0 = still runnable; 1: from an interrupt */
+};
+#define SWEET_HEV_CPUS  8
+extern int sweet_hitch_on;
+extern struct sweet_hev *sweet_hitch_ring[SWEET_HEV_CPUS];
+extern uint32_t sweet_hitch_head[SWEET_HEV_CPUS], sweet_hitch_mask;
+int sweet_hitch_on;
+struct sweet_hev *sweet_hitch_ring[SWEET_HEV_CPUS];
+uint32_t sweet_hitch_head[SWEET_HEV_CPUS], sweet_hitch_mask;
+
+static void
+sweet_hitch_event(uint8_t kind, thread_t self, thread_t thread, uint64_t now, uint8_t flag)
+{
+	const int cpu = cpu_number();
+	if (cpu < 0 || cpu >= SWEET_HEV_CPUS || sweet_hitch_ring[cpu] == NULL) {
+		return;
+	}
+	const uint32_t h = sweet_hitch_head[cpu];
+	struct sweet_hev *e = &sweet_hitch_ring[cpu][h & sweet_hitch_mask];
+	const bool idle = (thread->state & TH_IDLE) != 0;
+	__atomic_store_n(&e->ts, 0, __ATOMIC_RELEASE);
+	e->tid = (uint32_t)thread_tid(thread);
+	e->pid = idle ? -1 : task_pid(get_threadtask(thread));
+	e->kind = kind;
+	e->pri = (uint8_t)thread->sched_pri;
+	if (kind == 0) {
+		const uint64_t since = thread->last_made_runnable_time;
+		const uint64_t waited = since != THREAD_NOT_RUNNABLE && now > since ? now - since : 0;
+		e->arg = waited > UINT32_MAX ? UINT32_MAX : (uint32_t)waited;
+		e->hint = (uint8_t)self->block_hint;
+		e->flag = (self->state & TH_WAIT) != 0;
+	} else {
+		e->arg = (uint32_t)thread_tid(self);
+		e->hint = 0;
+		e->flag = flag;
+	}
+	__atomic_store_n(&e->ts, now, __ATOMIC_RELEASE);
+	__atomic_store_n(&sweet_hitch_head[cpu], h + 1, __ATOMIC_RELEASE);
+}
+#define SWEET_HITCH_EVENT(kind, self, thread, now, flag) do { \
+	if (__improbable(sweet_hitch_on)) { \
+	        sweet_hitch_event(kind, self, thread, now, flag); \
+	} \
+} while (0)
+#else
+#define SWEET_HITCH_EVENT(kind, self, thread, now, flag) do { } while (0)
+#endif
+
 /*
  *	thread_unblock:
  *
@@ -997,6 +1059,7 @@ thread_unblock(
 	}
 #endif /* KPERF */
 
+	SWEET_HITCH_EVENT(1, current_thread(), thread, mach_absolute_time(), ml_at_interrupt_context() ? 1 : 0);
 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
 	    MACHDBG_CODE(DBG_MACH_SCHED, MACH_MAKE_RUNNABLE) | DBG_FUNC_NONE,
 	    (uintptr_t)thread_tid(thread), thread->sched_pri, thread->wait_result,
@@ -3116,6 +3179,7 @@ thread_invoke(
 			timer_update(&thread->runnable_timer, ctime);
 			recount_switch_thread(&snap, self, get_threadtask(self));
 
+			SWEET_HITCH_EVENT(0, self, thread, ctime, 0);
 			KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
 			    MACHDBG_CODE(DBG_MACH_SCHED, MACH_STACK_HANDOFF) | DBG_FUNC_NONE,
 			    self->reason, (uintptr_t)thread_tid(thread), self->sched_pri, thread->sched_pri, 0);
@@ -3262,6 +3326,7 @@ need_stack:
 	timer_update(&thread->runnable_timer, ctime);
 	recount_switch_thread(&snap, self, get_threadtask(self));
 
+	SWEET_HITCH_EVENT(0, self, thread, ctime, 0);
 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_TRACE,
 	    MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED) | DBG_FUNC_NONE,
 	    self->reason, (uintptr_t)thread_tid(thread), self->sched_pri, thread->sched_pri, 0);

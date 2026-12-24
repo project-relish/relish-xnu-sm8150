@@ -58,6 +58,7 @@
 #include <sys/sysctl.h>
 #include <sys/vnode.h>
 #include <kern/clock.h>
+#include <kern/kalloc.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/locks.h>
@@ -1700,6 +1701,14 @@ scm_call_svc(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t
 	return x0;
 }
 
+/* 2026-12-21: the SCM call for other drivers (bsd/dev/sweet_venus.c: the video firmware's PAS calls) */
+uint64_t sweet_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *res);
+uint64_t
+sweet_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *res)
+{
+	return scm_call_svc(svc, cmd, arginfo, a2, a3, a4, res);
+}
+
 /* PIL service (2): every call before 0238 */
 static uint64_t
 scm_call(uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t *res)
@@ -2372,6 +2381,14 @@ sysctl_sweet_gpufreq_gov(__unused struct sysctl_oid *oidp, __unused void *arg1, 
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_gpufreq_gov, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
 	NULL, 0, sysctl_sweet_gpufreq_gov, "I", "GPU frequency governor: 1=load based, 0=fixed top level");
+
+/* relish58: the GPU's clock now, MHz (sweet_hitch.c) */
+uint32_t sweet_gpufreq_mhz(void);
+uint32_t
+sweet_gpufreq_mhz(void)
+{
+	return gpu_level_khz[gpu_gov_level] / 1000;
+}
 
 static int
 sysctl_sweet_gpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -3303,6 +3320,41 @@ sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa)
 	return ENOMEM;
 }
 
+/*
+ * 2026-12-21: a run of the pool below limit, aligned to align (a power of two >= the chunk): for devices with 32-bit
+ * addresses (bsd/dev/sweet_venus.c: the video firmware's queue block, IOVA = PA through its SMMU bank).
+ */
+int sweet_gpu_pool_alloc_below(uint64_t bytes, uint64_t align, uint64_t limit, uint64_t *pa);
+int
+sweet_gpu_pool_alloc_below(uint64_t bytes, uint64_t align, uint64_t limit, uint64_t *pa)
+{
+	uint64_t need = (bytes + GPU_POOL_CHUNK - 1) / GPU_POOL_CHUNK;
+	if (need == 0 || align < GPU_POOL_CHUNK || (align & (align - 1))) {
+		return EINVAL;
+	}
+	lck_mtx_lock(gpu_be_lock);
+	gpu_pool_setup();
+	for (uint64_t c = 0; c + need <= gpu_pool_nchunks; c++) {
+		uint64_t start = gpu_pool_pa(c);
+		if ((start & (align - 1)) || start + need * GPU_POOL_CHUNK > limit) {
+			continue;
+		}
+		bool ok = true;
+		for (uint64_t k = 0; k < need && ok; k++) {
+			ok = !gpu_pool_used[c + k] && gpu_pool_pa(c + k) == start + k * GPU_POOL_CHUNK;
+		}
+		if (ok) {
+			memset(&gpu_pool_used[c], 1, need);
+			gpu_pool_free_bytes -= need * GPU_POOL_CHUNK;
+			lck_mtx_unlock(gpu_be_lock);
+			*pa = start;
+			return 0;
+		}
+	}
+	lck_mtx_unlock(gpu_be_lock);
+	return ENOMEM;
+}
+
 void
 sweet_gpu_pool_free(uint64_t pa, uint64_t bytes)
 {
@@ -3573,8 +3625,50 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gpu
     "GPU fence wait: microseconds of spinning before sleeping on the fence interrupt (default 0; 2026-12-19)");
 
 /* 0 when the fence has passed; ETIMEDOUT after timeout_ns (0: just look) */
-int
-sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
+int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);
+
+/*
+ * relish51: waits for the GPU longer than 250 ms, kept where dmesg cannot rotate them out (relish50: a scaler copy timed
+ * out after 5 s and its log lines were gone). kern.sweet_gpu_stuck: who waited, how long, whose job was next to
+ * finish when the wait began, how far the GPU got meanwhile; the last 24, and the number of GPU resets.
+ */
+#define GPU_STUCK_N     24
+static char gpu_stuck[GPU_STUCK_N][192];
+static uint32_t gpu_stuck_count;
+
+static uint32_t
+gpu_done_now(void)
+{
+	if (be_fence == NULL) {
+		return 0;
+	}
+	if (be_fence_uncached != NULL) {
+		return *be_fence_uncached;
+	}
+	flush_dcache64((addr64_t)(gpumem + GPUMEM_FENCEMEM), 0x1000u, FALSE);
+	return *be_fence;
+}
+
+static void
+gpu_stuck_note(uint32_t fence, uint32_t done0, uint64_t ns, int error)
+{
+	char me[32] = "?", owner[32] = "?";
+	unsigned h = (done0 + 1) % SWEET_GPU_HIST;
+	proc_name(proc_selfpid(), me, sizeof(me));
+	if (sweet_gpu_hist[h].fence == done0 + 1) {
+		proc_name((int)sweet_gpu_hist[h].pid, owner, sizeof(owner));
+	}
+	uint64_t up = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &up);
+	uint32_t n = __atomic_fetch_add(&gpu_stuck_count, 1, __ATOMIC_RELAXED);
+	snprintf(gpu_stuck[n % GPU_STUCK_N], sizeof(gpu_stuck[0]),
+	    "#%u at %llu.%03llu s: %s waited %llu ms for job %u%s; next to finish was %u of %s; done %u -> %u, queued to %u\n",
+	    n + 1, up / 1000000000ull, up / 1000000ull % 1000ull, me, ns / 1000000ull, fence, error ? " (TIMED OUT)" : "",
+	    done0 + 1, owner, done0, gpu_done_now(), be_seqno);
+}
+
+static int
+sweet_gpu_wait_fence_inner(uint32_t fence, uint64_t timeout_ns)
 {
 	uint64_t deadline;
 	nanoseconds_to_absolutetime(timeout_ns, &deadline);
@@ -3653,6 +3747,43 @@ sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
 		}
 	}
 }
+
+int
+sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns)
+{
+	if (timeout_ns < 250000000ull || get_preemption_level() != 0 || !ml_get_interrupts_enabled()) {
+		return sweet_gpu_wait_fence_inner(fence, timeout_ns);
+	}
+	uint64_t t0 = mach_absolute_time(), ns = 0;
+	uint32_t done0 = gpu_done_now();
+	int error = sweet_gpu_wait_fence_inner(fence, timeout_ns);
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	if (ns >= 250000000ull) {
+		gpu_stuck_note(fence, done0, ns, error);
+	}
+	return error;
+}
+
+static int
+sysctl_sweet_gpu_stuck SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	const size_t cap = 128 + sizeof(gpu_stuck);
+	char *b = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	if (b == NULL) {
+		return ENOMEM;
+	}
+	uint32_t c = __atomic_load_n(&gpu_stuck_count, __ATOMIC_RELAXED);
+	snprintf(b, cap, "%u waits over 250 ms, %u GPU resets\n", c, sweet_gpu_recoveries);
+	for (uint32_t i = c > GPU_STUCK_N ? c - GPU_STUCK_N : 0; i < c; i++) {
+		strlcat(b, gpu_stuck[i % GPU_STUCK_N], cap);
+	}
+	int error = SYSCTL_OUT(req, b, strlen(b) + 1);
+	kfree_data(b, cap);
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_stuck, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_gpu_stuck, "A", "waits for the GPU over 250 ms (the last 24) and GPU resets (relish51)");
 
 uint64_t
 sweet_gpu_timestamp(void)

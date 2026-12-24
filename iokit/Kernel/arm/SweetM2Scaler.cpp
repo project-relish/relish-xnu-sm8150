@@ -20,9 +20,11 @@
 #include <IOKit/IOLocks.h>
 #include <sys/proc.h>
 #include "SweetSurface.h"
+#include "SweetTurn.h"
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
+#include "../../../bsd/dev/sweet_mdpwb.h"
 
 static IOLock *sweet_scaler_gpu_lock;
 
@@ -59,6 +61,41 @@ public:
 OSDefineMetaClassAndStructors(AppleM2ScalerCSCDriverUserClient, IOUserClient);
 
 static uint32_t sweet_scaler_log_count;
+/*
+ * relish44: the CPU conversions read and write through cacheable kernel views (SweetSurface::kernelAddressCached):
+ * the write-combined views made every read uncached, ~40 ms for a 2560x1440 YUV -> BGRA frame even with the fast loop.
+ * Cache upkeep by hand: both surfaces' lines are flushed (cleaned + invalidated) before the work, so nothing stale is
+ * read or written back over newer data, and the destination is cleaned to memory after it, for the GPU and display.
+ */
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+extern "C" void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
+struct sweet_scaler_cached {
+    uintptr_t sb = 0, db = 0;
+    size_t dn = 0;
+    sweet_scaler_cached(SweetSurface *src, SweetSurface *dst, uintptr_t dstOverride)
+    {
+        sb = src ? src->kernelAddressCached() : 0;
+        db = dstOverride ? dstOverride : (dst ? dst->kernelAddressCached() : 0);
+        if (sb && src->allocSize) FlushPoC_DcacheRegion(sb, src->allocSize);
+        if (db && !dstOverride && dst->allocSize) {
+            FlushPoC_DcacheRegion(db, dst->allocSize);
+            dn = dst->allocSize;
+        }
+        __builtin_arm_dsb(0xf);
+    }
+    ~sweet_scaler_cached()
+    {
+        if (dn) {
+            CleanPoC_DcacheRegion(db, dn);
+            __builtin_arm_dsb(0xf);
+        }
+    }
+};
+/* relish43: which CPU conversion ran, and the last refusal of the fast paths (kern.sweet_scaler_fast) */
+extern "C" uint64_t sweet_scaler_fast_full, sweet_scaler_fast_rect, sweet_scaler_slow_yuv;
+uint64_t sweet_scaler_fast_full, sweet_scaler_fast_rect, sweet_scaler_slow_yuv;
+extern "C" char sweet_scaler_slow_why[160];
+char sweet_scaler_slow_why[160];
 static inline uint32_t
 sweet_scaler_u32(const uint8_t *p)
 {
@@ -80,13 +117,19 @@ sweet_scaler_clamp(int v)
     return (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
+static bool sweet_scaler_p010_is(SweetSurface *s);
+static bool sweet_scaler_p010_whole(SweetSurface *src, SweetSurface *dst, uintptr_t dstOverride);
+
 static bool
 sweet_scaler_convert(SweetSurface *src, SweetSurface *dst, uintptr_t dstOverride = 0)
 {
     if (src == NULL || dst == NULL || !src->width || !src->height ||
         !dst->width || !dst->height || src->width > 16384 || src->height > 16384 ||
         dst->width > 16384 || dst->height > 16384) return false;
-    uintptr_t sb = src->kernelAddress(), db = dstOverride ? dstOverride : dst->kernelAddress();
+    if (sweet_scaler_p010_is(src) && sweet_scaler_p010_is(dst))
+        return sweet_scaler_p010_whole(src, dst, dstOverride);   /* relish47 */
+    sweet_scaler_cached view(src, dst, dstOverride);
+    uintptr_t sb = view.sb, db = view.db;
     if (!sb || !db) return false;
     bool srcBGRA = sweet_scaler_fourcc(src->pixelFormat, 'B','G','R','A');
     bool srcRGBA = sweet_scaler_fourcc(src->pixelFormat, 'R','G','B','A');
@@ -135,6 +178,51 @@ sweet_scaler_convert(SweetSurface *src, SweetSurface *dst, uintptr_t dstOverride
             __builtin_add_overflow(uvEnd, chromaBytes, &uvEnd) ||
             __builtin_add_overflow(uvEnd, (uint64_t)src->planes[1].offset, &uvEnd) ||
             uvEnd > src->allocSize) return false;
+    }
+    /*
+     * relish42: same-size 420v/420f -> BGRA/RGBA (VideoToolbox's YUV -> RGB pixel transfer, e.g. AVAssetReader asking for
+     * BGRA) without the general loop's two 64-bit divides and byte stores per pixel: a 2560x1440 frame took ~60 ms there
+     * (kern.sweet_scaler_stats cpu-copy-avg 60343 us, relish41). Row pointers, one chroma pair per two pixels, 32-bit
+     * stores; the same BT.601 integer maths as below, so the output is identical.
+     */
+    if ((src420f || src420v) && !(dw == sw && dh == sh && !(dp & 3) && !(((uintptr_t)d) & 3))) {
+        sweet_scaler_slow_yuv++;
+        snprintf(sweet_scaler_slow_why, sizeof(sweet_scaler_slow_why), "full: %ux%u -> %ux%u dst %08x bpr %u align %lu",
+            sw, sh, dw, dh, dst->pixelFormat, dp, (unsigned long)(((uintptr_t)d) & 3));
+    }
+    if ((src420f || src420v) && dw == sw && dh == sh && !(dp & 3) && !(((uintptr_t)d) & 3)) {
+        const bool bgra = dstBGRA;
+        sweet_scaler_fast_full++;
+        for (uint32_t y = 0; y < dh; y++) {
+            const uint8_t *yr = yplane + (uint64_t)y * yp;
+            const uint8_t *uvr = uvplane + (uint64_t)(y / 2) * uvp;
+            uint32_t *q = (uint32_t *)(d + (uint64_t)y * dp);
+            for (uint32_t x = 0; x < dw; x += 2) {
+                int d1 = uvr[x] - 128, e1 = uvr[x + 1] - 128;
+                int rv, gv, bv;
+                if (src420v) {
+                    rv = 409 * e1 + 128; gv = -100 * d1 - 208 * e1 + 128; bv = 516 * d1 + 128;
+                } else {
+                    rv = (359 * e1 + 128) >> 8; gv = -((88 * d1 + 183 * e1 + 128) >> 8); bv = (454 * d1 + 128) >> 8;
+                }
+                for (uint32_t k = 0; k < 2 && x + k < dw; k++) {
+                    int yy = yr[x + k];
+                    uint32_t r, g, b;
+                    if (src420v) {
+                        int c = 298 * (yy - 16);
+                        r = sweet_scaler_clamp((c + rv) >> 8);
+                        g = sweet_scaler_clamp((c + gv) >> 8);
+                        b = sweet_scaler_clamp((c + bv) >> 8);
+                    } else {
+                        r = sweet_scaler_clamp(yy + rv);
+                        g = sweet_scaler_clamp(yy + gv);
+                        b = sweet_scaler_clamp(yy + bv);
+                    }
+                    q[x + k] = bgra ? (b | g << 8 | r << 16 | 0xff000000u) : (r | g << 8 | b << 16 | 0xff000000u);
+                }
+            }
+        }
+        return true;
     }
     /* Default API operation scales the full source to the full destination.
      * Rectangles are retained in the public 0x58 request but CA's snapshot
@@ -445,6 +533,11 @@ sweet_scaler_gpu_blit(SweetSurface *src, SweetSurface *dst, const sweet_scaler_r
     /* A640's 2D filter is not reliable beyond a 2:1 reduction in one pass.
      * Keep the CPU reference behavior until a verified two-pass path exists. */
     if (rotation == 0 && (sr.w > dr.w * 2u || sr.h > dr.h * 2u))
+        return SWEET_SCALER_GPU_SCALE;
+    /* relish51: small copies are the CPU's (~0.1 ms; a GPU job costs more than that before it starts). relish50: a
+     * mediaanalysisd 64x64 -> 256x256 blit waited 5 s for its fence and timed out; past 3 s the waiter resets the GPU,
+     * which drops everyone's queued work (the screen's too). */
+    if ((uint64_t)sr.w * sr.h <= 512u * 512u && (uint64_t)dr.w * dr.h <= 512u * 512u)
         return SWEET_SCALER_GPU_SCALE;
     uint64_t setupStart = mach_absolute_time();
     bool setupOK = sweet_scaler_gpu_setup_ib();
@@ -794,6 +887,174 @@ sweet_scaler_yuv_planes(SweetSurface *s, uintptr_t base, sweet_scaler_yuv *o)
 }
 
 /*
+ * relish47: 10-bit 4:2:0, 'x420' (video range) and 'xf20' (full range): P010 layout, 16-bit samples with the value in
+ * the top 10 bits, Y plane then interleaved Cb Cr at half size. chronod (widgets) asked for 'xf20' -> 'xf20'
+ * thumbnails (128x64 -> 56x56) 144 times in one session, all refused: those images were never drawn. The display
+ * writeback reads and writes it; this nearest-neighbour copy is the fallback for 10-bit -> 10-bit.
+ */
+static bool
+sweet_scaler_p010_kind(uint32_t f, bool *video)
+{
+    if (sweet_scaler_fourcc(f, 'x','4','2','0')) { *video = true; return true; }
+    if (sweet_scaler_fourcc(f, 'x','f','2','0')) { *video = false; return true; }
+    return false;
+}
+
+static bool
+sweet_scaler_p010_is(SweetSurface *s)
+{
+    bool v;
+    return s != NULL && sweet_scaler_p010_kind(s->pixelFormat, &v);
+}
+
+static bool
+sweet_scaler_p010_planes(SweetSurface *s, uintptr_t base, sweet_scaler_yuv *o)
+{
+    uint32_t w = s->width, h = s->height;
+    if (!sweet_scaler_p010_kind(s->pixelFormat, &o->video) || s->planeCount < 2 || !w || !h) return false;
+    uint64_t cw = ((uint64_t)w + 1) / 2, ch = ((uint64_t)h + 1) / 2;
+    o->sub = 2;
+    o->yp = s->planes[0].bytesPerRow;
+    o->uvp = s->planes[1].bytesPerRow;
+    if (o->yp < w * 2u || o->uvp < cw * 4 || (o->yp & 1) || (o->uvp & 3) || (s->planes[0].offset & 1) ||
+        (s->planes[1].offset & 3)) return false;
+    if ((uint64_t)(h - 1) * o->yp + (uint64_t)w * 2 + s->planes[0].offset > s->allocSize ||
+        (ch - 1) * o->uvp + cw * 4 + s->planes[1].offset > s->allocSize) return false;
+    o->y = (uint8_t *)base + s->planes[0].offset;
+    o->uv = (uint8_t *)base + s->planes[1].offset;
+    return true;
+}
+
+static bool
+sweet_scaler_p010_copy(SweetSurface *src, SweetSurface *dst, const sweet_scaler_rect &sr, const sweet_scaler_rect &dr,
+    uintptr_t dstOverride)
+{
+    if (!sr.w || !sr.h || !dr.w || !dr.h || (uint64_t)sr.x + sr.w > src->width || (uint64_t)sr.y + sr.h > src->height ||
+        (uint64_t)dr.x + dr.w > dst->width || (uint64_t)dr.y + dr.h > dst->height) return false;
+    sweet_scaler_cached view(src, dst, dstOverride);
+    sweet_scaler_yuv a = {}, b = {};
+    if (!view.sb || !view.db || !sweet_scaler_p010_planes(src, view.sb, &a) || !sweet_scaler_p010_planes(dst, view.db, &b))
+        return false;
+    for (uint32_t y = 0; y < dr.h; y++) {
+        uint32_t sy = sr.y + (uint32_t)((uint64_t)y * sr.h / dr.h);
+        const uint16_t *in = (const uint16_t *)(a.y + (uint64_t)sy * a.yp);
+        uint16_t *out = (uint16_t *)(b.y + (uint64_t)(dr.y + y) * b.yp);
+        for (uint32_t x = 0; x < dr.w; x++)
+            out[dr.x + x] = in[sr.x + (uint32_t)((uint64_t)x * sr.w / dr.w)];
+    }
+    const uint32_t sch = (src->height + 1) / 2, scw = (src->width + 1) / 2, dch = (dst->height + 1) / 2,
+        dcw = (dst->width + 1) / 2;
+    for (uint32_t cy = 0; cy < (dr.h + 1) / 2 && dr.y / 2 + cy < dch; cy++) {
+        uint32_t scy = (sr.y + (uint32_t)((uint64_t)(2 * cy) * sr.h / dr.h)) / 2;
+        if (scy >= sch) scy = sch - 1;
+        const uint16_t *in = (const uint16_t *)(a.uv + (uint64_t)scy * a.uvp);
+        uint16_t *out = (uint16_t *)(b.uv + (uint64_t)(dr.y / 2 + cy) * b.uvp);
+        for (uint32_t cx = 0; cx < (dr.w + 1) / 2 && dr.x / 2 + cx < dcw; cx++) {
+            uint32_t scx = (sr.x + (uint32_t)((uint64_t)(2 * cx) * sr.w / dr.w)) / 2;
+            if (scx >= scw) scx = scw - 1;
+            out[2 * (dr.x / 2 + cx)] = in[2 * scx];
+            out[2 * (dr.x / 2 + cx) + 1] = in[2 * scx + 1];
+        }
+    }
+    return true;
+}
+
+static bool
+sweet_scaler_p010_whole(SweetSurface *src, SweetSurface *dst, uintptr_t dstOverride)
+{
+    sweet_scaler_rect ws = {0, 0, src->width, src->height}, wd = {0, 0, dst->width, dst->height};
+    return sweet_scaler_p010_copy(src, dst, ws, wd, dstOverride);
+}
+
+/*
+ * relish47: a YUV 4:2:0 picture turned 90 degrees while it is scaled. In landscape backboardd asks for each video
+ * frame (e.g. 854x480) in a surface with width and height swapped (the panel is portrait); scaled without turning,
+ * the video came out squished and upright. The display writeback's pipes cannot turn on this chip (no inline
+ * rotation before DPU 6), so this is done on the CPU, nearest neighbour, through cached views. Direction as the
+ * turned 32-bit copies: kern.sweet_scaler_rot 1 clockwise (the source's top row becomes the right column, default),
+ * 2 counter-clockwise. 8-bit NV12 in and out ('420v'/'420f'), the case video uses.
+ */
+static bool
+sweet_scaler_turned_rect(const sweet_scaler_rect &fr, const sweet_scaler_rect &tr)
+{
+    return fr.w && fr.h && tr.w && tr.h && fr.w != fr.h && tr.w != tr.h && ((fr.w > fr.h) != (tr.w > tr.h));
+}
+
+static uint64_t sweet_scaler_turn_ns, sweet_scaler_turn_n;
+
+static bool
+sweet_scaler_yuv_turn(SweetSurface *src, SweetSurface *dst, const sweet_scaler_rect &fr, const sweet_scaler_rect &tr,
+    int dir, uint32_t xform = 0)
+{
+    /* relish48: the request carries the transform: +020 low 3 bits (backboardd: 0x3000 upright, 0x3007 landscape).
+     * Read as bit 2 = turn 90 degrees clockwise, then bit 0 = mirror left-right, bit 1 = mirror top-bottom on the result:
+     * 4 clockwise, 7 = 4 + both mirrors = counter-clockwise (relish47 turned 7 clockwise: video upside down). 5 and 6
+     * (turn + one mirror) follow the same reading, not yet seen. Without a transform: kern.sweet_scaler_rot. */
+    bool flipx = false, flipy = false;
+    if (xform & 4u) {
+        dir = 1;
+        flipx = (xform & 1u) != 0;
+        flipy = (xform & 2u) != 0;
+    } else if (dir == 2) {
+        flipx = flipy = true;
+        dir = 1;
+    }
+    uint32_t ss = 0, ds = 0;
+    bool sv, dv;
+    if (src == NULL || dst == NULL || src == dst || (dir != 1 && dir != 2 && !(xform & 4u)) ||
+        !sweet_scaler_yuv_kind(src->pixelFormat, &ss, &sv) || ss != 2 ||
+        !sweet_scaler_yuv_kind(dst->pixelFormat, &ds, &dv) || ds != 2 || !sweet_scaler_turned_rect(fr, tr) ||
+        (uint64_t)fr.x + fr.w > src->width || (uint64_t)fr.y + fr.h > src->height ||
+        (uint64_t)tr.x + tr.w > dst->width || (uint64_t)tr.y + tr.h > dst->height || tr.w > 8192 || tr.h > 8192) return false;
+    uint64_t t0 = mach_absolute_time();
+    sweet_scaler_cached view(src, dst, 0);
+    sweet_scaler_yuv a = {}, b = {};
+    if (!view.sb || !view.db || !sweet_scaler_yuv_planes(src, view.sb, &a) || !sweet_scaler_yuv_planes(dst, view.db, &b))
+        return false;
+    /* destination (x, y) <- source (sxOfY[y], syOfX[x]) clockwise; (sxOfY'[y], syOfX'[x]) mirrored counter-clockwise */
+    uint32_t *sxOfY = IONew(uint32_t, tr.h), *syOfX = IONew(uint32_t, tr.w);
+    if (sxOfY == NULL || syOfX == NULL) {
+        if (sxOfY) IODelete(sxOfY, uint32_t, tr.h);
+        if (syOfX) IODelete(syOfX, uint32_t, tr.w);
+        return false;
+    }
+    for (uint32_t y = 0; y < tr.h; y++) {
+        uint32_t k = flipy ? tr.h - 1 - y : y;
+        sxOfY[y] = fr.x + (uint32_t)(((uint64_t)k * fr.w) / tr.h);
+    }
+    for (uint32_t x = 0; x < tr.w; x++) {
+        uint32_t k = flipx ? x : tr.w - 1 - x;
+        syOfX[x] = fr.y + (uint32_t)(((uint64_t)k * fr.h) / tr.w);
+    }
+    for (uint32_t y = 0; y < tr.h; y++) {
+        uint8_t *q = b.y + (uint64_t)(tr.y + y) * b.yp + tr.x;
+        const uint8_t *col = a.y + sxOfY[y];
+        for (uint32_t x = 0; x < tr.w; x++)
+            q[x] = col[(uint64_t)syOfX[x] * a.yp];
+    }
+    const uint32_t scw = (src->width + 1) / 2, sch = (src->height + 1) / 2;
+    for (uint32_t cy = 0; cy < tr.h / 2; cy++) {
+        uint8_t *q = b.uv + (uint64_t)(tr.y / 2 + cy) * b.uvp + (tr.x & ~1u);
+        uint32_t scx = sxOfY[2 * cy] / 2;
+        if (scx >= scw) scx = scw - 1;
+        for (uint32_t cx = 0; cx < tr.w / 2; cx++) {
+            uint32_t scy = syOfX[2 * cx] / 2;
+            if (scy >= sch) scy = sch - 1;
+            const uint8_t *p = a.uv + (uint64_t)scy * a.uvp + 2u * scx;
+            q[2 * cx] = p[0];
+            q[2 * cx + 1] = p[1];
+        }
+    }
+    IODelete(sxOfY, uint32_t, tr.h);
+    IODelete(syOfX, uint32_t, tr.w);
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    sweet_scaler_turn_ns += ns;
+    sweet_scaler_turn_n++;
+    return true;
+}
+
+/*
  * A rectangle of the source into a rectangle of the destination, nearest neighbour.
  * Source: BGRA, RGBA, 420f, 420v, 444f, 444v. Destination: BGRA, RGBA, and (2026-11-23) the same YUV formats: PosterBoard's wallpaper tiles
  * are cut from the BGRA picture into '420f' tile surfaces; refusing those after other tiles had been done left the
@@ -807,7 +1068,13 @@ sweet_scaler_convert_rect(SweetSurface *src, SweetSurface *dst, const sweet_scal
     if (why) *why = "unknown";
     if (src == NULL || dst == NULL || src->width > 16384 || src->height > 16384 ||
         dst->width > 16384 || dst->height > 16384) { if (why) *why = "surface-size"; return false; }
-    uintptr_t sb = src->kernelAddress(), db = dstOverride ? dstOverride : dst->kernelAddress();
+    if (sweet_scaler_p010_is(src) && sweet_scaler_p010_is(dst)) {
+        bool done = sweet_scaler_p010_copy(src, dst, sr, dr, dstOverride);
+        if (why) *why = done ? "ok" : "p010-layout";
+        return done;
+    }
+    sweet_scaler_cached view(src, dst, dstOverride);
+    uintptr_t sb = view.sb, db = view.db;
     if (!sb || !db) { if (why) *why = "surface-not-mapped"; return false; }
     bool srcBGRA = sweet_scaler_fourcc(src->pixelFormat, 'B','G','R','A');
     bool srcRGBA = sweet_scaler_fourcc(src->pixelFormat, 'R','G','B','A');
@@ -845,6 +1112,73 @@ sweet_scaler_convert_rect(SweetSurface *src, SweetSurface *dst, const sweet_scal
         d = (uint8_t *)db + dst->offset;
     }
     bool same32 = (srcBGRA && dstBGRA) || (srcRGBA && dstRGBA);
+    /* relish51: 32-bit pictures made more than 2x smaller are averaged (box filter; colours are premultiplied, so all four
+     * channels alike), as a scaler does. Nearest neighbour kept 1 pixel in 16 of the lock screen poster's 828x1792 ->
+     * 207x448 picture: aliasing, lines out of fine detail. Up to 2x stays as it was (the GPU path's reference). */
+    if (!srcYUV && !dstYUV && sr.w && sr.h && dr.w && dr.h && (sr.w > dr.w * 2u || sr.h > dr.h * 2u)) {
+        const bool swapRB = !same32;
+        for (uint32_t y = 0; y < dr.h; y++) {
+            uint32_t y0 = sr.y + (uint32_t)((uint64_t)y * sr.h / dr.h);
+            uint32_t y1 = sr.y + (uint32_t)((uint64_t)(y + 1) * sr.h / dr.h);
+            if (y1 <= y0) y1 = y0 + 1;
+            uint8_t *q = d + (uint64_t)(dr.y + y) * dp + (uint64_t)dr.x * 4;
+            for (uint32_t x = 0; x < dr.w; x++, q += 4) {
+                uint32_t x0 = sr.x + (uint32_t)((uint64_t)x * sr.w / dr.w);
+                uint32_t x1 = sr.x + (uint32_t)((uint64_t)(x + 1) * sr.w / dr.w);
+                if (x1 <= x0) x1 = x0 + 1;
+                uint64_t c0 = 0, c1 = 0, c2 = 0, c3 = 0, cnt = (uint64_t)(x1 - x0) * (y1 - y0);
+                for (uint32_t yy = y0; yy < y1; yy++) {
+                    const uint8_t *in = s + (uint64_t)yy * sp + (uint64_t)x0 * 4;
+                    for (uint32_t xx = x0; xx < x1; xx++, in += 4) {
+                        c0 += in[0]; c1 += in[1]; c2 += in[2]; c3 += in[3];
+                    }
+                }
+                q[swapRB ? 2 : 0] = (uint8_t)((c0 + cnt / 2) / cnt);
+                q[1] = (uint8_t)((c1 + cnt / 2) / cnt);
+                q[swapRB ? 0 : 2] = (uint8_t)((c2 + cnt / 2) / cnt);
+                q[3] = (uint8_t)((c3 + cnt / 2) / cnt);
+            }
+        }
+        if (why) *why = "ok";
+        return true;
+    }
+    /* relish43: the same fast same-size YUV 4:2:0 -> 32-bit loop as the full-surface path, for rectangle requests */
+    if (srcYUV && !dstYUV && sy4.sub == 2 && sr.w == dr.w && sr.h == dr.h && !(sr.x & 1) && !(dp & 3) && !(((uintptr_t)d) & 3)) {
+        sweet_scaler_fast_rect++;
+        const bool bgra = dstBGRA, vid = sy4.video;
+        for (uint32_t y = 0; y < dr.h; y++) {
+            uint32_t syy = sr.y + y;
+            const uint8_t *yr = sy4.y + (uint64_t)syy * sy4.yp + sr.x;
+            const uint8_t *uvr = sy4.uv + (uint64_t)(syy / 2) * sy4.uvp + sr.x;
+            uint32_t *q = (uint32_t *)(d + (uint64_t)(dr.y + y) * dp) + dr.x;
+            for (uint32_t x = 0; x < dr.w; x += 2) {
+                int d1 = uvr[x] - 128, e1 = uvr[x + 1] - 128, rv, gv, bv;
+                if (vid) {
+                    rv = 409 * e1 + 128; gv = -100 * d1 - 208 * e1 + 128; bv = 516 * d1 + 128;
+                } else {
+                    rv = (359 * e1 + 128) >> 8; gv = -((88 * d1 + 183 * e1 + 128) >> 8); bv = (454 * d1 + 128) >> 8;
+                }
+                for (uint32_t k = 0; k < 2 && x + k < dr.w; k++) {
+                    int yy = yr[x + k];
+                    uint32_t r, g, b;
+                    if (vid) {
+                        int c = 298 * (yy - 16);
+                        r = sweet_scaler_clamp((c + rv) >> 8); g = sweet_scaler_clamp((c + gv) >> 8); b = sweet_scaler_clamp((c + bv) >> 8);
+                    } else {
+                        r = sweet_scaler_clamp(yy + rv); g = sweet_scaler_clamp(yy + gv); b = sweet_scaler_clamp(yy + bv);
+                    }
+                    q[x + k] = bgra ? (b | g << 8 | r << 16 | 0xff000000u) : (r | g << 8 | b << 16 | 0xff000000u);
+                }
+            }
+        }
+        if (why) *why = "ok";
+        return true;
+    }
+    if (srcYUV && !dstYUV) {
+        sweet_scaler_slow_yuv++;
+        snprintf(sweet_scaler_slow_why, sizeof(sweet_scaler_slow_why), "rect: sub %u src %u,%u %ux%u -> dst %u,%u %ux%u bpr %u",
+            sy4.sub, sr.x, sr.y, sr.w, sr.h, dr.x, dr.y, dr.w, dr.h, dp);
+    }
     for (uint32_t y = 0; y < dr.h; y++) {
         uint32_t syy = sr.y + (uint32_t)((uint64_t)y * sr.h / dr.h);
         uint32_t py = dr.y + y;
@@ -1023,6 +1357,296 @@ sweet_scaler_gpu_verify_result(SweetSurface *src, SweetSurface *dst, const sweet
     return match ? 1 : 0;
 }
 
+/*
+ * relish45: YUV 4:2:0 -> BGRA/RGBA on the display controller's writeback (bsd/dev/sweet_mdpwb.c): 6 ms for 1080p
+ * where the CPU took ~40. Both surfaces' pages are mapped into the writeback's SMMU window for the one request; their
+ * cache lines are cleaned and invalidated before (nothing stale read, nothing dirty written back over the result)
+ * and the destination's invalidated again after (lines the CPU may have fetched meanwhile). Anything it does not
+ * take (other formats, odd rectangles, more than 4x down, wider than 2560) goes on to the GPU / CPU paths as before.
+ */
+static uint32_t
+sweet_scaler_mdp_map(SweetSurface *s)
+{
+    if (s == NULL || s->memory == NULL) return 0;
+    uint64_t len = s->memory->getLength();
+    if (len == 0 || len > 0x10000000ull) return 0;
+    uint32_t n = (uint32_t)((len + 0xfff) >> 12);
+    uint64_t *pa = IONew(uint64_t, n);
+    if (pa == NULL) return 0;
+    bool ok = true;
+    for (uint32_t i = 0; i < n;) {
+        IOByteCount seg = 0;
+        addr64_t p = s->memory->getPhysicalSegment((uint64_t)i << 12, &seg, kIOMemoryMapperNone);
+        if (p == 0 || (p & 0xfff) || seg == 0) { ok = false; break; }
+        for (uint64_t o = 0; o < seg && i < n; o += 0x1000) pa[i++] = p + o;
+    }
+    uint32_t iova = ok ? sweet_mdpwb_map(pa, n) : 0;
+    IODelete(pa, uint64_t, n);
+    return iova;
+}
+
+extern "C" char sweet_scaler_kinds[20480];     /* relish50: kern.sweet_scaler_kinds (bsd/dev/sweet_mdpwb.c) */
+char sweet_scaler_kinds[20480];
+extern "C" char sweet_scaler_mdp_why[96];
+char sweet_scaler_mdp_why[96] = "none";
+
+/*
+ * relish47: the writeback's 10-bit output format is from Linux dpu_hw_wb.c, not yet seen working here; the first 8
+ * frames are checked: every Y sample's low 6 bits must be 0 (P010 keeps its value in the top 10 bits) and the
+ * samples must follow the source's (mean difference under 1/16 of the range). A failure sends 10-bit output to the
+ * CPU from then on, and is logged.
+ */
+static bool sweet_scaler_p010_out_bad;
+static uint32_t sweet_scaler_p010_checked;
+
+static bool
+sweet_scaler_p010_check(SweetSurface *src, SweetSurface *dst, const sweet_scaler_rect &sr, const sweet_scaler_rect &dr,
+    bool s10)
+{
+    sweet_scaler_p010_checked++;
+    uintptr_t sb = src->kernelAddressCached(), db = dst->kernelAddressCached();
+    sweet_scaler_yuv a = {}, b = {};
+    uint32_t ssub = 0;
+    bool sv = false;
+    if (!sb || !db || !sweet_scaler_p010_planes(dst, db, &b) ||
+        !(s10 ? sweet_scaler_p010_planes(src, sb, &a) :
+          (sweet_scaler_yuv_kind(src->pixelFormat, &ssub, &sv) && sweet_scaler_yuv_planes(src, sb, &a)))) {
+        return true;    /* nothing to check against (RGB source or no view): trusted */
+    }
+    FlushPoC_DcacheRegion(db, dst->allocSize);
+    uint32_t lowbits = 0, n = 0;
+    uint64_t diff = 0;
+    for (uint32_t i = 0; i < 8; i++) {
+        for (uint32_t j = 0; j < 8; j++) {
+            uint32_t x = dr.w * (2 * j + 1) / 16, y = dr.h * (2 * i + 1) / 16;
+            uint16_t got = *(const uint16_t *)(b.y + (uint64_t)(dr.y + y) * b.yp + 2u * (dr.x + x));
+            uint32_t sx = sr.x + (uint32_t)((uint64_t)x * sr.w / dr.w), sy = sr.y + (uint32_t)((uint64_t)y * sr.h / dr.h);
+            uint32_t want = s10 ? (*(const uint16_t *)(a.y + (uint64_t)sy * a.yp + 2u * sx) >> 6) :
+                ((uint32_t)a.y[(uint64_t)sy * a.yp + sx] << 2);
+            lowbits += (got & 0x3f) != 0;
+            diff += (got >> 6) > want ? (got >> 6) - want : want - (got >> 6);
+            n++;
+        }
+    }
+    bool ok = lowbits == 0 && diff / n < 64;
+    IOLog("SWEET SCALER MDP: 10-bit out check %u: %08x %ux%u -> %08x %ux%u: low bits set in %u of %u samples, mean "
+        "difference %llu of 1023 -> %s\n", sweet_scaler_p010_checked, src->pixelFormat, sr.w, sr.h, dst->pixelFormat, dr.w,
+        dr.h, lowbits, n, diff / n, ok ? "ok" : "FAILED: 10-bit out goes to the CPU");
+    return ok;
+}
+
+static uint32_t
+sweet_scaler_mdp_csc(bool video, bool fam709)
+{
+    if (!video) return fam709 ? SWEET_MDPWB_CSC_709_FULL : SWEET_MDPWB_CSC_601_FULL;
+    return fam709 ? SWEET_MDPWB_CSC_709_VIDEO : SWEET_MDPWB_CSC_601_VIDEO;
+}
+
+/*
+ * relish46: also YUV 4:2:0 -> YUV 4:2:0 (backboardd scales each decoded YouTube frame, 854x480 or 1280x720 '420v',
+ * into the 828x466 '420v' surface it shows: 3497 such requests refused in one session, black video) and 32-bit ->
+ * YUV 4:2:0, both through CDM0. YUV -> YUV keeps the source's matrix (709 for HD video range, else 601) both ways,
+ * so the values come out as they went in, only scaled.
+ */
+/* relish48: a 4:2:0 rectangle on odd rows/columns (backboardd's lock screen: rows 1..1789 of 1792) is widened to the
+ * even edges around it, kept inside the surface: one more row or column, written from the same scaled picture */
+static sweet_scaler_rect
+sweet_scaler_even(const sweet_scaler_rect &r, uint32_t w, uint32_t h)
+{
+    sweet_scaler_rect e = r;
+    uint32_t x1 = r.x + r.w, y1 = r.y + r.h;
+    e.x &= ~1u;
+    e.y &= ~1u;
+    x1 = (x1 + 1) & ~1u;
+    y1 = (y1 + 1) & ~1u;
+    if (x1 > (w & ~1u)) x1 = w & ~1u;
+    if (y1 > (h & ~1u)) y1 = h & ~1u;
+    e.w = x1 > e.x ? x1 - e.x : 0;
+    e.h = y1 > e.y ? y1 - e.y : 0;
+    return e;
+}
+
+static bool
+sweet_scaler_mdp(SweetSurface *src, SweetSurface *dst, const sweet_scaler_rect &sr_in, const sweet_scaler_rect &dr_in,
+    bool rgbToRgb = false)
+{
+    const char *why = NULL;
+    uint32_t ssub = 0, dsub = 0;
+    bool svid = false, dvid = false;
+    sweet_scaler_yuv s4 = {}, d4 = {};
+    if (!sweet_mdpwb_on) return false;
+    bool s10 = src && sweet_scaler_p010_kind(src->pixelFormat, &svid);
+    bool d10 = dst && sweet_scaler_p010_kind(dst->pixelFormat, &dvid);
+    /* relish48: 10-bit output timed out on the writeback (relish47: Linux's WB P010 value does not work here); it is
+     * the CPU's (sweet_scaler_p010_copy). 10-bit input (ios-redfin's proven value) stays unless it fails too. */
+    if (d10 || (s10 && sweet_mdpwb_p010_bad) || (d10 && sweet_scaler_p010_out_bad)) {
+        snprintf(sweet_scaler_mdp_why, sizeof(sweet_scaler_mdp_why), "10-bit %s: CPU", d10 ? "out" : "in failed");
+        return false;
+    }
+    bool sYUV = src && (s10 || (sweet_scaler_yuv_kind(src->pixelFormat, &ssub, &svid) && ssub == 2));
+    bool dYUV = dst && (d10 || (sweet_scaler_yuv_kind(dst->pixelFormat, &dsub, &dvid) && dsub == 2));
+    const sweet_scaler_rect sr = (sYUV && src) ? sweet_scaler_even(sr_in, src->width, src->height) : sr_in;
+    const sweet_scaler_rect dr = (dYUV && dst) ? sweet_scaler_even(dr_in, dst->width, dst->height) : dr_in;
+    bool s32 = src && sweet_scaler_is32(src) && src->planeCount <= 1 && src->bytesPerElement == 4;
+    bool d32 = dst && sweet_scaler_is32(dst) && dst->planeCount <= 1 && dst->bytesPerElement == 4;
+    uint32_t sp = src ? src->bytesPerRow : 0, dp = dst ? dst->bytesPerRow : 0;
+    if (src == NULL || dst == NULL || src == dst || src->memory == NULL || dst->memory == NULL) why = "surfaces";
+    /* relish50: 32-bit -> 32-bit only where asked (backboardd's screen pictures, e.g. 828x1792 -> 414x896 for a
+     * blurred backdrop): the writeback writes alpha ff, right for the screen, not for surfaces with transparency */
+    else if (!((sYUV && (d32 || dYUV)) || (s32 && dYUV) || (rgbToRgb && s32 && d32))) why = "format";
+    else if (sYUV && !(s10 ? sweet_scaler_p010_planes(src, 0, &s4) : sweet_scaler_yuv_planes(src, 0, &s4))) why = "source layout";
+    else if (dYUV && !(d10 ? sweet_scaler_p010_planes(dst, 0, &d4) : sweet_scaler_yuv_planes(dst, 0, &d4))) why = "destination layout";
+    else if (sweet_scaler_turned_rect(sr_in, dr_in)) why = "turned (no rotation in the pipes)";
+    else if (sYUV && ((sr.x | sr.y | sr.w | sr.h) & 1)) why = "odd source rectangle";
+    else if (dYUV && ((dr.x | dr.y | dr.w | dr.h) & 1)) why = "odd destination rectangle";
+    else if (!sr.w || !sr.h || (uint64_t)sr.x + sr.w > src->width || (uint64_t)sr.y + sr.h > src->height ||
+        (uint64_t)dr.x + dr.w > dst->width || (uint64_t)dr.y + dr.h > dst->height) why = "rectangle outside";
+    else if (dr.w < 16 || dr.h < 16 || dr.w > 2560 || sr.w > 4096 || sr.w > dr.w * 4u || sr.h > dr.h * 4u ||
+        dr.w > sr.w * 16u || dr.h > sr.h * 16u) why = "size or scale";
+    else if (s32 && (sp > 0xffff || sp < src->width * 4u || (sp & 3) || (src->offset & 3) ||
+        (uint64_t)src->offset + (uint64_t)(src->height - 1) * sp + (uint64_t)src->width * 4 > src->allocSize)) why = "source pitch";
+    else if (d32 && (dp > 0xffff || dp < dst->width * 4u || (dp & 3) || (dst->offset & 3) ||
+        (uint64_t)dst->offset + (uint64_t)(dst->height - 1) * dp + (uint64_t)dst->width * 4 > dst->allocSize)) why = "destination pitch";
+    else if ((sYUV && (s4.yp > 0xffff || s4.uvp > 0xffff)) || (dYUV && (d4.yp > 0xffff || d4.uvp > 0xffff))) why = "YUV pitch";
+    if (why) {
+        snprintf(sweet_scaler_mdp_why, sizeof(sweet_scaler_mdp_why), "%s (%08x -> %08x)", why,
+            src ? src->pixelFormat : 0, dst ? dst->pixelFormat : 0);
+        return false;
+    }
+    if (sweet_mdpwb_begin() != 0) {
+        snprintf(sweet_scaler_mdp_why, sizeof(sweet_scaler_mdp_why), "writeback off or not ready");
+        return false;
+    }
+    uint64_t slen = src->memory->getLength(), dlen = dst->memory->getLength();
+    src->memory->performOperation(kIOMemoryIncoherentIOFlush, 0, slen);
+    dst->memory->performOperation(kIOMemoryIncoherentIOFlush, 0, dlen);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    uint32_t siova = sweet_scaler_mdp_map(src), diova = siova ? sweet_scaler_mdp_map(dst) : 0;
+    int rc = ENOMEM;
+    if (siova && diova) {
+        struct sweet_mdpwb_frame f = {};
+        /* matrix family: an HD video-range picture is BT.709; SD and full-range pictures BT.601 (as ios-redfin) */
+        const SweetSurface *yuvSide = sYUV ? src : dst;
+        bool yuvVideo = sYUV ? svid : dvid;
+        bool fam709 = yuvVideo && (yuvSide->width >= 1280 || yuvSide->height >= 720);
+        if (sYUV && dYUV) fam709 = svid && (src->width >= 1280 || src->height >= 720);
+        f.csc = sweet_scaler_mdp_csc(svid, fam709);
+        f.dst_csc = sweet_scaler_mdp_csc(dvid, fam709);
+        /* 10-bit pictures: BT.2020 (as ios-redfin); 10-bit -> 10-bit keeps it both ways */
+        if (s10) f.csc = svid ? SWEET_MDPWB_CSC_2020_VIDEO : SWEET_MDPWB_CSC_2020_FULL;
+        if (d10 && (s10 || !sYUV)) f.dst_csc = dvid ? SWEET_MDPWB_CSC_2020_VIDEO : SWEET_MDPWB_CSC_2020_FULL;
+        f.src_p010 = s10 ? 1 : 0;
+        f.dst_p010 = d10 ? 1 : 0;
+        f.src_rgb = s32 ? (sweet_scaler_fourcc(src->pixelFormat, 'R','G','B','A') ? 2u : 1u) : 0u;
+        f.src_w = src->width;
+        f.src_h = src->height;
+        f.sx = sr.x;
+        f.sy = sr.y;
+        f.sw = sr.w;
+        f.sh = sr.h;
+        if (sYUV) {
+            f.src0 = siova + (uint32_t)(uintptr_t)s4.y;
+            f.src1 = siova + (uint32_t)(uintptr_t)s4.uv;
+            f.sp0 = s4.yp;
+            f.sp1 = s4.uvp;
+        } else {
+            f.src0 = siova + src->offset;
+            f.sp0 = sp;
+        }
+        f.dw = dr.w;
+        f.dh = dr.h;
+        if (dYUV) {
+            f.dst_yuv = 1;
+            const uint32_t bx = d10 ? dr.x * 2u : dr.x;        /* bytes into a row: Y, and Cb Cr pairs */
+            f.dst = diova + (uint32_t)(uintptr_t)d4.y + dr.y * d4.yp + bx;
+            f.dp = d4.yp;
+            f.dst1 = diova + (uint32_t)(uintptr_t)d4.uv + (dr.y / 2) * d4.uvp + bx;
+            f.dp1 = d4.uvp;
+        } else {
+            f.dst = diova + dst->offset + dr.y * dp + dr.x * 4u;
+            f.dp = dp;
+            f.dst_rgba = sweet_scaler_fourcc(dst->pixelFormat, 'R','G','B','A') ? 1 : 0;
+        }
+        rc = sweet_mdpwb_frame(&f);
+    }
+    sweet_mdpwb_end();
+    dst->memory->performOperation(kIOMemoryIncoherentIOFlush, 0, dlen);
+    if (rc != 0) {
+        snprintf(sweet_scaler_mdp_why, sizeof(sweet_scaler_mdp_why), "%s (%d)", siova && diova ? "frame failed" : "map failed", rc);
+        return false;
+    }
+    if (d10 && sweet_scaler_p010_checked < 8 && !sweet_scaler_p010_check(src, dst, sr, dr, s10)) {
+        sweet_scaler_p010_out_bad = true;
+        snprintf(sweet_scaler_mdp_why, sizeof(sweet_scaler_mdp_why), "10-bit out failed its check: CPU");
+        return false;          /* the caller's CPU path writes it again */
+    }
+    return true;
+}
+
+/*
+ * relish57: a landscape video picture. It is turned once at its own size (SweetTurn.h, 8x8 blocks) into a buffer the
+ * display can scan, and the small copy backboardd asked for is made from that by the writeback; before, the CPU picked
+ * the copy's pixels out of the picture one by one, a new cache line for each. false: sweet_scaler_yuv_turn does it.
+ */
+extern "C" uint64_t sweet_scaler_full_turn_ns, sweet_scaler_full_turn_max, sweet_scaler_full_turn_n;
+uint64_t sweet_scaler_full_turn_ns, sweet_scaler_full_turn_max, sweet_scaler_full_turn_n;
+
+static bool
+sweet_scaler_full_turn(SweetSurface *src, SweetSurface *dst, const sweet_scaler_rect &fr, const sweet_scaler_rect &tr,
+    int dir, uint32_t xform)
+{
+    uint32_t ss = 0, ds = 0;
+    bool sv = false, dv = false;
+    if (src == NULL || dst == NULL || src == dst || src->memory == NULL || dst->memory == NULL ||
+        !sweet_scaler_yuv_kind(src->pixelFormat, &ss, &sv) || ss != 2 ||
+        !sweet_scaler_yuv_kind(dst->pixelFormat, &ds, &dv) || ds != 2 || !sweet_scaler_turned_rect(fr, tr) ||
+        ((fr.x | fr.y | fr.w | fr.h) & 1) || (!(xform & 4u) && dir != 1 && dir != 2) ||
+        (uint64_t)fr.x + fr.w > src->width || (uint64_t)fr.y + fr.h > src->height ||
+        !sweet_video_link_wanted(fr.w, fr.h)) return false;
+    /* as sweet_scaler_yuv_turn: clockwise, then the mirrors */
+    const bool flipx = (xform & 4u) ? (xform & 1u) != 0 : dir == 2, flipy = (xform & 4u) ? (xform & 2u) != 0 : dir == 2;
+    SweetSurface *t = sweet_video_turn_buffer(fr.h, fr.w, src->pixelFormat);
+    if (t == NULL) return false;
+    uint64_t t0 = mach_absolute_time();
+    bool ok = false;
+    {
+        sweet_scaler_yuv a = {}, b = {};
+        uintptr_t sb = src->kernelAddressCached(), tb = t->kernelAddressCached();
+        if (sb && tb && sweet_scaler_yuv_planes(src, sb, &a) && sweet_scaler_yuv_planes(t, tb, &b)) {
+            FlushPoC_DcacheRegion(sb, src->allocSize);
+            __builtin_arm_dsb(0xf);
+            sweet_turn_y(a.y + (uint64_t)fr.y * a.yp + fr.x, a.yp, fr.w, fr.h, b.y, b.yp, flipx, flipy);
+            sweet_turn_uv(a.uv + (uint64_t)(fr.y / 2) * a.uvp + fr.x, a.uvp, fr.w / 2, fr.h / 2, b.uv, b.uvp, flipx, flipy);
+            CleanPoC_DcacheRegion(tb, t->allocSize);
+            __builtin_arm_dsb(0xf);
+            ok = true;
+        }
+    }
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    if (ok) {
+        sweet_scaler_full_turn_ns += ns;
+        sweet_scaler_full_turn_n++;
+        if (ns > sweet_scaler_full_turn_max) sweet_scaler_full_turn_max = ns;
+        const sweet_scaler_rect whole = {0, 0, t->width, t->height};
+        ok = sweet_scaler_mdp(t, dst, whole, tr) || sweet_scaler_yuv_turn(src, dst, fr, tr, dir, xform);
+    }
+    if (ok) {
+        const struct sweet_video_rect from = {0, 0, t->width, t->height}, to = {tr.x, tr.y, tr.w, tr.h};
+        sweet_video_link(t, &from, dst, &to);
+    }
+    sweet_surface_unhold(t);
+    return ok;
+}
+
+static bool
+sweet_scaler_mdp_whole(SweetSurface *src, SweetSurface *dst)
+{
+    if (src == NULL || dst == NULL) return false;
+    sweet_scaler_rect ws = {0, 0, src->width, src->height}, wd = {0, 0, dst->width, dst->height};
+    return sweet_scaler_mdp(src, dst, ws, wd);
+}
+
 IOReturn
 AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
     IOExternalMethodArguments *args, __unused IOExternalMethodDispatch *dispatch,
@@ -1068,6 +1692,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
     bool rotated = false, rect = false;
     bool ok = false;
     bool didGPU = false;
+    bool didMDP = false;
     bool gpuAttempted = false;
     uint32_t gpuReason = SWEET_SCALER_GPU_DISABLED;
     sweet_scaler_rect sr = {}, dr = {};
@@ -1116,7 +1741,60 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
             fr.w <= 512 && fr.h <= 512 && tr.w <= 512 && tr.h <= 512 &&
             (tr.x != 0 || tr.y != 0 || tr.w < to->width || tr.h < to->height);
         bool allowRect = rect_ok || (sweet_scaler_rects == 2 && strcmp(caller, "backboardd") == 0 && tileStitch);
-        if (!allowRect) {
+        /* relish46: backboardd's scale/convert requests (YouTube: each decoded frame into the surface it shows) are taken
+         * when the display writeback does them, whole surfaces or rectangles: the hardware is given the parsed
+         * rectangles as they are. backboardd was excluded (2026-11-22) after the first rectangle build garbled its
+         * display copies; that build also had the copy direction backwards (fixed the next day, sweet_scaler_swap).
+         * What the writeback cannot do is still refused for backboardd (no CPU copy), and logged. */
+        bool bbMdp = !allowRect && sweet_scaler_rects == 2 && strcmp(caller, "backboardd") == 0 && from && to;
+        /* relish47: turned requests (landscape video) with the flags they carry, to decode +020/+024 */
+        bool turnedReq = from && to && sweet_scaler_turned_rect(fr, tr);
+        bool oddFlags = strcmp(caller, "backboardd") == 0 &&
+            (sweet_scaler_u32(in + 0x20) != 0x3000u || sweet_scaler_u32(in + 0x24) != 0x200000u);
+        if (turnedReq || oddFlags) {
+            static uint32_t turnlog;
+            if (turnlog++ < 12) {
+                IOLog("SWEET SCALER TURN #%u%s: %s %08x %ux%u (%u,%u %ux%u) -> %08x %ux%u (%u,%u %ux%u) rot %d "
+                    "+020 %08x %08x %08x %08x +050 %08x %08x %08x %08x +078 %08x %08x %08x %08x\n", turnlog,
+                    turnedReq ? "" : " (flags only)", caller,
+                    from->pixelFormat, from->width, from->height, fr.x, fr.y, fr.w, fr.h, to->pixelFormat, to->width,
+                    to->height, tr.x, tr.y, tr.w, tr.h, sweet_scaler_rot, sweet_scaler_u32(in + 0x20),
+                    sweet_scaler_u32(in + 0x24), sweet_scaler_u32(in + 0x28), sweet_scaler_u32(in + 0x2c),
+                    sweet_scaler_u32(in + 0x50), sweet_scaler_u32(in + 0x54), sweet_scaler_u32(in + 0x58),
+                    sweet_scaler_u32(in + 0x5c), sweet_scaler_u32(in + 0x78), sweet_scaler_u32(in + 0x7c),
+                    sweet_scaler_u32(in + 0x80), sweet_scaler_u32(in + 0x84));
+            }
+        }
+        if (to) sweet_video_unlink(to);         /* relish57: what it showed is about to go */
+        if (turnedReq && bbMdp && sweet_scaler_full_turn(from, to, fr, tr, sweet_scaler_rot,
+            sweet_scaler_u32(in + 0x20) & 7u)) {
+            rect = true;
+            ok = true;
+            rotated = true;
+        } else if (turnedReq && (bbMdp || allowRect) && sweet_scaler_yuv_turn(from, to, fr, tr, sweet_scaler_rot,
+            sweet_scaler_u32(in + 0x20) & 7u)) {
+            rect = true;
+            ok = true;
+            rotated = true;
+        } else if (bbMdp && sweet_scaler_mdp(from, to, fr, tr, true)) {
+            rect = true;
+            ok = true;
+            didMDP = true;
+            uint32_t fsub = 0, tsub = 0;
+            bool fv = false, tv = false;
+            if ((sweet_scaler_u32(in + 0x20) & 7u) == 0 && sweet_video_link_wanted(fr.w, fr.h) &&
+                sweet_scaler_yuv_kind(from->pixelFormat, &fsub, &fv) && fsub == 2 &&
+                sweet_scaler_yuv_kind(to->pixelFormat, &tsub, &tv) && tsub == 2) {
+                const struct sweet_video_rect vf = {fr.x, fr.y, fr.w, fr.h}, vt = {tr.x, tr.y, tr.w, tr.h};
+                sweet_video_link(from, &vf, to, &vt);           /* shown as video: the display scans the picture itself */
+            }
+            static uint32_t bblog;
+            if (bblog++ < 8) {
+                IOLog("SWEET SCALER MDP: backboardd %08x %ux%u (%u,%u %ux%u) -> %08x %ux%u (%u,%u %ux%u) by the writeback\n",
+                    from->pixelFormat, from->width, from->height, fr.x, fr.y, fr.w, fr.h, to->pixelFormat, to->width,
+                    to->height, tr.x, tr.y, tr.w, tr.h);
+            }
+        } else if (!allowRect) {
             rectRefusalReason = sweet_scaler_rects == 0 ? "rectangles-disabled" :
                 (sweet_scaler_rects == 2 && strcmp(caller, "backboardd") == 0 ? "backboardd-rect-policy" : "rectangle-policy");
         } else {
@@ -1125,6 +1803,10 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
          * still writing it (the macOS login wallpaper came out as a mosaic of misplaced and black tiles) */
         if (sweet_scaler_wait_ms > 0 && from && !sweet_scaler_is32(from))
             IOSleep((unsigned)(sweet_scaler_wait_ms > 1000 ? 1000 : sweet_scaler_wait_ms));
+        if (sweet_scaler_mdp(from, to, fr, tr)) {
+            ok = true;
+            didMDP = true;
+        } else {
         gpuReason = SWEET_SCALER_GPU_RECT;
         gpuAttempted = true;
         bool gpuFullRect = fr.x == 0 && fr.y == 0 && fr.w == from->width && fr.h == from->height &&
@@ -1158,6 +1840,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
             rectRefusalReason = ok ? NULL : copyWhy;
             absolutetime_to_nanoseconds(mach_absolute_time() - cpuStart, &cpuWorkNs);
         }
+        } /* !didMDP */
         static uint32_t rectlog;
         if (rectlog++ < 8) {
             IOLog("SWEET SCALER RECT%s: %s flags %08x from=%u %08x (%u,%u %ux%u) -> to=%u %08x (%u,%u %ux%u) -> %s\n",
@@ -1169,7 +1852,13 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
         }
     }
     if (!rect && src && dst) {
+        sweet_video_unlink(dst);
         bool transposed = sweet_scaler_turned(src, dst) && (sweet_scaler_rot == 1 || sweet_scaler_rot == 2);
+        /* relish50: backboardd's turned screen copies carry +020 low bits 4 (one landscape) or 7 (the other); this path
+         * has always turned by kern.sweet_scaler_rot (1, right for the 4 case: landscape games), so 7 turns the other
+         * way (it was upside down) */
+        int rotDir = sweet_scaler_rot;
+        if (transposed && (sweet_scaler_u32(in + 0x20) & 7u) == 7u) rotDir = 3 - sweet_scaler_rot;
         if (transposed || sameSizeTransform) {
             sweet_scaler_rect wholeSrc = {0, 0, src->width, src->height};
             sweet_scaler_rect wholeDst = {0, 0, dst->width, dst->height};
@@ -1179,25 +1868,28 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
                 gpuReason = SWEET_SCALER_GPU_VERIFY;
             } else if (sweet_scaler_gpu_lock != NULL) {
                 IOLockLock(sweet_scaler_gpu_lock);
-                gpuReason = sweet_scaler_gpu_blit(src, dst, wholeSrc, wholeDst, sweet_scaler_rot);
+                gpuReason = sweet_scaler_gpu_blit(src, dst, wholeSrc, wholeDst, rotDir);
                 IOLockUnlock(sweet_scaler_gpu_lock);
             }
             if (gpuReason == 0) {
-                int verified = sweet_scaler_gpu_verify_result(src, dst, wholeSrc, wholeDst, sweet_scaler_rot, false);
+                int verified = sweet_scaler_gpu_verify_result(src, dst, wholeSrc, wholeDst, rotDir, false);
                 if (verified == 1 || verified == 2) { ok = rotated = true; didGPU = true; }
                 else if (verified == 0) { ok = rotated = true; gpuReason = SWEET_SCALER_GPU_VERIFY; __atomic_add_fetch(&sweet_scaler_gpu_verify_redos, 1, __ATOMIC_RELAXED); }
                 else {
                     gpuReason = SWEET_SCALER_GPU_VERIFY;
                     uint64_t cpuStart = mach_absolute_time();
-                    ok = rotated = sweet_scaler_rotate(src, dst, sweet_scaler_rot);
+                    ok = rotated = sweet_scaler_rotate(src, dst, rotDir);
                     absolutetime_to_nanoseconds(mach_absolute_time() - cpuStart, &cpuWorkNs);
                     if (ok) __atomic_add_fetch(&sweet_scaler_gpu_verify_redos, 1, __ATOMIC_RELAXED);
                 }
             } else if (gpuReason != SWEET_SCALER_GPU_INFLIGHT) {
                 uint64_t cpuStart = mach_absolute_time();
-                ok = sweet_scaler_rotate(src, dst, sweet_scaler_rot);
+                ok = sweet_scaler_rotate(src, dst, rotDir);
                 absolutetime_to_nanoseconds(mach_absolute_time() - cpuStart, &cpuWorkNs);
             }
+        } else if (fullSurface && sweet_scaler_mdp_whole(src, dst)) {
+            ok = true;
+            didMDP = true;
         } else if (fullSurface) {
             sweet_scaler_rect wholeSrc = {0, 0, src->width, src->height};
             sweet_scaler_rect wholeDst = {0, 0, dst->width, dst->height};
@@ -1247,6 +1939,8 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
         sweet_scaler_count_ns += ns;
         if (didGPU) {
             sweet_scaler_count_gpu++;
+        } else if (didMDP) {
+            /* counted in kern.sweet_mdpwb */
         } else {
             sweet_scaler_cpu_ns += cpuWorkNs;
             if (cpuWorkNs != 0) sweet_scaler_cpu_samples++;
@@ -1291,6 +1985,35 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
                         sweet_scaler_u32(in+o+16), sweet_scaler_u32(in+o+20), sweet_scaler_u32(in+o+24), sweet_scaler_u32(in+o+28));
                 }
             }
+        }
+    }
+    /* relish49: every distinct kind of request once (caller, formats, sizes, rectangles, flags, the path taken), to see
+     * what the lock screen's clock and wallpaper ask for: dmesg | grep -a "SWEET SCALER KIND" */
+    {
+        static uint64_t kinds[96];
+        static uint32_t nkinds;
+        const char *path = didMDP ? "writeback" : rotated ? "turned" : didGPU ? "gpu" : ok ? "cpu" : "REFUSED";
+        uint64_t sig = 1469598103934665603ull;
+        const uint32_t parts[] = { src ? src->pixelFormat : 0, src ? src->width : 0, src ? src->height : 0,
+            dst ? dst->pixelFormat : 0, dst ? dst->width : 0, dst ? dst->height : 0, sweet_scaler_u32(in + 0x20),
+            sweet_scaler_u32(in + 0x24), (uint32_t)fullSurface, sr.x, sr.y, sr.w, sr.h, dr.x, dr.y, dr.w, dr.h,
+            (uint32_t)path[0] };
+        for (uint32_t i = 0; i < sizeof(parts) / sizeof(parts[0]); i++) sig = (sig ^ parts[i]) * 1099511628211ull;
+        for (const char *c = caller; *c; c++) sig = (sig ^ (uint8_t)*c) * 1099511628211ull;
+        bool seen = false;
+        for (uint32_t i = 0; i < nkinds; i++) seen |= kinds[i] == sig;
+        if (!seen && nkinds < 96) {
+            kinds[nkinds++] = sig;
+            char line[224];
+            snprintf(line, sizeof(line), "#%u %s +000 %08x %ux%u (%u,%u %ux%u) / +004 %08x %ux%u (%u,%u %ux%u) full %d "
+                "+020 %08x +024 %08x -> %s\n", nkinds, caller, dst ? dst->pixelFormat : 0, dst ? dst->width : 0,
+                dst ? dst->height : 0, dr.x, dr.y, dr.w, dr.h, src ? src->pixelFormat : 0, src ? src->width : 0,
+                src ? src->height : 0, sr.x, sr.y, sr.w, sr.h, fullSurface, sweet_scaler_u32(in + 0x20),
+                sweet_scaler_u32(in + 0x24), path);
+            IOLog("SWEET SCALER KIND %s", line);
+            size_t used = strnlen(sweet_scaler_kinds, sizeof(sweet_scaler_kinds));
+            if (used + strlen(line) + 1 < sizeof(sweet_scaler_kinds))
+                strlcpy(sweet_scaler_kinds + used, line, sizeof(sweet_scaler_kinds) - used);
         }
     }
     if (args->structureOutput != NULL && args->structureOutputSize)
