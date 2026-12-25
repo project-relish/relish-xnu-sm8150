@@ -1,7 +1,7 @@
 /*
  * Hotdogg SDX55 modem PCIe RC1 bring-up, stage 1.
  *
- * The driver is inert unless /sweet-board exists in the ADT (hotdogg) and
+ * The driver is inert unless the ADT's /sweet-board says hotdogg and
  * sweetpcie1 is not set to 0. It powers PCIe1, applies the live-DT PHY
  * sequence, trains RC1 and reads endpoint config space. It also pulses
  * hotdogg's PM8150L GPIO9 modem reset and raises AP2MDM status before PERST.
@@ -28,6 +28,7 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/device_tree.h>
 #include "sweet_spmi.h"
+#include "sweet_board.h"
 
 extern void delay(int);
 extern vm_offset_t io_map(vm_map_offset_t, vm_size_t, unsigned int, vm_prot_t, bool);
@@ -1901,9 +1902,8 @@ sweet_pcie1_start(void)
     (void)PE_parse_boot_argn("sweetpcie1sync", &pcie1_sync_steps, sizeof(pcie1_sync_steps));
     (void)PE_parse_boot_argn("sweetpcie1stop", &pcie1_stop_after, sizeof(pcie1_stop_after));
     (void)PE_parse_boot_argn("sweetpcie1", &enabled, sizeof(enabled));
-    DTEntry board;
-    if (SecureDTLookupEntry(NULL, "/sweet-board", &board) != kSuccess) {
-        printf("SWEET PCIE1: skipped (ADT has no /sweet-board)\n");
+    if (!sweet_board_is("hotdogg")) {   /* the only phone here with the external 5G modem (SDX55) on this link */
+        printf("SWEET PCIE1: skipped (no external modem on this phone)\n");
         return;
     }
     if (!enabled) {

@@ -40,6 +40,7 @@
 #include <arm/caches_internal.h>
 #include <kern/thread_call.h>
 #include "sweet_venus_abi.h"
+#include "sweet_board.h"
 /* iokit/Kernel/arm/SweetVenus.cpp (relish38): copy a decoded NV12 picture (Venus layout) into IOSurface id */
 extern void sweet_log_sync(uint32_t ms);      /* bsd/dev/sweet_ufs.c */
 extern int sweet_venus_surf_read(uint32_t id, uint8_t *dst, uint32_t stride, uint32_t scanlines, uint32_t w, uint32_t h);
@@ -49,6 +50,22 @@ extern int sweet_venus_surf_place(uint32_t id, const uint8_t *src, uint32_t stri
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+static uint64_t
+venus_fw_pa(void)
+{
+	return sweet_board_is("hotdogg") ? 0x90e00000ULL : 0x97200000ULL;
+}
+
+/* kern.sweet_board: the phone's codename, for programs whose hardware addresses depend on it (slpid) */
+static int
+sweet_board_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	const char *n = sweet_board_is("hotdogg") ? "hotdogg" : sweet_board_is("hotdog") ? "hotdog" : "guacamole";
+	return SYSCTL_OUT(req, n, strlen(n) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_board, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sweet_board_sysctl, "A",
+    "SWEET: which phone this is");
+
 extern uint64_t sweet_scm_call(uint32_t svc, uint32_t cmd, uint32_t arginfo, uint64_t a2, uint64_t a3, uint64_t a4,
     uint64_t *res);                         /* bsd/dev/sweet_gpu.c */
 extern int sweet_gpu_pool_alloc_below(uint64_t bytes, uint64_t align, uint64_t limit, uint64_t *pa);
@@ -106,7 +123,9 @@ extern void sweet_gpu_pool_free(uint64_t pa, uint64_t bytes);
 #define WRAP_CPU_STATUS  0xe2014u
 /* TrustZone PAS */
 #define PAS_VENUS        9u
-#define FW_PA            0x90e00000ULL   /* pil_video_region */
+/* pil_video_region, from each phone's live device tree: the 7T Pro 5G McLaren's is at 0x90e00000; the 7 Pro's (and, not
+ * yet seen on a phone, the 7T Pro's) at 0x97200000. 0x90e00000 there is the middle of the running modem's memory. */
+#define FW_PA            venus_fw_pa()
 #define FW_SZ            0x00500000u
 #define META_PA          0xf0008000ULL   /* after the GPU zap metadata (0xf0000000 + 16 KiB) */
 #define META_SZ          0x4000u
