@@ -89,6 +89,20 @@ sks_walk(thread_t th, uint64_t *pcs)
 	return n;
 }
 
+/* the first MAX return addresses of a thread that waits (0: it runs, or has no stack) */
+int sweet_kstack_pcs(thread_t th, uint64_t *pcs, int max);
+int
+sweet_kstack_pcs(thread_t th, uint64_t *pcs, int max)
+{
+	uint64_t all[SKS_FRAMES];
+	int n = sks_walk(th, all);
+	n = n < max ? n : max;
+	for (int i = 0; i < n; i++) {
+		pcs[i] = all[i];
+	}
+	return n;
+}
+
 static bool
 sks_eq(const char *a, const char *b)
 {

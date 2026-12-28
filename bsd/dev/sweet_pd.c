@@ -49,6 +49,7 @@ extern int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
 extern int sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void IOSleep(unsigned int milliseconds);
+extern unsigned sweet_quiet_ms(unsigned ms, unsigned off_ms);  /* sweet_sleep.c */
 
 int sweet_pd_start(void);
 int sweet_pd_owns_port(void);
@@ -1229,7 +1230,7 @@ step(void)
 		if (t.attached && (!t.source || t.rd)) {
 			attach(&t);
 		} else {
-			IOSleep(20);
+			IOSleep(sweet_quiet_ms(20, 250));       /* nothing plugged in */
 		}
 		return;
 	}

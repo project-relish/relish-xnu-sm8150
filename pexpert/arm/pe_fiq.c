@@ -54,17 +54,20 @@ _gic_write32(vm_offset_t addr, uint32_t value)
  * 2026-11-27 (Claude): one shared peripheral interrupt on, as a level-triggered Group 1 IRQ routed to the boot
  * CPU (as Linux's gic_dist_config / gic_set_affinity leave it). sleh_irq hands it on by INTID. 0 = done.
  */
-int
-sweet_gic_enable_spi(uint32_t intid)
+static int
+gic_enable_spi(uint32_t intid, bool edge)
 {
 	if (gicd_base == 0 || intid < 32 || intid >= 1020) {
 		return -1;
 	}
 	uint32_t word = intid / 32, bit = 1U << (intid % 32);
+	gicd_write32(0x180 + 4 * word, bit);                                             /* GICD_ICENABLER: off while it changes */
+	while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {
+	}
 	gicd_write32(0x80 + 4 * word, gicd_read32(0x80 + 4 * word) | bit);             /* GICD_IGROUPR: group 1 */
 	gicd_write32(0xd00 + 4 * word, gicd_read32(0xd00 + 4 * word) & ~bit);          /* GICD_IGRPMODR: non-secure */
 	uint32_t cfg = 0xc00 + 4 * (intid / 16), shift = 2 * (intid % 16) + 1;
-	gicd_write32(cfg, gicd_read32(cfg) & ~(1U << shift));                            /* GICD_ICFGR: level */
+	gicd_write32(cfg, (gicd_read32(cfg) & ~(1U << shift)) | ((edge ? 1U : 0U) << shift)); /* GICD_ICFGR */
 	uint32_t pri = 0x400 + (intid & ~3U), pshift = 8 * (intid & 3);
 	gicd_write32(pri, (gicd_read32(pri) & ~(0xffU << pshift)) | (0xa0U << pshift));  /* GICD_IPRIORITYR */
 	uint64_t mpidr = __builtin_arm_rsr64("MPIDR_EL1");
@@ -75,8 +78,22 @@ sweet_gic_enable_spi(uint32_t intid)
 	gicd_write32(0x100 + 4 * word, bit);                                             /* GICD_ISENABLER */
 	while (gicd_read32(GICD_CTLR) & GICD_CTLR_RWP) {
 	}
-	kprintf("SWEET GIC: SPI INTID %u on, routed to MPIDR %#llx\n", intid, route);
+	kprintf("SWEET GIC: SPI INTID %u on (%s), routed to MPIDR %#llx\n", intid, edge ? "edge" : "level", route);
 	return 0;
+}
+
+int
+sweet_gic_enable_spi(uint32_t intid)
+{
+	return gic_enable_spi(intid, false);
+}
+
+/* relish82: one that is only pulsed (the DSPs' and the modem's doorbells); the controller keeps it till it is taken */
+int sweet_gic_enable_spi_edge(uint32_t intid);
+int
+sweet_gic_enable_spi_edge(uint32_t intid)
+{
+	return gic_enable_spi(intid, true);
 }
 
 /*
@@ -85,12 +102,25 @@ sweet_gic_enable_spi(uint32_t intid)
  * GPU's; a handler runs in primary interrupt context, before the EOI. Level lines: the handler (or the IOKit
  * interrupt event source behind it) masks the line with sweet_spi_mask until the device is quiet.
  */
-#define SWEET_SPI_SLOTS 8
+#define SWEET_SPI_SLOTS 32
 static struct {
 	uint32_t intid;
 	void (*fn)(void *arg, uint32_t intid);
 	void *arg;
 } sweet_spi_table[SWEET_SPI_SLOTS];
+
+/* 1: nobody has it, or FN itself */
+int sweet_spi_is_free(uint32_t intid, void (*fn)(void *arg, uint32_t intid));
+int
+sweet_spi_is_free(uint32_t intid, void (*fn)(void *arg, uint32_t intid))
+{
+	for (int i = 0; i < SWEET_SPI_SLOTS; i++) {
+		if (sweet_spi_table[i].fn != NULL && sweet_spi_table[i].intid == intid) {
+			return sweet_spi_table[i].fn == fn;
+		}
+	}
+	return intid != SWEET_GPU_INTID;
+}
 
 int
 sweet_spi_register(uint32_t intid, void (*fn)(void *arg, uint32_t intid), void *arg)
@@ -108,6 +138,33 @@ sweet_spi_register(uint32_t intid, void (*fn)(void *arg, uint32_t intid), void *
 		}
 	}
 	return -1;
+}
+
+/* relish81: the core that takes it (any level interrupt; sweet_idle.c's timer goes to the core it is set for) */
+int sweet_spi_route(uint32_t intid, uint64_t mpidr);
+int
+sweet_spi_route(uint32_t intid, uint64_t mpidr)
+{
+	if (gicd_base == 0 || intid < 32 || intid >= 1020) {
+		return -1;
+	}
+	const uint64_t route = mpidr & 0xff00ffffffULL;
+	*(volatile uint32_t *)(gicd_base + 0x6000 + 8 * intid) = (uint32_t)route;
+	*(volatile uint32_t *)(gicd_base + 0x6000 + 8 * intid + 4) = (uint32_t)(route >> 32);
+	__builtin_arm_dsb(0xf);
+	return 0;
+}
+
+/* an IPI with nothing to do: it only wakes that core (as SweetCPU::signalCPU sends them) */
+void sweet_sgi(uint64_t mpidr);
+void
+sweet_sgi(uint64_t mpidr)
+{
+	const uint64_t sgi = (((mpidr >> 32) & 0xff) << 48) | (((mpidr >> 16) & 0xff) << 32) | (((mpidr >> 8) & 0xff) << 16) |
+	    ((uint64_t)SWEET_IPI_SGI << 24) | (1ULL << (mpidr & 0xf));
+	__builtin_arm_dsb(0xa);
+	__builtin_arm_wsr64("ICC_SGI1R_EL1", sgi);
+	__builtin_arm_isb(0xf);
 }
 
 int

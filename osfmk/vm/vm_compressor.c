@@ -960,6 +960,18 @@ vm_compressor_set_size(void)
 	 */
 	{
 		uint64_t cap = (uint64_t)max_mem / (uint64_t)c_seg_allocsize;
+#if XNU_TARGET_OS_IOS
+		/*
+		 * relish99: at most 4 GB of it on iOS. What the compressor claims comes off the ranges kernel buffers are made in
+		 * (kmem_add_extra_claims: a third of what is left each): 1570 MB for IOSurfaces with 8 GB of memory, about 880 with 10
+		 * (relish98), where backboardd's screen buffers were refused and the screen stayed dark. With this about 2.9 GB.
+		 * 4 GB of compressed pages is more than twice that before compression; there is no swap here.
+		 */
+		const uint64_t most = (4ULL << 30) / (uint64_t)c_seg_allocsize;
+		if (cap > most) {
+			cap = most;
+		}
+#endif
 		if (cap > 0 && c_segments_limit > cap) {
 			c_segments_limit = (uint32_t)cap;
 			c_segments_nearing_limit = (uint32_t)(((uint64_t)c_segments_limit * 98ULL) / 100ULL);

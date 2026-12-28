@@ -80,6 +80,10 @@ fw_queue_locked(uint16_t type, const void *data, size_t len)
 	}
 	fw_q_count++;
 	wakeup(&fw_q_count);
+	{
+		extern void sweet_pmem_post(uint32_t id);       /* sweet_pmem.c: wland waits for its interrupts there */
+		sweet_pmem_post(2000);
+	}
 	return true;
 }
 

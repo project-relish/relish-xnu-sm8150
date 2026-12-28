@@ -75,7 +75,7 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_scaler_rot, CTLFLAG_RW | CTLFLAG_LOCKED, &swee
 SYSCTL_INT(_kern, OID_AUTO, sweet_scaler_gpu, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_scaler_gpu_enabled, 0,
     "SweetM2Scaler: use Adreno A640 2D engine (iOS only), 0 forces CPU path");
 SYSCTL_INT(_kern, OID_AUTO, sweet_scaler_gpu_verify, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_scaler_gpu_verify, 0,
-    "SweetM2Scaler: compare every GPU result against CPU reference pixels; mismatches redo on CPU");
+    "SweetM2Scaler: compare GPU results with the CPU's (which replace wrong ones): 0 never, 1 the first of each transform, 2 all");
 
 static int
 sysctl_sweet_scaler_last(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)

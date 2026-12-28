@@ -38,10 +38,12 @@ struct hakios_camera_frame {
 	uint32_t        frame_lines_min; /* the mode's own length: the shortest frame */
 	uint32_t        frame_lines_max; /* the longest frame it may be given */
 	uint32_t        margin;         /* exposure_lines is at most frame_lines - margin */
-	uint32_t        sensor;         /* which: 0 the macro, 1 the wide, 2 the front, 3 the ultra-wide camera */
+	uint32_t        sensor;         /* which: 0 the macro, 1 the wide, 2 the front, 3 the ultra-wide camera, 4 the telephoto */
 	uint32_t        focus;          /* the lens's position as last set, 0 (the furthest) to 1023: HAKIOS_CAMERA_NO_FOCUS where it
 	                                 * has no motor (or it does not answer) */
-	uint32_t        reserved[5];
+	uint32_t        pd_stride;      /* relish: the focus pixels, which a read with room for them gets after the frame: bytes from ... */
+	uint32_t        pd_lines;       /* ... one line to the next, and lines; 0: none (RAW10: left and right halves by turns) */
+	uint32_t        reserved[3];
 };
 
 #define HAKIOS_CAMERA_NO_FOCUS 0xffffffffu
@@ -56,6 +58,8 @@ enum {
 	HAKIOS_CAMERA_LENS_FIRMWARE = 5, /* Note SWEET: the lens controller's program follows (bytes of it: the file
 	                                 * tools/lc898124-fw.py makes); the kernel downloads it and starts the lens, and
 	                                 * from then on the frames' focus is a position */
+	HAKIOS_CAMERA_OIS = 6,         /* the stabilizer: a 1 on, 0 off (the lens held in the middle); b 1: what its gyro and its
+	                                 * position sensors read goes to the kernel's log */
 };
 
 struct hakios_camera_command {

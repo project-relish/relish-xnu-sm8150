@@ -137,6 +137,17 @@ SweetCPU::start(IOService *provider)
 			panic("SWEET CPU: boot CPU not running after ml_processor_register (state %d)",
 			    (int)getCPUState());
 		}
+		/*
+		 * relish82: its own first IPI too (initCPU sends the others theirs). Without it SIGPdisabled stayed set for good:
+		 * cpu_idle() never let core 0 rest, it spun in the idle loop from boot on, and no other core could signal it.
+		 */
+		signalCPU(this);
+		uint64_t deadline;
+		nanoseconds_to_deadline(NSEC_PER_SEC, &deadline);
+		while (!sweet_cpu_signal_is_enabled(0) && mach_absolute_time() < deadline) {
+			IOSleep(1);
+		}
+		IOLog("SWEET CPU: cpu=0 signals %s\n", sweet_cpu_signal_is_enabled(0) ? "on" : "OFF: it cannot idle");
 	}
 	registerService();
 	__atomic_add_fetch(&sweet_cpus_present, 1, __ATOMIC_ACQ_REL);

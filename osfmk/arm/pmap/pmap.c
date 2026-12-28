@@ -10952,6 +10952,19 @@ pmap_batch_set_cache_attributes_internal(
 			if (wimg_bits_new == VM_WIMG_RT && wimg_bits_prev != VM_WIMG_RT) {
 				rt_cache_flush_pass_needed = true;
 			}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			/*
+			 * SWEET (relish73): any change of the cache mode needs the caches flushed here, as pmap_sync_wimg does for a
+			 * single page; Apple's SoCs are coherent and flush only for RT. A page zero-filled through the cache and then
+			 * made write-combined kept its zeros as dirty lines, which landed later on what the app had written. That is
+			 * vm_object_iopl_request (IOKit's prepare, so our GPU import) on write-combined memory nothing had touched yet:
+			 * vm_object_iopl_wire_empty zeroes the pages, then this makes them uncached. OpenGL's vertex buffers lost 64
+			 * bytes at a time, a letter each in Balatro (2026-12-26).
+			 */
+			if (wimg_bits_new != wimg_bits_prev) {
+				rt_cache_flush_pass_needed = true;
+			}
+#endif /* ARM64_BOARD_CONFIG_SWEET */
 
 			pvh_unlock(pai);
 
@@ -11051,15 +11064,18 @@ pmap_batch_set_cache_attributes_internal(
 	if (state == PMAP_BATCH_SET_CACHE_ATTRIBUTES_CACHEFLUSH_PASS) {
 		/* Pass 3: Flush the cache if the page is recently set to RT */
 		PMAP_TRACE(2, PMAP_CODE(PMAP__BATCH_UPDATE_CACHING), page_cnt, cacheattr, 0xCECC0DE3, page_index);
-#if !XNU_MONITOR
+		/* SWEET: DC by VA is always enabled, so a large buffer is flushed with preemption on */
+#if !XNU_MONITOR && !defined(ARM64_BOARD_CONFIG_SWEET)
 		/**
 		 * On non-PPL platforms, we disable preemption to ensure we are not preempted
 		 * in the state where DC by VA instructions remain enabled.
 		 */
 		disable_preemption();
-#endif /* !XNU_MONITOR */
+#endif /* !XNU_MONITOR && !ARM64_BOARD_CONFIG_SWEET */
 
+#if !defined(ARM64_BOARD_CONFIG_SWEET)
 		assert(get_preemption_level() > 0);
+#endif
 
 #if defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM
 		/**
@@ -11077,7 +11093,12 @@ pmap_batch_set_cache_attributes_internal(
 				panic("%s: page is not managed; addr: 0x%016llx", __func__, paddr);
 			}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+			/* SWEET (relish73): and invalidated, so no old line is read once the page is cached again */
+			FlushPoC_DcacheRegion(phystokv(paddr), PAGE_SIZE);
+#else
 			CleanPoC_DcacheRegion_Force_nopreempt_nohid(phystokv(paddr), PAGE_SIZE);
+#endif /* ARM64_BOARD_CONFIG_SWEET */
 
 			page_index++;
 
@@ -11095,9 +11116,9 @@ pmap_batch_set_cache_attributes_internal(
 		disable_dc_mva_ops();
 #endif /* defined(APPLE_ARM64_ARCH_FAMILY) && !APPLEVIRTUALPLATFORM */
 
-#if !XNU_MONITOR
+#if !XNU_MONITOR && !defined(ARM64_BOARD_CONFIG_SWEET)
 		enable_preemption();
-#endif /* !XNU_MONITOR */
+#endif /* !XNU_MONITOR && !ARM64_BOARD_CONFIG_SWEET */
 
 		state = PMAP_BATCH_SET_CACHE_ATTRIBUTES_DONE;
 		page_index = 0;

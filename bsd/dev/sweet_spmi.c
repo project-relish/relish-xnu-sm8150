@@ -161,6 +161,7 @@ sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value)
 		unsigned per = addr >> 8, reg = addr & 0xffu;
 		bool gpio_reg = reg >= 0x40 && reg <= 0x46;
 		allowed |= gpio_reg && ((sid == 0 && per == 0xc9) || (sid == 2 && (per == 0xc4 || per == 0xcb)) ||
+		    (sid == 4 && (per == 0xc1 || per == 0xc3)) ||   /* PM8150L GPIO 2 and 4: the ultra-wide's VANA and VAF switches */
 		    (sid == 4 && (per == 0xc7 || per == 0xc8 || per == 0xc9 || per == 0xca || per == 0xcb))); /* 0xc8: hotdogg
 		                                                                               * SDX55 reset; 0xcb: PM8150L GPIO 12,
 		                                                                               * the front sensor's VANA switch */

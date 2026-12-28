@@ -285,6 +285,11 @@ net_thread(__unused void *parameter, __unused wait_result_t result)
 			    net_count.sent, net_count.sent_bytes, net_count.received, net_count.received_bytes,
 			    net_count.dropped_out, net_count.dropped_in);
 		}
+		if (net_link->poll == NULL) {           /* relish84: nothing to ask: only the line above, once a minute */
+			delay_for_interval(60, NSEC_PER_SEC);
+			tick |= 8191;
+			continue;
+		}
 		delay_for_interval(quiet < 100 ? 2 : 10, NSEC_PER_MSEC);
 	}
 }

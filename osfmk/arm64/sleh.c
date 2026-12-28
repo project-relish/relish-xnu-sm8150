@@ -38,6 +38,7 @@
 #include <arm64/machine_machdep.h>
 #if defined(SWEET)
 extern uint32_t sweet_vtimer_intid;
+uint32_t sweet_irq_count[1024];         /* interrupts taken, by INTID (bsd/dev/sweet_sleep.c) */
 extern void sweet_gpu_irq(void);        /* bsd/dev/sweet_gpu.c, the Adreno's interrupt (SWEET_GPU_INTID) */
 extern int sweet_spi_dispatch(uint32_t intid);       /* pexpert/arm/pe_fiq.c, registered SPI handlers */
 extern void sweet_profile_kernel_irq(const arm_saved_state_t *state, int is_timer, int is_ipi);
@@ -3776,6 +3777,7 @@ sleh_irq(arm_saved_state_t *state)
 	if (intid >= 1020 && intid <= 1023) {
 		return;
 	}
+	sweet_irq_count[intid & 1023]++;        /* kern.sweet_irqs; a count lost between two cores does not matter */
 #if !XNU_TARGET_OS_OSX
 	{
 		/* 2026-12-07: APFS root hang diagnostic (osfmk/arm64/sweet_kstack.c): CPU 0 takes no xcall IPIs,

@@ -610,6 +610,14 @@ cpu_idle(void)
 		__builtin_arm_dsb(DSB_SY);
 #if HAS_RETENTION_STATE
 		arm64_retention_wfi();
+#elif defined(ARM64_BOARD_CONFIG_SWEET)
+		{
+			/* sweet_idle.c: the core's power off when nothing is due for a while; then it comes back at arm_init_idle_cpu */
+			extern boolean_t sweet_idle_enter(cpu_data_t *cdp);
+			if (!sweet_idle_enter(cpu_data_ptr)) {
+				__builtin_arm_wfi();
+			}
+		}
 #else
 		__builtin_arm_wfi();
 #endif
@@ -662,9 +670,13 @@ cpu_idle_exit(boolean_t from_reset)
 	assert(exception_stack_pointer() != 0);
 
 	/* Back from WFI, unlock OSLAR and EDLAR. */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	(void)from_reset;       /* nothing here to unlock */
+#else
 	if (from_reset) {
 		configure_coresight_registers(cpu_data_ptr);
 	}
+#endif
 
 #if CONFIG_CPU_COUNTERS
 	cpc_cpu_transition(from_reset ? CPC_CPU_ACTIVE_COLD : CPC_CPU_ACTIVE_WARM,

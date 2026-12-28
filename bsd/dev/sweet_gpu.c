@@ -80,6 +80,7 @@ extern void lck_mtx_lock(lck_mtx_t *);
 extern void lck_mtx_unlock(lck_mtx_t *);
 extern int sweet_rpmh_write(const char *res, unsigned n, const uint32_t *offsets, const uint32_t *values);
 extern void IOSleep(unsigned milliseconds);
+extern unsigned sweet_quiet_ms(unsigned ms, unsigned off_ms);  /* sweet_sleep.c */
 static void gpu_ddr_vote(void);
 extern void sweet_rpmh_vote_note(const char *name, int error);
 void sweet_gpu_probe(void);
@@ -609,6 +610,7 @@ gpu_stage3(void)
 #define PDC_CFG_PA        0x0b290000u
 #define PDC_SEQ_PA        0x0b490000u
 #define A640_CHIPID       0x06040001u     /* live DT qcom,chipid */
+static bool gpu_rewake;
 
 static void
 gpu_hfi_table_init(void)
@@ -702,7 +704,7 @@ gpu_rpmh_start(vm_offset_t gmu)
 	bool ack = wait_bits(gmu, GMU_R(0x9308), 1u << 1, true, 10000);
 	bool idle = ack && wait_bits(gmu, RSCC_R(0x101), 0xffffffffu, false, 10000); /* SEQ_BUSY_DRV0 */
 	wr(gmu, GMU_R(0x9307), 0);
-	printf("SWEET GPU: RSC power-on ack %s, sequencer %s (busy %#x)\n", ack ? "ok" : "TIMEOUT",
+	if (!gpu_rewake || !ack || !idle) printf("SWEET GPU: RSC power-on ack %s, sequencer %s (busy %#x)\n", ack ? "ok" : "TIMEOUT",
 	    idle ? "idle" : "STUCK", rd(gmu, RSCC_R(0x101)));
 	return ack && idle;
 }
@@ -830,6 +832,8 @@ gpu_stage4(void)
 #define HFI_QSIZE         (0x1000u / 4u)
 
 static unsigned hfi_seq;
+static bool gpu_rewake;                 /* relish84: out of its sleep: the same steps as at boot, but quietly */
+static vm_offset_t gpu_gmu_live;
 static lck_grp_t *gpu_hfi_grp;
 static lck_mtx_t *gpu_hfi_lock;
 extern lck_grp_t *lck_grp_alloc_init(const char *, lck_grp_attr_t *);
@@ -900,7 +904,7 @@ hfi_send_unlocked(vm_offset_t gmu, unsigned id, uint32_t *msg, unsigned dwords, 
 			printf("SWEET GPU: hfi unexpected response hdr %#x ret %#x\n", hdr, resp[1]);
 			continue;
 		}
-		printf("SWEET GPU: hfi id %u seq %u -> ack hdr %#x error %u payload %#x\n",
+		if (!gpu_rewake) printf("SWEET GPU: hfi id %u seq %u -> ack hdr %#x error %u payload %#x\n",
 		    id, seq, hdr, resp[2], resp[3]);
 		if (payload) {
 			*payload = resp[3];
@@ -950,7 +954,7 @@ arc_vote(const uint16_t *pri, unsigned np, const uint16_t *sec, unsigned ns, uns
 static bool
 gpu_stage5(void)
 {
-	vm_offset_t gmu = ml_io_map(GMU_PA, GMU_SIZE);
+	vm_offset_t gmu = gpu_rewake ? gpu_gmu_live : ml_io_map(GMU_PA, GMU_SIZE);
 	if (!gmu) {
 		return false;
 	}
@@ -964,18 +968,18 @@ gpu_stage5(void)
 		printf("SWEET GPU: HFI serialization lock allocation failed\n");
 		return false;
 	}
-	printf("SWEET GPU: stage 5: HFI v2 handshake\n");
+	if (!gpu_rewake) printf("SWEET GPU: stage 5: HFI v2 handshake\n");
 	uint16_t gfx[16], cx[16], mx[16];
 	unsigned ng = 0, nc = 0, nm = 0;
 	int e1 = sweet_cmd_db_aux("gfx.lvl", gfx, 16, &ng);
 	int e2 = sweet_cmd_db_aux("cx.lvl", cx, 16, &nc);
 	int e3 = sweet_cmd_db_aux("mx.lvl", mx, 16, &nm);
-	printf("SWEET GPU: cmd-db gfx.lvl %d/%u cx.lvl %d/%u mx.lvl %d/%u\n", e1, ng, e2, nc, e3, nm);
+	if (!gpu_rewake) printf("SWEET GPU: cmd-db gfx.lvl %d/%u cx.lvl %d/%u mx.lvl %d/%u\n", e1, ng, e2, nc, e3, nm);
 	if (e1 || e2 || e3 || !ng || !nc || !nm) {
 		return false;
 	}
 	for (unsigned k = 0; k < ng; k += 8) {
-		printf("SWEET GPU: gfx.lvl[%u..] %u %u %u %u %u %u %u %u\n", k, gfx[k], gfx[k + 1],
+		if (!gpu_rewake) printf("SWEET GPU: gfx.lvl[%u..] %u %u %u %u %u %u %u %u\n", k, gfx[k], gfx[k + 1],
 		    gfx[k + 2], gfx[k + 3], gfx[k + 4], gfx[k + 5], gfx[k + 6], gfx[k + 7]);
 	}
 	static const uint32_t gmu_khz[2] = {0, 200000};
@@ -994,7 +998,7 @@ gpu_stage5(void)
 		perf[3 + 3 * i] = v;
 		perf[3 + 3 * i + 1] = 0xffffffffu;            /* acd: none */
 		perf[3 + 3 * i + 2] = gpu_level_khz[i];
-		printf("SWEET GPU: gx level %u: %u kHz vote %#x\n", i, gpu_level_khz[i], v);
+		if (!gpu_rewake) printf("SWEET GPU: gx level %u: %u kHz vote %#x\n", i, gpu_level_khz[i], v);
 	}
 	for (unsigned i = 0; i < 2; ++i) {
 		uint32_t v = arc_vote(cx, nc, mx, nm, gmu_lvl[i]);
@@ -1004,7 +1008,7 @@ gpu_stage5(void)
 		}
 		perf[3 + 48 + 2 * i] = v;
 		perf[3 + 48 + 2 * i + 1] = gmu_khz[i];
-		printf("SWEET GPU: cx level %u: %u kHz vote %#x\n", i, gmu_khz[i], v);
+		if (!gpu_rewake) printf("SWEET GPU: cx level %u: %u kHz vote %#x\n", i, gmu_khz[i], v);
 	}
 
 	uint32_t bw[1 + 5 + 6 + 12 + 8 + 128];
@@ -1041,8 +1045,8 @@ gpu_stage5(void)
 		gpu_gmu_report(gmu, "hfi failed");
 		return false;
 	}
-	gpu_gmu_report(gmu, "hfi started");
-	printf("SWEET GPU: stage 5 done: GMU accepted the perf/bw tables and START\n");
+	if (!gpu_rewake) gpu_gmu_report(gmu, "hfi started");
+	if (!gpu_rewake) printf("SWEET GPU: stage 5 done: GMU accepted the perf/bw tables and START\n");
 	return true;
 }
 
@@ -2075,10 +2079,14 @@ static uint32_t be_wptr, be_seqno;
 static volatile uint32_t *be_fence;
 static volatile uint32_t *be_fence_uncached;
 static bool be_ready, be_tables_dirty;
+static volatile bool gpu_asleep;        /* relish84: its power is off; nobody may touch its registers */
+static bool gpu_wake_locked(void);
 extern lck_mtx_t *gpu_be_lock;
 lck_mtx_t *gpu_be_lock;
 extern lck_grp_t *gpu_be_grp;
 lck_grp_t *gpu_be_grp;
+
+static uint64_t gpu_slept_at;            /* its clock then */
 
 /* VA free list (merged on free), from darwin-redwood via topaz. */
 static struct { uint64_t start, size; } be_va[1024];
@@ -2248,7 +2256,7 @@ gpu_gov_thread(__unused void *arg, __unused wait_result_t wr)
 	uint64_t t_last = mach_absolute_time();
 	gpu_gov_running = true;
 	for (;;) {
-		gpu_gov_wait_ms(GPU_GOV_PERIOD_MS);
+		gpu_gov_wait_ms(sweet_quiet_ms(GPU_GOV_PERIOD_MS, 500));
 		if (gpu_gov_failed) return;
 		uint64_t now = mach_absolute_time();
 		if (__atomic_load_n(&gpu_gov_paused, __ATOMIC_ACQUIRE)) {
@@ -2523,7 +2531,7 @@ redwood_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x03: *value = A640_CHIPID; return true;               /* CHIP_ID */
 	case 0x04: *value = (uint64_t)gpu_level_khz[gpu_top_level] * 1000ull; return true; /* MAX_FREQ */
 	case 0x05:                                                  /* TIMESTAMP: CP always-on */
-		*value = be_ready ? (((uint64_t)grd((vm_offset_t)be_gpu, 0x981) << 32) |
+		*value = gpu_asleep ? gpu_slept_at : be_ready ? (((uint64_t)grd((vm_offset_t)be_gpu, 0x981) << 32) |
 		    grd((vm_offset_t)be_gpu, 0x980)) : 0;
 		return true;
 	case 0x06: *value = 0x100000; return true;                  /* GMEM_BASE */
@@ -2696,6 +2704,10 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
 	}
 	uint32_t need = 4u * count + 5u;
 	lck_mtx_lock(gpu_be_lock);
+	if (gpu_asleep && !gpu_wake_locked()) {
+		lck_mtx_unlock(gpu_be_lock);
+		return 0;
+	}
 	for (int spin = 0; be_ring_free() < need && spin < 20000; spin++) {
 		delay(100);
 	}
@@ -3127,6 +3139,10 @@ redwood_gpu_report(const char *why)
 	if (be_fence) {
 		flush_dcache64((addr64_t)(gpumem + GPUMEM_FENCEMEM), 0x1000u, FALSE);
 	}
+	if (gpu_asleep) {
+		printf("SWEET GPU: report %s: asleep\n", why);
+		return;
+	}
 	printf("SWEET GPU: report %s: fence seq %u done %u rptr %#x wptr %#x RBBM %#x CP_INT %#x CP_HW_FAULT %#x\n",
 	    why, be_seqno, be_fence ? *be_fence : 0, grd((vm_offset_t)be_gpu, 0x806),
 	    be_wptr % RB_DWORDS, grd((vm_offset_t)be_gpu, 0x210), grd((vm_offset_t)be_gpu, 0x823),
@@ -3141,7 +3157,7 @@ redwood_gpu_report(const char *why)
 void
 redwood_gpu_stop(void)
 {
-	if (be_ready) {
+	if (be_ready && !gpu_asleep) {
 		gwr((vm_offset_t)be_gpu, 0x808, 0);
 	}
 	be_ready = false;
@@ -3487,6 +3503,10 @@ sweet_gpu_submit_v2_common(const uint64_t *iova, const uint32_t *dwords, unsigne
 	}
 	uint32_t need = 4u * n + 5u + 4u;
 	lck_mtx_lock(gpu_be_lock);
+	if (gpu_asleep && !gpu_wake_locked()) {
+		lck_mtx_unlock(gpu_be_lock);
+		return 0;
+	}
 	if (be_ring_free() < need) {
 		lck_mtx_unlock(gpu_be_lock);
 		*busy = true;
@@ -3538,7 +3558,7 @@ sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, bo
 uint32_t
 sweet_gpu_submit_scaler(const uint64_t *iova, const uint32_t *dwords, unsigned n, bool *busy)
 {
-	return sweet_gpu_submit_v2_common(iova, dwords, n, busy, true);
+	return sweet_gpu_submit_v2_common(iova, dwords, n, busy, false);   /* relish71: no write-pointer trace (1 ms and a log line a copy) */
 }
 
 extern int get_preemption_level(void);   /* osfmk/arm/cpu_data.h */
@@ -3567,7 +3587,7 @@ void sweet_gpu_irq(void);
 void
 sweet_gpu_irq(void)
 {
-	if (!be_ready || be_gpu == 0) {
+	if (!be_ready || be_gpu == 0 || gpu_asleep) {
 		return;
 	}
 	uint32_t status = grd((vm_offset_t)be_gpu, 0x201);              /* RBBM_INT_0_STATUS */
@@ -3602,6 +3622,443 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_irq, CTLTYPE_STRING | CTLFLAG_RW | CTLFLA
     sysctl_sweet_gpu_irq, "A", "GPU fence interrupt: write 0 to stop waiting on it");
 
 extern int sweet_gic_enable_spi(uint32_t intid);        /* pexpert/arm/pe_fiq.c */
+
+/*
+ * ===== relish84: the GPU's sleep (2026-12-27) =====
+ *
+ * Until now GX stayed powered at 257 MHz for good (stage 6 leaves its OOB set). Down as Linux v6.6 a6xx_gmu_shutdown for a GMU that is
+ * not legacy: idle, the bus halted, OOB cleared, HFI PREPARE_SLUMBER (33), the GMU then takes GX down, and RPMh drops the GPU's rails
+ * (a6xx_rpmh_stop). CX and the SMMU stay. Up as at boot: the GMU held in reset, its firmware loaded again (relish86: as OnePlus's
+ * driver does out of every slumber; relish84 started it over what the last run had left in its memory: the first try failed), stage 5, 6, then the GPU's registers and the CP as after a reset (sweet_gpu_recover_locked).
+ * kern.sweet_gpu_sleep: 2 = down and up five times at once, a job run after each (a test, display on or off; then as before); 1 (the default) = with the display off (SweetFramebuffer.cpp asks every 5 s; work wakes it by itself). Text: how it went.
+ */
+static int gpu_may_sleep = 1;           /* 2026-12-27: relish88 slept and woke 5 of 5 times in 11 ms, and at a real lock and wake */
+static uint32_t gpu_sleeps, gpu_wakes, gpu_sleep_fails;
+static uint64_t gpu_sleep_since, gpu_sleep_total, gpu_wake_us, gpu_wake_us_max;
+static uint32_t gpu_sleep_gx;
+static char gpu_sleep_note[1100];         /* what went wrong, for kern.sweet_gpu_sleep_stats: dmesg forgets too soon */
+static const char *gpu_wake_at = "";
+static vm_offset_t gpu_sleep_cc;
+extern int sweet_display_off;
+static uint32_t gpu_done_now(void);
+
+static void
+gpu_sleep_say(const char *f, ...)
+{
+	va_list a;
+	const size_t n = strlen(gpu_sleep_note);
+	va_start(a, f);
+	vsnprintf(gpu_sleep_note + n, sizeof(gpu_sleep_note) - n, f, a);
+	va_end(a);
+}
+
+/*
+ * relish87: the GPU's own rail (gfx.lvl) held by us too, at its lowest running level (LOW_SVS, what the GMU asks for at 257 MHz). On
+ * relish86 GX's switch stopped at its first step (GDSCR 0x8222000) on the way up, as it does without a supply; at boot the rail has never
+ * been off yet when the GMU turns GX on.
+ */
+static bool gpu_rail_held, gpu_rail_needed;
+
+static int
+gpu_rail(bool on)
+{
+	uint16_t lvl[16];
+	unsigned n = 0;
+	uint32_t vote = 0;
+	const uint32_t offset = 0;
+	if (on == gpu_rail_held) {
+		return 0;
+	}
+	int e = sweet_cmd_db_aux("gfx.lvl", lvl, 16, &n);
+	if (e != 0) {
+		return e;
+	}
+	while (on && vote + 1 < n && lvl[vote] < 64) {
+		vote++;
+	}
+	e = sweet_rpmh_write("gfx.lvl", 1, &offset, &vote);
+	if (e == 0) {
+		gpu_rail_held = on;
+	}
+	return e;
+}
+
+/* the GMU's answer to OOB GPU_SET, and GX on; with the rail held if it does not come by itself. What helped is in the note. */
+static bool
+gpu_gx_up(vm_offset_t gmu, vm_offset_t cc)
+{
+	const uint32_t ack = 1u << 31;
+	if (gpu_rail_needed) {
+		(void)gpu_rail(true);
+	}
+	wr(gmu, GMU_R(0x5194), 1u << 30);                 /* OOB GPU_SET */
+	if (wait_bits(gmu, GMU_R(0x5192), ack, true, 5000)) {
+		return (rd(cc, 0x100c) & GDSC_PWR_ON) != 0;
+	}
+	gpu_sleep_say("; no GX (GDSCR %#x, misc %#x, reset %#x, rpmh state %#x, sptprac %#x, rsc %#x)", rd(cc, 0x100c), rd(cc, 0x1508),
+	    rd(cc, 0x1008), rd(gmu, GMU_R(0x50ec)), rd(gmu, GMU_R(0x50d0)), rd(gmu, RSCC_R(0x004)));
+	const int e = gpu_rail(true);
+	if (wait_bits(gmu, GMU_R(0x5192), ack, true, 10000)) {
+		gpu_rail_needed = true;
+		gpu_sleep_say("; came with the rail held (%d)", e);
+		return (rd(cc, 0x100c) & GDSC_PWR_ON) != 0;
+	}
+	gpu_sleep_say("; rail held (%d), GDSCR %#x", e, rd(cc, 0x100c));
+	/* the GMU's own log: its write pointer, and the last words */
+	flush_dcache64((addr64_t)(gmem + GMEM_LOG), 0x4000u, FALSE);
+	const uint32_t *l = (const uint32_t *)(gmem + GMEM_LOG);
+	unsigned last = 0x1000;
+	while (last > 0 && l[last - 1] == 0) {
+		last--;
+	}
+	gpu_sleep_say("; its log (%#x):", rd(gmu, GMU_R(0x5101)));
+	for (unsigned i = last > 12 ? last - 12 : 0; i < last; i++) {
+		gpu_sleep_say(" %x", l[i]);
+	}
+	return false;
+}
+
+/* GX off by us, the GMU in reset (a6xx_gmu_suspend: the regulator off, its clamp on): a second try starts from here */
+static void
+gpu_gx_down(vm_offset_t gmu, vm_offset_t cc)
+{
+	wr(gmu, GMU_SYSRESET, 1);
+	if (cc != 0 && (rd(cc, 0x100c) & 1u) == 0) {
+		wr(cc, 0x100c, rd(cc, 0x100c) | 1u);
+		(void)wait_bits(cc, 0x100c, GDSC_PWR_ON, false, 2000);
+		wr(cc, 0x1508, rd(cc, 0x1508) | 1u);
+	}
+}
+
+/*
+ * relish88: the whole firmware again, as OnePlus's load_gmu_fw does out of every slumber, not only its two tightly coupled memories: the
+ * block at 0x57000 is the starting values of its variables, in ordinary memory. With what the last run had left there (relish84-87) it
+ * took GX for something it was not and never answered. What it keeps besides (its zeroed variables) is as at boot too.
+ */
+static void
+gpu_fw_reload(vm_offset_t gmu)
+{
+	bzero((void *)(gmem + GMEM_DCACHE), CACHE_SIZE);
+	for (unsigned o = 0; o + 16u <= gmu_fw_size; ) {
+		const uint32_t *b = (const uint32_t *)((uintptr_t)gmu_fw + o);
+		const uint32_t a = b[0], len = b[1];
+		if (a >= GVA_DCACHE && a + len <= GVA_DCACHE + CACHE_SIZE) {
+			memcpy((void *)(gmem + GMEM_DCACHE + (a - GVA_DCACHE)), &b[4], len);
+		}
+		o += 16u + len;
+	}
+	bzero((void *)(gmem + GMEM_LOG), 0x4000u);
+	flush_dcache64((addr64_t)(gmem + GMEM_DCACHE), CACHE_SIZE, FALSE);
+	flush_dcache64((addr64_t)(gmem + GMEM_LOG), 0x4000u, FALSE);
+	for (unsigned i = 0; i < 0x1000u; i++) {
+		wr(gmu, GMU_R(0x1c00 + i), 0);            /* CM3_DTCM */
+	}
+	gpu_fw_tcm_load(gmu);
+}
+
+/* gpu_be_lock held */
+static bool
+gpu_wake_once(void)
+{
+	const vm_offset_t gmu = gpu_gmu_live, g = (vm_offset_t)be_gpu;
+	bool ok = false;
+	gpu_rewake = true;
+	gpu_wake_at = "rpmh";
+	wr(gmu, GMU_SYSRESET, 1);
+	gpu_hfi_table_init();
+	wr(gmu, GMU_R(0x51cc), 1);                        /* GENERAL_7: register retention */
+	if (!gpu_rpmh_start(gmu)) {
+		goto out;
+	}
+	gpu_wake_at = "GMU start";
+	gpu_fw_reload(gmu);
+	const bool legacy = rd(gmu, GMU_R(0x1c00 + 0xff8)) <= 0x20010004u;
+	wr(gmu, GMU_FW_INIT, 0);
+	wr(gmu, GMU_R(0x5001), 0x02);                     /* CM3_BOOT_CONFIG */
+	wr(gmu, GMU_R(0x5185), GVA_HFI);
+	wr(gmu, GMU_R(0x5184), 1);
+	wr(gmu, GMU_R(0x9311), (1u << 31) | (0xau << 18) | 0xa0u);
+	wr(gmu, GMU_R(0x502d), 0x4052);
+	wr(gmu, GMU_R(0x5182), (A640_CHIPID & 0xffff0000u) | ((A640_CHIPID << 4) & 0xf000u) | ((A640_CHIPID << 8) & 0x0f00u));
+	wr(gmu, GMU_R(0x5100), GVA_LOG | (0x4000u / 0x1000u - 1u));
+	wr(gmu, GMU_R(0x4c0f), 1);
+	wr(gmu, GMU_R(0x4c00), 1);
+	wr(gmu, GMU_R(0x4c01), 1);
+	wr(gmu, GMU_R(0x50c0), 0x9c40400);
+	wr(gmu, GMU_R(0x50e8), rd(gmu, GMU_R(0x50e8)) | 0xf11u);
+	wr(gmu, GMU_SYSRESET, 1);
+	wr(gmu, GMU_R(0x5101), 0);
+	wr(gmu, GMU_SYSRESET, 0);
+	const uint32_t want = legacy ? 0xbabefaceu : 0x100u, mask = legacy ? 0xffffffffu : 0x1ffu;
+	unsigned us = 0;
+	while (us < 200000u && (rd(gmu, GMU_FW_INIT) & mask) != want) {
+		delay(10);
+		us += 10u;
+	}
+	if (us >= 200000u) {
+		printf("SWEET GPU: wake: the GMU did not start (%#x)\n", rd(gmu, GMU_FW_INIT));
+		goto out;
+	}
+	gpu_wake_at = "hfi tables";
+	if (!gpu_stage5()) {
+		goto out;
+	}
+	gpu_wake_at = "clock vote";
+	(void)gpu_gmu_busy_counter_setup(gmu);
+	wr(gmu, GMU_R(0x9310), 0);                        /* AO_AHB_FENCE_CTRL: allow */
+	const unsigned level = gpu_gov_boot_fixed ? gpu_gov_fixed_level : gpu_top_level;
+	uint32_t vote[4] = {0, 1, level, 0};
+	if (hfi_send(gmu, 30, vote, 4, NULL)) {
+		goto out;
+	}
+	gpu_wake_at = "GX";
+	const bool gx = gpu_sleep_cc != 0 && gpu_gx_up(gmu, gpu_sleep_cc);
+	wr(gmu, GMU_R(0x5191), 1u << 31);
+	if (!gx) {
+		goto out;
+	}
+	gpu_gov_level = level;
+	gpu_wake_at = "CP start";
+	be_tlb_flush();
+	gpu_hw_regs(g, gmu);
+	uint32_t *rb = (uint32_t *)(gpumem + GPUMEM_RB);
+	unsigned w = 0;
+	static const uint32_t me_init[8] = {0x2f, 3, 0x20000000, 0, 0, 0, 0, 0};
+	rb[w++] = pkt7(72, 8);                            /* CP_ME_INIT */
+	for (unsigned i = 0; i < 8; i++) {
+		rb[w++] = me_init[i];
+	}
+	rb[w++] = pkt7(98, 2);                            /* CP_WHERE_AM_I -> shadow */
+	rb[w++] = (uint32_t)GVA_SHADOW;
+	rb[w++] = (uint32_t)(GVA_SHADOW >> 32);
+	*(volatile uint32_t *)(gpumem + GPUMEM_SHADOW) = 0xdeadbeefu;
+	flush_dcache64((addr64_t)(gpumem + GPUMEM_RB), RB_SIZE, FALSE);
+	flush_dcache64((addr64_t)(gpumem + GPUMEM_SHADOW), 0x1000u, FALSE);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	gwr(g, 0x808, 1);                                 /* CP_SQE_CNTL: start */
+	delay(100);
+	gwr(g, 0x807, w);
+	if (!be_ring_run_shadow(w, 200)) {
+		printf("SWEET GPU: wake: CP_ME_INIT did not run (CP_INT %#x HW_FAULT %#x)\n", grd(g, 0x823), grd(g, 0x821));
+		goto out;
+	}
+	gpu_wake_at = "secure mode off";
+	uint64_t res = 0;
+	(void)scm_call_svc(1u, 0x0au, 2u, 0, 0, 0, &res);         /* zap resume, as after a reset */
+	rb[w++] = pkt7(102, 1);                           /* CP_SET_SECURE_MODE */
+	rb[w++] = 0;
+	rb[w++] = pkt7(98, 2);
+	rb[w++] = (uint32_t)GVA_SHADOW;
+	rb[w++] = (uint32_t)(GVA_SHADOW >> 32);
+	flush_dcache64((addr64_t)(gpumem + GPUMEM_RB), RB_SIZE, FALSE);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	gwr(g, 0x807, w);
+	if (!be_ring_run_shadow(w, 200)) {
+		printf("SWEET GPU: wake: still in secure mode\n");
+		goto out;
+	}
+	gwr(g, 0x0037, grd(g, 0x201));
+	gwr(g, 0x38, grd(g, 0x38) | GPU_INT_CACHE_FLUSH_TS);
+	be_wptr = w;
+	ok = true;
+out:
+	gpu_rewake = false;
+	if (!ok) {
+		const size_t n = strlen(gpu_sleep_note);
+		snprintf(gpu_sleep_note + n, sizeof(gpu_sleep_note) - n, "; stopped at %s (FW_INIT %#x, GMU2HOST %#x, GX %#x)", gpu_wake_at,
+		    rd(gmu, GMU_FW_INIT), rd(gmu, GMU_R(0x5192)), gpu_sleep_cc ? rd(gpu_sleep_cc, 0x100c) : 0);
+	}
+	return ok;
+}
+
+static bool
+gpu_park(vm_offset_t gmu)
+{
+	wr(gmu, GMU_R(0x9307), 1);                        /* RSCC_CONTROL_REQ (a6xx_rpmh_stop) */
+	const bool off = wait_bits(gmu, RSCC_R(0x004), 1u << 16, true, 10000);
+	wr(gmu, GMU_R(0x9307), 0);
+	return off;
+}
+
+/* gpu_be_lock held */
+static bool
+gpu_wake_locked(void)
+{
+	const uint64_t t = mach_absolute_time();
+	bool ok = gpu_wake_once();
+	if (!ok) {
+		gpu_sleep_fails++;
+		gpu_may_sleep = 0;
+		gpu_gx_down(gpu_gmu_live, gpu_sleep_cc);
+		(void)gpu_park(gpu_gmu_live);
+		ok = gpu_wake_once();
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t, &ns);
+	gpu_wake_us = ns / 1000;
+	gpu_wake_us_max = gpu_wake_us > gpu_wake_us_max ? gpu_wake_us : gpu_wake_us_max;
+	gpu_sleep_total += t - gpu_sleep_since;
+	gpu_wakes++;
+	gpu_gx_on = ok;
+	if (!ok) {
+		be_ready = false;
+		strlcat(gpu_sleep_note, "; DEAD until the phone starts again", sizeof(gpu_sleep_note));
+		printf("SWEET GPU: it did NOT come out of its sleep: no GPU until the phone starts again\n");
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	gpu_asleep = false;
+	if (ok) {
+		gpu_gov_resume_after_recovery();
+	}
+	return ok;
+}
+
+/* gpu_be_lock held */
+static void
+gpu_sleep_locked(bool test)
+{
+	const vm_offset_t gmu = gpu_gmu_live, g = (vm_offset_t)be_gpu;
+	if (gpu_asleep || !be_ready || !gpu_gx_on || !gmu || (!test && !sweet_display_off) || gpu_done_now() != be_seqno ||
+	    be_ring_free() != RB_DWORDS - 1 || (grd(g, 0x210) & ~1u) != 0) {
+		return;
+	}
+	gpu_gov_pause_for_recovery();
+	gpu_slept_at = ((uint64_t)grd(g, 0x981) << 32) | grd(g, 0x980);
+	gpu_asleep = true;                      /* whoever reads its registers without the lock is done in 2 ms */
+	__asm__ volatile ("dsb sy" ::: "memory");
+	IOSleep(2);
+	gwr(g, 0x0016, 1);                                /* a6xx_bus_clear_pending_transactions */
+	(void)be_wait_reg(g, 0x0017, 1u, 10000);
+	gwr(g, 0x3c45, 1u);
+	(void)be_wait_reg(g, 0x3c46, 1u, 10000);
+	gwr(g, 0x3c45, 2u);
+	(void)be_wait_reg(g, 0x3c46, 2u, 10000);
+	gwr(g, 0x3c45, 0);
+	wr(gmu, GMU_R(0x5194), 1u << 31);                 /* clear OOB GPU_SET */
+	wr(gmu, GMU_PC_ENABLE, 0);
+	uint32_t msg[3] = {0, 0, 0};
+	gpu_rewake = true;                                /* quietly */
+	const int e = hfi_send(gmu, 33, msg, 3, NULL);    /* PREPARE_SLUMBER */
+	gpu_rewake = false;
+	wr(gmu, GMU_R(0x9310), 0);
+	const bool idle = wait_bits(gmu, GMU_R(0x930c), 1u << 23, false, 10000); /* CX_BUSY: GPUBUSYIGNAHB */
+	wr(gmu, GMU_SYSRESET, 1);                         /* as a6xx_rpmh_power_off_gpu: in reset first, until it is loaded again */
+	const bool parked = gpu_park(gmu);
+	(void)gpu_rail(false);
+	vm_offset_t cc = gpu_sleep_cc;
+	if (cc == 0) {
+		cc = gpu_sleep_cc = ml_io_map(GPUCC_PA, GPUCC_SIZE);
+	}
+	gpu_sleep_gx = cc ? rd(cc, 0x100c) : 0;
+	gpu_gx_on = false;
+	gpu_sleep_since = mach_absolute_time();
+	if (gpu_sleeps++ == 0 || e || !idle || !parked) {
+		printf("SWEET GPU: asleep: slumber %d idle %d rpmh parked %d GX GDSC %#x (%s)\n", e, idle, parked, gpu_sleep_gx,
+		    (gpu_sleep_gx & GDSC_PWR_ON) ? "still ON" : "off");
+	}
+	if (e || !parked) {
+		gpu_sleep_fails++;
+		gpu_may_sleep = 0;              /* not again; whatever state it is in, start it anew */
+		const size_t n = strlen(gpu_sleep_note);
+		snprintf(gpu_sleep_note + n, sizeof(gpu_sleep_note) - n, "; going to sleep: slumber %d idle %d parked %d", e, idle, parked);
+		(void)gpu_wake_locked();
+	}
+}
+
+/* on: 0 asleep, if it may and has nothing to do; 1 awake */
+void sweet_gpu_power(int on);
+void
+sweet_gpu_power(int on)
+{
+	if (!be_ready || gpu_be_lock == NULL || (!on && !gpu_may_sleep) || (on && !gpu_asleep)) {
+		return;
+	}
+	lck_mtx_lock(gpu_be_lock);
+	if (!on) {
+		gpu_sleep_locked(false);
+	} else if (gpu_asleep) {
+		(void)gpu_wake_locked();
+	}
+	lck_mtx_unlock(gpu_be_lock);
+}
+
+static uint64_t gpu_test_ib;            /* the backend's first job (gpu_backend_start): writes one word */
+static vm_offset_t gpu_test_kva;
+static uint32_t gpu_test_words;
+
+/* kern.sweet_gpu_sleep=2 */
+static void
+gpu_sleep_test(void)
+{
+	unsigned done = 0;
+	for (unsigned i = 0; i < 5 && be_ready && gpu_test_ib != 0; i++) {
+		bool slept = false;
+		for (unsigned t = 0; t < 1000 && !slept && be_ready; t++) {     /* until it has nothing to do for a moment */
+			lck_mtx_lock(gpu_be_lock);
+			gpu_sleep_locked(true);
+			slept = gpu_asleep;
+			lck_mtx_unlock(gpu_be_lock);
+			if (!slept) {
+				IOSleep(2);
+			}
+		}
+		if (!slept) {
+			break;
+		}
+		IOSleep(50);
+		volatile uint32_t *out = (volatile uint32_t *)(gpu_test_kva + 0x1000);
+		*out = 0;
+		flush_dcache64((addr64_t)(gpu_test_kva + 0x1000), 0x1000u, FALSE);
+		const uint32_t f = redwood_gpu_submit(&gpu_test_ib, &gpu_test_words, 1);        /* wakes it */
+		for (unsigned ms = 0; f != 0 && ms < 500 && !redwood_gpu_done(f); ms++) {
+			IOSleep(1);
+		}
+		flush_dcache64((addr64_t)(gpu_test_kva + 0x1000), 0x1000u, FALSE);
+		if (f == 0 || *out != 0xbeef6400u) {
+			gpu_sleep_fails++;
+			const size_t n = strlen(gpu_sleep_note);
+			snprintf(gpu_sleep_note + n, sizeof(gpu_sleep_note) - n, "; test %u: the job did not run (fence %u, %#x)", i + 1, f, *out);
+			break;
+		}
+		done++;
+	}
+	const size_t n = strlen(gpu_sleep_note);
+	snprintf(gpu_sleep_note + n, sizeof(gpu_sleep_note) - n, "; test: %u of 5 rounds fine", done);
+}
+
+static int
+sysctl_sweet_gpu_sleep SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int v = gpu_may_sleep;
+	const int error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (v == 2) {
+		gpu_sleep_test();
+	} else {
+		gpu_may_sleep = v != 0;
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_sleep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_gpu_sleep, "I",
+    "SWEET: the GPU's power goes off with the display");
+
+static int
+sysctl_sweet_gpu_sleep_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char s[1400];
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(gpu_sleep_total + (gpu_asleep ? mach_absolute_time() - gpu_sleep_since : 0), &ns);
+	snprintf(s, sizeof(s), "%s, %u times for %llu ms in all, woken %u times in %llu us (at most %llu), %u failures, GX GDSC then %#x%s",
+	    gpu_asleep ? "asleep" : be_ready ? "awake" : "DEAD", gpu_sleeps, ns / 1000000, gpu_wakes, gpu_wake_us, gpu_wake_us_max, gpu_sleep_fails, gpu_sleep_gx,
+	    gpu_sleep_note);
+	return SYSCTL_OUT(req, s, strlen(s) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_sleep_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_gpu_sleep_stats,
+    "A", "SWEET: how often the GPU slept, and how long its wake takes");
 
 static void
 gpu_irq_start(void)
@@ -3697,7 +4154,7 @@ sweet_gpu_wait_fence_inner(uint32_t fence, uint64_t timeout_ns)
 		}
 		if (gpu_irq_use && gpu_irq_enabled && get_preemption_level() == 0 &&
 		    ml_get_interrupts_enabled()) {
-			if (!(grd((vm_offset_t)be_gpu, 0x38) & GPU_INT_CACHE_FLUSH_TS)) {
+			if (!gpu_asleep && !(grd((vm_offset_t)be_gpu, 0x38) & GPU_INT_CACHE_FLUSH_TS)) {
 				gwr((vm_offset_t)be_gpu, 0x38, grd((vm_offset_t)be_gpu, 0x38) | GPU_INT_CACHE_FLUSH_TS);
 			}
 			uint64_t until;
@@ -3858,6 +4315,9 @@ gpu_backend_start(void)
 	*out = 0;
 	redwood_gpu_to_memory((void *)kva, 0x2000);
 	uint64_t ibaddr = va;
+	gpu_test_kva = kva;
+	gpu_test_words = n;
+	gpu_test_ib = va;
 	uint32_t f = redwood_gpu_submit(&ibaddr, &n, 1);
 	unsigned ms = 0;
 	for (; ms < 500 && !redwood_gpu_done(f); ms++) {
@@ -3961,6 +4421,7 @@ out:
  * commit bit 30, valid bit 29, vote_x << 14, vote_y); nobody votes here, so DDR runs at whatever the
  * boot left. Boot-arg sweetddr=0 leaves it so.
  */
+static bool gpu_ddr_voted;
 static void
 gpu_ddr_vote(void)
 {
@@ -3981,6 +4442,33 @@ gpu_ddr_vote(void)
         sweet_rpmh_vote_note(votes[i].name, error);
 		printf("SWEET GPU: %s voted to the top: %d\n", votes[i].name, error);
 	}
+	gpu_ddr_voted = true;
+}
+
+/*
+ * relish83: the same two votes low while the display is off (29 mA), at the top again before anything is drawn
+ * (SweetFramebuffer.cpp). Nothing before gpu_ddr_vote has voted.
+ */
+static LCK_GRP_DECLARE(gpu_ddr_grp, "sweet_gpu_ddr");
+static LCK_MTX_DECLARE(gpu_ddr_lock, &gpu_ddr_grp);
+extern int sweet_display_off;
+void sweet_gpu_memory(int low);
+void
+sweet_gpu_memory(int low)
+{
+	static int is_low;
+	const uint32_t offset = 0, level = low ? 0x200u : 0x3fffu;
+	const uint32_t vote = (1u << 30) | (1u << 29) | (level << 14) | level;
+	lck_mtx_lock(&gpu_ddr_lock);
+	if (gpu_ddr_voted && low != is_low && (!low || sweet_display_off)) {
+		const int a = sweet_rpmh_write("MC0", 1, &offset, &vote);
+		const int b = sweet_rpmh_write("SH0", 1, &offset, &vote);
+		if (a != 0 || b != 0) {
+			printf("SWEET GPU: memory %s: %d %d\n", low ? "low" : "top", a, b);
+		}
+		is_low = low;
+	}
+	lck_mtx_unlock(&gpu_ddr_lock);
 }
 
 void

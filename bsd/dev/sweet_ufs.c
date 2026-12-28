@@ -1405,6 +1405,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_ufs_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFL
  * 2026-12-21c: the lane switch as a number (relish24's string sysctl refused the "2" before trying: "Invalid
  * argument"). Reads the active lanes (both directions, from the last readout); write 2 to change to two lanes.
  */
+static bool uf_h8_on(void);
 static int
 sysctl_sweet_ufs_lanes SYSCTL_HANDLER_ARGS
 {
@@ -1414,13 +1415,74 @@ sysctl_sweet_ufs_lanes SYSCTL_HANDLER_ARGS
 	if (error || !changed) {
 		return error;
 	}
-	if (!uf.on || value != 2) {
+	if (!uf.on || value != 2 || uf_h8_on()) {
 		return EINVAL;
 	}
 	return uf_link_lanes(2) ? EIO : 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_ufs_lanes, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
     sysctl_sweet_ufs_lanes, "I", "UFS active lanes; write 2 to change the link to two lanes (2026-12-21)");
+
+/*
+ * 2026-12-27: the link hibernates by itself (HIBERN8) after MS without a request, and wakes for the next one (UFSHCI Auto-Hibernate
+ * Idle Timer, as OnePlus's driver sets it: with nothing in flight). kern.sweet_ufs_h8: ms, 0 never (default until proven).
+ * uf_uic needs the link awake: no lane change while this is on.
+ */
+#define REG_AHIT                0x18
+#define CAP_AUTOH8              (1u << 23)
+static int uf_h8_ms;
+
+static bool
+uf_h8_on(void)
+{
+	return uf_h8_ms != 0;
+}
+
+static int
+uf_h8_set(int ms)
+{
+	int err = 0;
+	uint64_t deadline;
+	if (!(ufs_rd(REG_CAP) & CAP_AUTOH8)) {
+		return ENOTSUP;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	lck_mtx_lock(&uf_lock);
+	uf.paused = true;
+	clock_interval_to_deadline(2000, (uint32_t)NSEC_PER_MSEC, &deadline);
+	while (uf.claimed && mach_absolute_time() < deadline) {
+		assert_wait_deadline((event_t)&uf.idle_event, THREAD_UNINT, deadline);
+		lck_mtx_unlock(&uf_lock);
+		thread_block(THREAD_CONTINUE_NULL);
+		lck_mtx_lock(&uf_lock);
+	}
+	if (uf.claimed || ufs_rd(REG_UTRLDBR)) {
+		err = EBUSY;
+	} else {
+		ufs_wr(REG_AHIT, ms ? (3u << 10) | (uint32_t)ms : 0);  /* scale 3: 1 ms */
+		uf_h8_ms = ms;
+	}
+	uf.paused = false;
+	thread_wakeup((event_t)&uf.slot_event);
+	lck_mtx_unlock(&uf_lock);
+	lck_mtx_unlock(&sweet_ufs_lock);
+	printf("SWEET UFS: link hibernates after %d ms: %d (AHIT %#x)\n", ms, err, ufs_rd(REG_AHIT));
+	return err;
+}
+
+static int
+sysctl_sweet_ufs_h8 SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int ms = uf_h8_ms;
+	const int error = sysctl_handle_int(oidp, &ms, 0, req);
+	if (error || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	return ms < 0 || ms > 1000 || !uf.on ? EINVAL : uf_h8_set(ms);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_ufs_h8, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_ufs_h8, "I", "UFS: the link hibernates after this many ms without a request (0: never)");
 
 static void
 uf_start(void)

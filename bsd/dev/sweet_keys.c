@@ -37,6 +37,7 @@ extern int sweet_hid_motion(const void *bytes, size_t length);
 extern int sweet_hid_motion_report(const void *bytes, size_t length);
 extern uint32_t sweet_hid_motion_want(void);
 extern size_t sweet_hid_motion_asked(char *buf, size_t size);
+extern unsigned sweet_quiet_ms(unsigned ms, unsigned off_ms);   /* sweet_sleep.c */
 void sweet_keys_init(void);
 
 #define KEYS_CORE_PA     0x0c440000u
@@ -273,10 +274,10 @@ slider_poll(void)
 }
 
 static void
-keys_wait(void)
+keys_wait(unsigned ms)
 {
 	uint64_t deadline;
-	clock_interval_to_deadline(20, NSEC_PER_MSEC, &deadline);
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
 	(void)assert_wait_deadline(&keys_sleep_chan, THREAD_UNINT, deadline);
 	thread_block(THREAD_CONTINUE_NULL);
 }
@@ -287,14 +288,21 @@ keys_thread(void *arg, wait_result_t result)
 	int state[3] = {0, 0, 0};
 	int pending[3] = {-1, -1, -1};  /* 2026-11-27: a change seen once, waiting for the next read to agree */
 	unsigned glitches = 0;
-	unsigned errors = 0;
+	unsigned errors = 0, rounds = 0;
+	bool still = false;
 	(void)arg;
 	(void)result;
 	for (;;) {
+		if (++rounds == 1500) {                 /* 30 s */
+			extern void sweet_sleep_later(void);
+			sweet_sleep_later();
+		}
 		uint8_t pon = 0, vup = 0xff, vdn = 0xff;
 		bool pok = keys_read(keys_pon_apid, KEYS_PON_RT, &pon);
-		bool uok = keys_read(keys_vup_apid, KEYS_VUP_RT, &vup);
-		bool dok = keys_read(keys_vdn_apid, KEYS_VDN_RT, &vdn);
+		/* relish85: with the display off and no key down, the volume keys only every fourth time: only the power key wakes it */
+		const bool vol = !still || (rounds & 3u) == 0 || sweet_quiet_ms(0, 1) == 0;
+		bool uok = vol && keys_read(keys_vup_apid, KEYS_VUP_RT, &vup);
+		bool dok = vol && keys_read(keys_vdn_apid, KEYS_VDN_RT, &vdn);
 		/* 0 power, 1 volume up, 2 volume down (sweet_hid_key numbering) */
 		int now[3] = {
 			pok && (pon & 1u),
@@ -302,8 +310,8 @@ keys_thread(void *arg, wait_result_t result)
 			(pok && (pon & 2u)) || (dok && !(vdn & 1u)),
 		};
 		bool ok[3] = {pok, uok, pok || dok};
-		if (!pok || (keys_vup_apid != KEYS_NO_APID && !uok) ||
-		    (keys_vdn_apid != KEYS_NO_APID && !dok)) {
+		if (!pok || (vol && keys_vup_apid != KEYS_NO_APID && !uok) ||
+		    (vol && keys_vdn_apid != KEYS_NO_APID && !dok)) {
 			if ((errors++ % 250u) == 0) {
 				printf("SWEET KEYS: read error pon-ok=%d vup-ok=%d vdn-ok=%d arb-status=%#x\n",
 				    pok, uok, dok, keys_last_status);
@@ -340,7 +348,9 @@ keys_thread(void *arg, wait_result_t result)
 		if (slider_mode) {
 			slider_poll();
 		}
-		keys_wait();
+		/* relish81: half as often with the display off, until a key moves */
+		still = !(state[0] | state[1] | state[2]) && pending[0] < 0 && pending[1] < 0 && pending[2] < 0;
+		keys_wait(still ? sweet_quiet_ms(20, 40) : 20);
 	}
 }
 

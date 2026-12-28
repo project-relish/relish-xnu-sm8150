@@ -56,6 +56,7 @@ osfmk/arm64/sweet_early.c	standard
 osfmk/console/sweet_bootpic.c	standard
 osfmk/console/sweet_bootpic_data.c	standard
 osfmk/arm64/sweet_kstack.c	standard
+osfmk/arm64/sweet_idle.c	standard
 osfmk/arm64/arm64_hypercall.c	standard
 osfmk/arm/io_map.c		standard
 osfmk/arm64/loose_ends.c	standard

@@ -43,6 +43,7 @@
 #include <libkern/c++/OSUnserialize.h>
 #include <kern/backtrace.h>
 #include <sys/proc.h>
+#include <sys/sysctl.h>
 
 enum {
 	kSweetSurfaceCreate             = 0,
@@ -88,7 +89,14 @@ static uint32_t      sweet_surface_users[SWEET_SURFACE_MAX_ID];
 static uint32_t      sweet_surface_next_id = 1;
 static uint32_t      sweet_surface_creates_logged;
 static uint64_t      sweet_surface_wired;       /* bytes of buffer surfaces */
+static uint64_t      sweet_surface_refused;     /* creates that failed for want of memory */
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_surface_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_surface_wired, "memory held by IOSurfaces");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_surface_refused, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_surface_refused, "IOSurfaces refused for want of memory or address space");
+#if XNU_TARGET_OS_OSX
 #define SWEET_SURFACE_WIRED_MAX         (1536ull << 20)
+#else
+#define SWEET_SURFACE_WIRED_MAX         (2304ull << 20) /* relish99: iOS at 1320x2868, 15 MB a full screen; kmem_data_shared_range is ~2.9 GB */
+#endif
 
 static void sweet_surface_clean(SweetSurface *s, unsigned why);
 
@@ -1120,6 +1128,7 @@ IOSurfaceRootUserClient::create(IOExternalMethodArguments *args)
 		}
 		if (mem == NULL) {
 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+			OSIncrementAtomic64((volatile SInt64 *)&sweet_surface_refused);
 			ret = kIOReturnNoMemory;
 		} else {
 			bzero(mem->getBytesNoCopy(), s->allocSize);

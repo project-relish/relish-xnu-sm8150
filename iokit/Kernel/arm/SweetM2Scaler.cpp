@@ -344,6 +344,10 @@ enum {
     SWEET_SCALER_GPU_RECT,
 };
 static bool sweet_scaler_gpu_failed;
+/* relish71: the CPU check of a GPU copy costs far more than the copy (every pixel, twice): with kern.sweet_scaler_gpu_verify
+ * 1 only until this many of a transform were right; after two wrong ones the CPU does that transform. 2: every copy. */
+#define SWEET_SCALER_GPU_CHECKS 4
+static uint32_t sweet_scaler_gpu_right[6], sweet_scaler_gpu_wrong[6];
 static SweetSurface *sweet_scaler_gpu_quarantine[2];
 
 /* The scaler lock serializes mapping lookup, submission, fence completion and eviction. */
@@ -416,7 +420,7 @@ sweet_scaler_gpu_setup_ib(void)
     uint64_t pa = 0, win = 0;
     IOMemoryDescriptor *md = NULL;
     IOMemoryMap *map = NULL;
-    uint64_t pages[16];
+    uint64_t pages[16];           /* 4 KB each, as sweet_gpu_map_at takes them (a VM page here is 16 KB) */
     if (sweet_gpu_pool_alloc(0x10000, &pa) != 0 ||
         (md = IOMemoryDescriptor::withPhysicalAddress(pa, 0x10000, kIODirectionInOut)) == NULL ||
         (map = md->map(kIOMapWriteCombineCache)) == NULL ||
@@ -427,7 +431,7 @@ sweet_scaler_gpu_setup_ib(void)
         if (win != 0) sweet_gpu_window_free(win, 0x10000);
         return false;
     }
-    for (unsigned i = 0; i < 16; i++) pages[i] = pa + (uint64_t)i * PAGE_SIZE;
+    for (unsigned i = 0; i < 16; i++) pages[i] = pa + (uint64_t)i * 4096;
     if (sweet_gpu_map_at(win, pages, 16) != 0) {
         map->release(); md->release(); sweet_gpu_pool_free(pa, 0x10000); sweet_gpu_window_free(win, 0x10000);
         return false;
@@ -447,7 +451,7 @@ sweet_scaler_gpu_map_surface(SweetSurface *s, uint64_t *va, uint64_t *win, uint6
 {
     if (s == NULL || s->memory == NULL) return false;
     uint64_t len = s->memory->getLength();
-    uint64_t bytes = (len + PAGE_MASK) & ~((uint64_t)PAGE_MASK);
+    uint64_t bytes = (len + 4095) & ~4095ull;
     if (len == 0 || bytes > 0x10000000ull) return false;
     for (unsigned i = 0; i < SWEET_SCALER_GPU_MAP_CACHE; i++) {
         if (sweet_scaler_gpu_maps[i].surface == s && sweet_scaler_gpu_maps[i].id == s->id &&
@@ -458,15 +462,23 @@ sweet_scaler_gpu_map_surface(SweetSurface *s, uint64_t *va, uint64_t *win, uint6
             return true;
         }
     }
-    uint32_t npages = (uint32_t)(bytes >> PAGE_SHIFT);
+    /* relish71: in 4 KB steps, the GPU's pages. iOS's VM pages are 16 KB, and this gave the first 4 KB of each as if they
+     * followed one another: a quarter of the surface mapped, the rest not. backboardd's turned copy of the screen (every
+     * frame of a landscape app) starts at the bottom row: an SMMU fault, a GPU reset, everyone's queued work dropped
+     * (Balatro black, 2026-12-26: FAR = rows 1772-1789 of 828x1792). */
+    uint32_t npages = (uint32_t)(bytes >> 12);
     uint64_t *pages = IONew(uint64_t, npages);
     if (pages == NULL) return false;
     IOByteCount seg = 0;
     bool ok = true;
-    for (uint32_t i = 0; i < npages; i++) {
-        addr64_t pa = s->memory->getPhysicalSegment((uint64_t)i << PAGE_SHIFT, &seg, kIOMemoryMapperNone);
-        if (pa == 0 || (pa & PAGE_MASK) != 0) { ok = false; break; }
-        pages[i] = pa;
+    for (uint32_t i = 0; i < npages;) {
+        addr64_t pa = s->memory->getPhysicalSegment((uint64_t)i << 12, &seg, kIOMemoryMapperNone);
+        if (pa == 0 || (pa & 4095) != 0 || seg == 0) { ok = false; break; }
+        do {
+            pages[i++] = pa;
+            pa += 4096;
+            seg = seg > 4096 ? seg - 4096 : 0;
+        } while (seg >= 4096 && i < npages);
     }
     if (ok && sweet_gpu_window_alloc(bytes, win) == 0) {
         if (sweet_gpu_map_at(*win, pages, npages) == 0) {
@@ -509,6 +521,8 @@ sweet_scaler_gpu_blit(SweetSurface *src, SweetSurface *dst, const sweet_scaler_r
 #else
     if (!sweet_scaler_gpu_enabled) return SWEET_SCALER_GPU_DISABLED;
     if (sweet_scaler_gpu_failed) return SWEET_SCALER_GPU_NOT_READY;
+    if (sweet_scaler_gpu_verify == 1 && rotation >= 0 && rotation <= 5 && sweet_scaler_gpu_wrong[rotation] >= 2)
+        return SWEET_SCALER_GPU_VERIFY;
     if (!redwood_gpu_ready()) return SWEET_SCALER_GPU_NOT_READY;
     if (src == NULL || dst == NULL || src == dst || !sweet_scaler_is32(src) || !sweet_scaler_is32(dst) ||
         src->memory == NULL || dst->memory == NULL || src->planeCount > 1 || dst->planeCount > 1 ||
@@ -656,7 +670,7 @@ sweet_scaler_gpu_blit(SweetSurface *src, SweetSurface *dst, const sweet_scaler_r
     uint32_t fenceEndCached = 0, fenceEndUncached = 0;
     sweet_gpu_fence_snapshot(&fenceEndCached, &fenceEndUncached);
     uint64_t waitDone = mach_absolute_time();
-    IOLog("SWEET SCALER FENCE: want=%u start cached/uncached=%u/%u end=%u/%u waitError=%d\n",
+    if (waitError != 0) IOLog("SWEET SCALER FENCE: want=%u start cached/uncached=%u/%u end=%u/%u waitError=%d\n",
         fence, fenceStartCached, fenceStartUncached, fenceEndCached, fenceEndUncached, waitError);
     uint32_t levelAfter = sweet_gpu_current_level_khz();
     uint64_t mapNs = 0, encodeNs = 0, waitNs = 0;
@@ -694,33 +708,6 @@ sweet_scaler_gpu_blit(SweetSurface *src, SweetSurface *dst, const sweet_scaler_r
         dst->memory->performOperation(kIOMemoryIncoherentIOFlush, off, (uint64_t)dr.w * 4);
     }
     __asm__ volatile ("dsb sy" ::: "memory");
-    /* The CPU reference writes 0xff alpha for opaque inputs. A subset of
-     * IOSurface BGRA/RGBA producers stores an opaque image in this format with
-     * an unspecified alpha lane; detect that case from the exact source rect
-     * and restore the reference's opaque alpha after the GPU color copy. */
-    const uint8_t *sourcePixels = (const uint8_t *)src->kernelAddress();
-    bool sourceOpaque = sourcePixels != NULL;
-    for (uint32_t y = sr.y; y < sr.y + sr.h && sourceOpaque; y++) {
-        const uint8_t *row = sourcePixels + src->offset + (uint64_t)y * src->bytesPerRow;
-        for (uint32_t x = sr.x; x < sr.x + sr.w; x++) {
-            if (row[(uint64_t)x * 4 + 3] != 0xff) { sourceOpaque = false; break; }
-        }
-    }
-    if (sourceOpaque) {
-        uint8_t *pixels = (uint8_t *)dst->kernelAddress();
-        if (pixels != NULL) {
-            pixels += dst->offset;
-            for (uint32_t y = dr.y; y < dr.y + dr.h; y++) {
-                uint8_t *row = pixels + (uint64_t)y * dst->bytesPerRow;
-                for (uint32_t x = dr.x; x < dr.x + dr.w; x++) row[(uint64_t)x * 4 + 3] = 0xff;
-            }
-            for (uint32_t y = dr.y; y < dr.y + dr.h; y++) {
-                uint64_t off = (uint64_t)dst->offset + (uint64_t)y * dst->bytesPerRow + (uint64_t)dr.x * 4;
-                dst->memory->performOperation(kIOMemoryIncoherentIOStore, off, (uint64_t)dr.w * 4);
-            }
-            __asm__ volatile ("dsb sy" ::: "memory");
-        }
-    }
     /* Use the same converted stage intervals so request time and stage totals reconcile. */
     __atomic_add_fetch(&sweet_scaler_gpu_total_ns, mapNs + encodeNs + submitNs + waitNs, __ATOMIC_RELAXED);
     __atomic_add_fetch(&sweet_scaler_gpu_complete_samples, 1, __ATOMIC_RELAXED);
@@ -802,7 +789,7 @@ sweet_scaler_note(const uint8_t *in, const char *what, SweetSurface *src, SweetS
  *   +060 u32 dest x  +064 dest y  +068 dest width  +06c dest height  (pixels)
  *   +070 u32 destination surface width  +074 u32 destination surface height
  * Taken only when both surfaces' sizes match +048/+070 (which also tells the IDs' order), so the full-surface and the
- * turned (copy_iosurface) paths below are unchanged. Scaling is nearest-neighbour, formats as sweet_scaler_convert. */
+ * turned (copy_iosurface) paths below are unchanged (relish72: the turned one goes the same way as these now). Scaling is nearest-neighbour, formats as sweet_scaler_convert. */
 static inline uint64_t
 sweet_scaler_u64(const uint8_t *p)
 {
@@ -1250,6 +1237,8 @@ sweet_scaler_gpu_verify_result(SweetSurface *src, SweetSurface *dst, const sweet
     const sweet_scaler_rect &dr, int rotation, bool rectRequest)
 {
     if (!sweet_scaler_gpu_verify) return 2;
+    const bool counted = rotation >= 0 && rotation <= 5;
+    if (sweet_scaler_gpu_verify == 1 && counted && sweet_scaler_gpu_right[rotation] >= SWEET_SCALER_GPU_CHECKS) return 2;
     if (src == NULL || dst == NULL || !sweet_scaler_is32(src) || !sweet_scaler_is32(dst) ||
         dst->allocSize == 0 || dst->allocSize > 0x1000000u) {
         __atomic_add_fetch(&sweet_scaler_gpu_verify_checks, 1, __ATOMIC_RELAXED);
@@ -1339,7 +1328,9 @@ sweet_scaler_gpu_verify_result(SweetSurface *src, SweetSurface *dst, const sweet
                 firstWant[0], firstWant[1], firstWant[2], firstWant[3], firstDelta);
         }
         __atomic_add_fetch(&sweet_scaler_gpu_verify_pass, 1, __ATOMIC_RELAXED);
+        if (counted) sweet_scaler_gpu_right[rotation]++;
     } else {
+        if (counted) sweet_scaler_gpu_wrong[rotation]++;
         uint64_t mismatch = __atomic_add_fetch(&sweet_scaler_gpu_verify_mismatch, 1, __ATOMIC_RELAXED);
         char *detail = sweet_scaler_gpu_verify_mismatches[(mismatch - 1) % 3];
         snprintf(detail, sizeof(sweet_scaler_gpu_verify_mismatches[0]),
@@ -1852,39 +1843,47 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
         }
     }
     if (!rect && src && dst) {
-        sweet_video_unlink(dst);
         bool transposed = sweet_scaler_turned(src, dst) && (sweet_scaler_rot == 1 || sweet_scaler_rot == 2);
-        /* relish50: backboardd's turned screen copies carry +020 low bits 4 (one landscape) or 7 (the other); this path
-         * has always turned by kern.sweet_scaler_rot (1, right for the 4 case: landscape games), so 7 turns the other
-         * way (it was upside down) */
+        /* relish72: the copy goes from +000 to +004, as every other request (kern.sweet_scaler_swap). This path, the first
+         * one written, went the other way: a landscape app drawn without Core Animation's compositor (OpenGL: 1792x828,
+         * three surfaces in turn, at +000) is turned into the 828x1792 surface the display then shows (+004), and each
+         * request instead put that surface, still empty, over the app's finished frame. Balatro showed only while the phone
+         * was turning, when backboardd draws the app itself (2026-12-26).
+         * relish50: +020 low bits 4 clockwise, 7 counter-clockwise, as the turned video (kern.sweet_scaler_rot 1). */
+        SweetSurface *from = src, *to = dst;
+        if (transposed && sweet_scaler_swap != 0) {
+            from = dst;
+            to = src;
+        }
+        sweet_video_unlink(to);
         int rotDir = sweet_scaler_rot;
         if (transposed && (sweet_scaler_u32(in + 0x20) & 7u) == 7u) rotDir = 3 - sweet_scaler_rot;
         if (transposed || sameSizeTransform) {
-            sweet_scaler_rect wholeSrc = {0, 0, src->width, src->height};
-            sweet_scaler_rect wholeDst = {0, 0, dst->width, dst->height};
+            sweet_scaler_rect wholeSrc = {0, 0, from->width, from->height};
+            sweet_scaler_rect wholeDst = {0, 0, to->width, to->height};
             gpuReason = SWEET_SCALER_GPU_MAP;
             gpuAttempted = true;
-            if (sweet_scaler_gpu_verify && dst->allocSize > 0x1000000u) {
+            if (sweet_scaler_gpu_verify && to->allocSize > 0x1000000u) {
                 gpuReason = SWEET_SCALER_GPU_VERIFY;
             } else if (sweet_scaler_gpu_lock != NULL) {
                 IOLockLock(sweet_scaler_gpu_lock);
-                gpuReason = sweet_scaler_gpu_blit(src, dst, wholeSrc, wholeDst, rotDir);
+                gpuReason = sweet_scaler_gpu_blit(from, to, wholeSrc, wholeDst, rotDir);
                 IOLockUnlock(sweet_scaler_gpu_lock);
             }
             if (gpuReason == 0) {
-                int verified = sweet_scaler_gpu_verify_result(src, dst, wholeSrc, wholeDst, rotDir, false);
+                int verified = sweet_scaler_gpu_verify_result(from, to, wholeSrc, wholeDst, rotDir, false);
                 if (verified == 1 || verified == 2) { ok = rotated = true; didGPU = true; }
                 else if (verified == 0) { ok = rotated = true; gpuReason = SWEET_SCALER_GPU_VERIFY; __atomic_add_fetch(&sweet_scaler_gpu_verify_redos, 1, __ATOMIC_RELAXED); }
                 else {
                     gpuReason = SWEET_SCALER_GPU_VERIFY;
                     uint64_t cpuStart = mach_absolute_time();
-                    ok = rotated = sweet_scaler_rotate(src, dst, rotDir);
+                    ok = rotated = sweet_scaler_rotate(from, to, rotDir);
                     absolutetime_to_nanoseconds(mach_absolute_time() - cpuStart, &cpuWorkNs);
                     if (ok) __atomic_add_fetch(&sweet_scaler_gpu_verify_redos, 1, __ATOMIC_RELAXED);
                 }
             } else if (gpuReason != SWEET_SCALER_GPU_INFLIGHT) {
                 uint64_t cpuStart = mach_absolute_time();
-                ok = sweet_scaler_rotate(src, dst, rotDir);
+                ok = sweet_scaler_rotate(from, to, rotDir);
                 absolutetime_to_nanoseconds(mach_absolute_time() - cpuStart, &cpuWorkNs);
             }
         } else if (fullSurface && sweet_scaler_mdp_whole(src, dst)) {

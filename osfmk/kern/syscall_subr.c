@@ -73,6 +73,9 @@
 #include <mach/mach_syscalls.h>
 #include <sys/kdebug.h>
 #include <kern/ast.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
+#include <os/atomic_private.h>
 
 #if DEVELOPMENT || DEBUG
 SCALABLE_COUNTER_DECLARE(mach_eventlink_handoff_success_count);
@@ -155,12 +158,81 @@ swtch_pri_continue(void)
 	/*NOTREACHED*/
 }
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * relish74: a thread that calls sched_yield over and over with nothing else to run comes straight back and keeps its
+ * core busy: Minecraft's idle workers did that for 5,200 of 61,000 samples (kern.sweet_profile, 2026-12-26), the
+ * hottest single address of the game, taking cores and clocks from the threads with work. After 64 yields in a row,
+ * each within 100 us of the last, the next ones sleep: 50 us, then 100 and 200 as it goes on. A pause (work done in
+ * between) starts the count again. kern.sweet_yield_us: the first sleep, 0 for none; kern.sweet_yield_sleeps: how many.
+ * The counts are kept per thread in a small table, without locks: a slot two threads share only loses a count.
+ */
+#define SWEET_YIELD_SLOTS       256u
+#define SWEET_YIELD_STREAK      64u
+static struct {
+	uint64_t tid;
+	uint64_t last;
+	uint32_t streak;
+} sweet_yield_slot[SWEET_YIELD_SLOTS];
+int sweet_yield_us = 50;
+uint64_t sweet_yield_sleeps;
+
+static void
+sweet_yield_sleep_continue(__unused void *parameter, __unused wait_result_t wr)
+{
+	const uint64_t tid = thread_tid(current_thread());
+	const uint32_t i = (uint32_t)tid & (SWEET_YIELD_SLOTS - 1);
+	if (sweet_yield_slot[i].tid == tid) {
+		sweet_yield_slot[i].last = mach_absolute_time();
+	}
+	thread_syscall_return(FALSE);
+	/*NOTREACHED*/
+}
+
+/* returns when the caller should yield as usual; otherwise sleeps and returns to user space itself */
+static void
+sweet_yield_backoff(void)
+{
+	const int us = sweet_yield_us;
+	if (us <= 0) {
+		return;
+	}
+	static uint64_t gap;    /* 100 us */
+	if (gap == 0) {
+		nanoseconds_to_absolutetime(100 * NSEC_PER_USEC, &gap);
+	}
+	const uint64_t tid = thread_tid(current_thread()), now = mach_absolute_time();
+	const uint32_t i = (uint32_t)tid & (SWEET_YIELD_SLOTS - 1);
+	if (sweet_yield_slot[i].tid != tid || now - sweet_yield_slot[i].last > gap) {
+		sweet_yield_slot[i].tid = tid;
+		sweet_yield_slot[i].streak = 0;
+	}
+	sweet_yield_slot[i].last = now;
+	const uint32_t streak = ++sweet_yield_slot[i].streak;
+	if (streak <= SWEET_YIELD_STREAK) {
+		return;
+	}
+	const uint32_t scale = streak > 4 * SWEET_YIELD_STREAK ? 4 : streak > 2 * SWEET_YIELD_STREAK ? 2 : 1;
+	uint64_t wait = 0;
+	nanoseconds_to_absolutetime((uint64_t)(us < 1000 ? us : 1000) * scale * NSEC_PER_USEC, &wait);
+	os_atomic_inc(&sweet_yield_sleeps, relaxed);
+	if (assert_wait_deadline_with_leeway((event_t)&sweet_yield_slot[i], THREAD_ABORTSAFE | THREAD_WAIT_NOREPORT,
+	    TIMEOUT_URGENCY_SYS_CRITICAL, now + wait, 0) == THREAD_WAITING) {
+		thread_block(sweet_yield_sleep_continue);
+		/*NOTREACHED*/
+	}
+}
+#endif /* ARM64_BOARD_CONFIG_SWEET */
+
 boolean_t
 swtch_pri(
 	__unused        struct swtch_pri_args *args)
 {
 	processor_t     myprocessor;
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_yield_backoff();
+#endif
 	disable_preemption();
 	myprocessor = current_processor();
 	if (!SCHED(thread_should_yield)(myprocessor, current_thread())) {

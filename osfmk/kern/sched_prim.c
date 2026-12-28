@@ -2368,10 +2368,95 @@ clear_pending_AST_bits(processor_set_t pset, processor_t processor, __kdebug_onl
  * Will transition an idle or dispatching processor to running as it picks up
  * the first new thread from the idle thread.
  */
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * relish76: an interface thread placed on an A76 stays for it. All eight CPUs share one Clutch queue, so whichever got to
+ * thread_select first took the thread: an A55 between two threads can be there before the A76 is out of its idle wait, and
+ * then kept it for a quantum (10 ms). With relish75's placement right, Core Animation's render thread still had 33 % of
+ * its CPU time on the A55s and SpringBoard's main thread 26 %, in frames with the A76s 25-50 % used (hitch 1226-115612).
+ * Now an A55 looking for work leaves such a thread in the queue for up to 50 us (thread_select), and one that is on an
+ * A55 all the same gets quanta of 2 ms there (sweet_little_quantum), at whose end sweet_clutch_thread_avoid_processor
+ * moves it if an A76 can take it. All under the pset lock; the held threads are only compared, never followed.
+ */
+#define SWEET_HELD_US   50
+#define SWEET_HELD_STEP 2
+extern bool sweet_sched_thread_prefers_big(thread_t thread);
+uint64_t sweet_held_kept, sweet_held_lost;      /* taken by an A76 / by an A55 after all; kern.sweet_cpufreq_stats */
+static thread_t sweet_held[8];
+static uint64_t sweet_held_until[8];
+static uint32_t sweet_held_map;
+
+static void
+sweet_hold_for_big(processor_t processor, thread_t thread)
+{
+	uint64_t us50;
+	if (processor->cpu_id < 4 || processor->cpu_id > 7 || processor == current_processor() ||
+	    !sweet_sched_thread_prefers_big(thread)) {
+		return;
+	}
+	clock_interval_to_absolutetime_interval(SWEET_HELD_US, NSEC_PER_USEC, &us50);
+	sweet_held[processor->cpu_id] = thread;
+	sweet_held_until[processor->cpu_id] = mach_absolute_time() + us50;
+	sweet_held_map |= 1u << processor->cpu_id;
+}
+
+static void
+sweet_held_taken(processor_t processor, thread_t new_thread)
+{
+	for (uint32_t cpu = 4; cpu < 8 && sweet_held_map != 0; cpu++) {
+		if (!(sweet_held_map & (1u << cpu))) {
+			continue;
+		}
+		if (sweet_held[cpu] == new_thread) {
+			if (processor->cpu_id >= 4) {
+				sweet_held_kept++;
+			} else {
+				sweet_held_lost++;
+			}
+			sweet_held_map &= ~(1u << cpu);
+		} else if (processor->cpu_id == (int)cpu) {
+			sweet_held_map &= ~(1u << cpu);         /* it took other work: anyone may have the thread */
+		}
+	}
+}
+
+static void
+sweet_little_quantum(thread_t thread)
+{
+	static uint32_t ms2;
+	if (cpu_number() >= 4 || !sweet_sched_thread_prefers_big(thread)) {
+		return;
+	}
+	if (ms2 == 0) {
+		uint64_t t;
+		clock_interval_to_absolutetime_interval(2, NSEC_PER_MSEC, &t);
+		ms2 = (uint32_t)t;
+	}
+	thread->quantum_remaining = MIN(thread->quantum_remaining, ms2);
+}
+
+static bool
+sweet_held_now(void)
+{
+	uint64_t now = mach_absolute_time();
+	for (uint32_t cpu = 4; cpu < 8; cpu++) {
+		if ((sweet_held_map & (1u << cpu)) && now >= sweet_held_until[cpu]) {
+			sweet_held_map &= ~(1u << cpu);
+		}
+	}
+	return sweet_held_map != 0;
+}
+#endif /* ARM64_BOARD_CONFIG_SWEET */
+
 static void
 pset_commit_processor_to_new_thread(processor_set_t pset, processor_t processor, thread_t new_thread)
 {
 	pset_assert_locked(pset);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (sweet_held_map != 0) {
+		sweet_held_taken(processor, new_thread);
+	}
+#endif
 
 	if (processor->state == PROCESSOR_DISPATCHING || processor->state == PROCESSOR_IDLE) {
 		assert(current_thread() == processor->idle_thread);
@@ -2514,6 +2599,9 @@ thread_select(thread_t          thread,
 	__kdebug_only int loop_count = -1;
 
 	bool current_thread_can_keep_running = false;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	int sweet_held_tries = SWEET_HELD_US / SWEET_HELD_STEP;
+#endif
 
 #if CONFIG_SCHED_SMT
 	int timeout_count = sched_backup_cpu_timeout_count;
@@ -2880,6 +2968,18 @@ send_followup_ipi_before_idle:
 		}
 
 		processor->deadline = RT_DEADLINE_NONE;
+
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		if (cpu_id < 4 && sweet_held_map != 0 && sweet_held_tries > 0 &&
+		    !SCHED(processor_queue_empty)(processor) && !SCHED(processor_bound_count)(processor) && sweet_held_now()) {
+			/* an A76 is on its way to an interface thread in the queue: let it have it, then look again */
+			sweet_held_tries--;
+			pset_unlock(pset);
+			delay(SWEET_HELD_STEP);
+			pset_lock(pset);
+			continue;
+		}
+#endif
 
 		/* No RT threads, so let's look at the regular threads. */
 		if ((new_thread = SCHED(choose_thread)(processor, MINPRI, current_thread_can_keep_running ? thread : THREAD_NULL, *reason)) != THREAD_NULL) {
@@ -3870,6 +3970,9 @@ thread_dispatch(
 		if (self->quantum_remaining == 0) {
 			thread_quantum_init(self, processor->last_dispatch);
 		}
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		sweet_little_quantum(self);
+#endif
 
 		/*
 		 *	Set up quantum timer and timeslice.
@@ -4148,6 +4251,9 @@ thread_quantum_init(thread_t thread, uint64_t now)
 	assert3u(new_quantum, >, 0);
 
 	thread->quantum_remaining = (uint32_t)new_quantum;
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_little_quantum(thread);
+#endif
 }
 
 uint32_t
@@ -4651,6 +4757,12 @@ processor_setrun(
 
 	SCHED(processor_enqueue)(processor, thread, options);
 	SCHED(update_pset_load_average)(pset, 0);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (processor->state == PROCESSOR_IDLE || processor->state == PROCESSOR_DISPATCHING ||
+	    thread->sched_pri > processor->current_pri) {
+		sweet_hold_for_big(processor, thread);
+	}
+#endif
 
 	if (preempt != AST_NONE) {
 		if (processor->state == PROCESSOR_IDLE) {
@@ -5158,8 +5270,11 @@ choose_processor_smt(
  * A76s. User-initiated work prefers perfcl (cpu4-6), then an idle prime.
  * If QoS is unspecified, treat a tagged main thread above default base
  * priority as latency-sensitive UI work.
+ * relish75: and any user thread whose priority is above every QoS class's (50-63). Core Animation's render thread in
+ * backboardd is one: a fixed priority of 54, no QoS, not a main thread. It counted as nothing special and spent 58 % of
+ * its CPU time in late frames on the A55s, with the A76s less than half used (hitch 1226-113938).
  */
-static bool
+bool
 sweet_sched_thread_is_ui(thread_t thread)
 {
 	extern int sweet_sched_qos;
@@ -5167,7 +5282,7 @@ sweet_sched_thread_is_ui(thread_t thread)
 		return false;
 	}
 	int qos = thread->effective_policy.thep_qos;
-	if (qos == THREAD_QOS_USER_INTERACTIVE) {
+	if (qos == THREAD_QOS_USER_INTERACTIVE || (thread->sched_pri >= 50 && thread->sched_pri <= MAXPRI_USER)) {
 		return true;
 	}
 	return qos == THREAD_QOS_UNSPECIFIED && (thread->thread_tag & THREAD_TAG_MAINTHREAD) != 0 &&
@@ -5246,7 +5361,12 @@ choose_processor(
 					if (sweet_sched_thread_prefers_big(thread)) {
 						uint64_t prime = idle_map & (1ull << 7);
 						uint64_t perf = idle_map & 0x70ull;
-						if ((sweet_sched_thread_is_ui(thread) && prime && processor->cpu_id != 7) ||
+						/*
+						 * relish75: never an A55 because the thread was there last: until now it went back to one that
+						 * was idle whenever its first choice was busy, past idle A76s and past the search below.
+						 */
+						if (processor->cpu_id < 4 ||
+						    (sweet_sched_thread_is_ui(thread) && prime && processor->cpu_id != 7) ||
 						    (sweet_sched_thread_is_initiated(thread) && perf && !(processor->cpu_id >= 4 && processor->cpu_id <= 6))) {
 							processor = PROCESSOR_NULL;
 							break;
@@ -6345,6 +6465,11 @@ thread_run_queue_remove_for_handoff(thread_t thread)
 #endif /* CONFIG_SCHED_SMT */
 	    && (processor->current_pri < BASEPRI_RTQUEUES)
 	    && (thread->sched_pri < BASEPRI_RTQUEUES)
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	    /* relish76: a lock's or a call's handoff does not pull an interface thread from an A76 to an A55 */
+	    && !(processor->cpu_id < 4 && thread->chosen_processor != PROCESSOR_NULL &&
+	    thread->chosen_processor->cpu_id >= 4 && sweet_sched_thread_prefers_big(thread))
+#endif
 #if __AMP__
 	    && ((thread->th_bound_pset_id == THREAD_BOUND_PSET_NONE) ||
 	    processor->processor_set->pset_id == thread->th_bound_pset_id)

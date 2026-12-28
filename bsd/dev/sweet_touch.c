@@ -41,6 +41,12 @@ void sweet_touch_init(void);
 #define TOUCH_RCG        0x1e148u    /* gcc_qupv3_wrap2_s0_clk_src */
 #define TOUCH_GPIO_CFG(n) ((uint32_t)(n) * 0x1000u)
 #define TOUCH_GPIO_IO(n)  (TOUCH_GPIO_CFG(n) + 4u)
+/* the pin's interrupt (Linux pinctrl-sm8150.c): CFG bit 0 on, 1 active high, 2-3 edge (0: level), 4 raw status, 5-7 to
+ * which processor (3: ours). All pins share one interrupt, SPI 208 */
+#define TOUCH_GPIO_INT(n)  (TOUCH_GPIO_CFG(n) + 8u)
+#define TOUCH_GPIO_INTS(n) (TOUCH_GPIO_CFG(n) + 0xcu)
+#define TOUCH_INT_CFG     ((3u << 5) | (1u << 4))        /* level, low; + bit 0 */
+#define TOUCH_INTID       (32u + 208u)
 #define TOUCH_MAX        10u
 #define TP_ADDR          0x48u
 #define TP_RST           54u
@@ -101,11 +107,21 @@ static struct {
 	bool started, dead, probing;
 	int irq_hint;
 	unsigned clk_sel;
-	uint32_t irq_status, irq_last, active;
+	uint32_t irq_status, irq_last, active, empty, useless;
+	bool woken;
 	unsigned sent, got;
 	int x[TOUCH_MAX], y[TOUCH_MAX];
 } st;
 static int touch_sleep_chan;
+extern int sweet_quiet;                  /* sweet_sleep.c, relish81: bit 0, wait for the interrupt between touches */
+extern int sweet_display_off;
+extern unsigned sweet_quiet_ms(unsigned ms, unsigned off_ms);
+extern int sweet_spi_register(uint32_t intid, void (*fn)(void *arg, uint32_t intid), void *arg);
+extern int sweet_gic_enable_spi(uint32_t intid);
+extern int sweet_spi_mask(uint32_t intid, int masked);
+static int touch_irq_chan;
+static bool touch_irq_ok;
+static uint32_t touch_irqs, touch_strays;
 
 static uint32_t
 touch_rd(vm_offset_t base, uint32_t off)
@@ -442,8 +458,10 @@ touch_s6sy(void)
 		return err;
 	}
 	if (buf[0] == 0) {
+		st.empty++;
 		return 0; /* no event pending */
 	}
+	st.empty = 0;
 	unsigned left = buf[7] & 0x3fu, n = 1;
 	if (left > SY_MORE_MAX) {
 		/* More than we read in one go: drop the stack, release everything. */
@@ -476,6 +494,54 @@ touch_s6sy(void)
 	}
 	touch_report(mask, x, y);
 	return 0;
+}
+
+/* the panel has something to say: off until the thread has read it (level) */
+static void
+touch_line(__unused void *arg, uint32_t intid)
+{
+	uint32_t cfg = touch_rd(st.gpio, TOUCH_GPIO_INT(TP_IRQ));
+	if (!(cfg & 1u) || !(touch_rd(st.gpio, TOUCH_GPIO_INTS(TP_IRQ)) & 1u)) {
+		if (++touch_strays > 200) {     /* another pin's, which nobody serves */
+			(void)sweet_spi_mask(intid, 1);
+			touch_irq_ok = false;
+			thread_wakeup((event_t)&touch_irq_chan);
+		}
+		return;
+	}
+	touch_wr(st.gpio, TOUCH_GPIO_INT(TP_IRQ), TOUCH_INT_CFG);
+	touch_irqs++;
+	thread_wakeup((event_t)&touch_irq_chan);
+}
+
+/*
+ * No finger down: wait for the interrupt instead of asking every 4 ms. A look now and then all the same; the line low
+ * at the end of a wait, or interrupts with nothing to read, and it is back to asking.
+ */
+static void
+touch_wait_line(void)
+{
+	static unsigned missed;
+	uint64_t deadline;
+	clock_interval_to_deadline(sweet_quiet_ms(250, 2000), NSEC_PER_MSEC, &deadline);
+	(void)assert_wait_deadline((event_t)&touch_irq_chan, THREAD_UNINT, deadline);
+	touch_wr(st.gpio, TOUCH_GPIO_INTS(TP_IRQ), 0);
+	touch_wr(st.gpio, TOUCH_GPIO_INT(TP_IRQ), TOUCH_INT_CFG | 1u);
+	wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
+	touch_wr(st.gpio, TOUCH_GPIO_INT(TP_IRQ), TOUCH_INT_CFG);
+	if (r == THREAD_TIMED_OUT && !(touch_rd(st.gpio, TOUCH_GPIO_IO(TP_IRQ)) & 1u) && ++missed >= 3) {
+		touch_irq_ok = false;
+	} else if (r != THREAD_TIMED_OUT) {
+		missed = 0;
+	}
+	st.woken = r != THREAD_TIMED_OUT;
+	if (st.useless > 500) {                 /* it rings, and there is nothing to read */
+		touch_irq_ok = false;
+	}
+	if (!touch_irq_ok) {
+		printf("SWEET TOUCH: the interrupt does not work (%u, strays %u, useless %u, missed %u): asking again\n",
+		    touch_irqs, touch_strays, st.useless, missed);
+	}
 }
 
 static bool
@@ -635,7 +701,32 @@ touch_thread(void *arg, wait_result_t result)
 		goto out;
 	}
 	unsigned errors = 0, idle_ticks = 0;
+	touch_wr(st.gpio, TOUCH_GPIO_INT(TP_IRQ), TOUCH_INT_CFG);
+	touch_wr(st.gpio, TOUCH_GPIO_INTS(TP_IRQ), 0);
+	touch_irq_ok = sweet_spi_register(TOUCH_INTID, touch_line, NULL) == 0 && sweet_gic_enable_spi(TOUCH_INTID) == 0;
 	while (!st.dead) {
+		if (touch_irq_ok && (sweet_quiet & 1) && !st.irq_hint) {
+			int err = touch_s6sy();
+			if (err != 0) {
+				if ((errors++ % 100u) == 0) {
+					printf("SWEET TOUCH: report err=%d irq=%#x\n", err, st.irq_status);
+				}
+				if (errors == 10) {
+					touch_report(0, st.x, st.y);
+				}
+			} else {
+				errors = 0;
+			}
+			st.useless = st.woken && st.empty != 0 ? st.useless + 1 : st.empty == 0 ? 0 : st.useless;
+			st.woken = false;
+			/* more to read, a finger down or an error: soon again */
+			if (err != 0 || st.active != 0 || st.empty == 0) {
+				touch_wait(poll_ms);
+			} else {
+				touch_wait_line();
+			}
+			continue;
+		}
 		/* With an IRQ hint, idle touch sleeps 20 ms and checks the GPIO; poll the
 		 * controller every 100 ms as a lost-edge rescan. Active touch keeps the
 		 * configured high-rate sample interval. Without the hint retain polling. */

@@ -3230,13 +3230,11 @@ sweet_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_
 	 * off a little core; on a big core it yields when a little one is idle (choose_processor then puts it there).
 	 */
 	extern int sweet_sched_qos;
-	extern bool sweet_sched_thread_prefers_big(thread_t thread);
+	extern bool sweet_sched_thread_prefers_big(thread_t thread), sweet_sched_thread_is_ui(thread_t thread);
 	if (sweet_sched_qos && thread->bound_processor == PROCESSOR_NULL && thread->sched_pri < BASEPRI_RTQUEUES) {
 		uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask;
 		int qos = thread->effective_policy.thep_qos;
-		bool ui = qos == THREAD_QOS_USER_INTERACTIVE ||
-		    (qos == THREAD_QOS_UNSPECIFIED && (thread->thread_tag & THREAD_TAG_MAINTHREAD) != 0 &&
-		    thread->base_pri > BASEPRI_DEFAULT);
+		bool ui = sweet_sched_thread_is_ui(thread);
 		bool initiated = qos == THREAD_QOS_USER_INITIATED;
 		if (ui && processor->cpu_id >= 4 && processor->cpu_id <= 6 && (idle & (1ull << 7))) {
 			os_atomic_inc(&sweet_avoid_moves, relaxed);

@@ -16,6 +16,8 @@
  *   ioctl PMEM_FREE    {pa}
  *   ioctl PMEM_SMC     x0..x7 in, x0..x3 out (SMCCC; e.g. SCM PAS calls)
  *   ioctl PMEM_LIST    allocation table, for tools that lost their state
+ *   ioctl PMEM_IRQS    say which interrupts this program waits for (relish82), PMEM_WAIT waits for them,
+ *                      PMEM_POKE ends such a wait from another thread
  *   ioctl PMEM_RPMH    one RPMh active vote: resource name, 1-4 (offset, value) commands
  *                      (ARC levels, VRM rails; bsd/dev/sweet_rpmh.c)
  *
@@ -46,6 +48,9 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include <sys/sysctl.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern boolean_t pmap_valid_address(uint64_t pa);
@@ -114,6 +119,148 @@ sysctl_sweet_log_sync(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 SYSCTL_PROC(_kern, OID_AUTO, sweet_log_sync, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_log_sync,
     "I", "write the console log to flash now (ms to wait)");
 static uint64_t pm_st_umaps;
+
+/*
+ * relish82: the userland drivers (wland, adspd, slpid) wait for their hardware's interrupt instead of asking it every
+ * millisecond. A program names its interrupts once (INTIDs; from 1024 up "soft" ones, posted by the kernel or by
+ * PMEM_POKE) and then waits for any of them. What comes between two waits is kept. An edge interrupt just counts as
+ * come; a level one is masked until the program waits again, which it does when its device is quiet.
+ */
+#define PI_WAITERS      8
+#define PI_IDS          16
+#define PI_SOFT         1024u
+struct pmem_irqs {
+	uint32_t n, edge;       /* how many; bit i: id[i] is pulsed, not held */
+	uint32_t id[PI_IDS];
+	uint32_t handle;        /* out */
+	uint32_t pad;
+};
+struct pmem_wait {
+	uint32_t handle, us;
+	uint32_t fired;         /* out: bit i for id[i]; 0: the time is over */
+	uint32_t pad;
+};
+#define PMEM_IRQS       _IOWR('P', 7, struct pmem_irqs)
+#define PMEM_WAIT       _IOWR('P', 8, struct pmem_wait)
+#define PMEM_POKE       _IOW('P', 9, uint32_t)
+static struct pi_wait {
+	uint32_t n, edge, id[PI_IDS];
+	uint32_t pending, masked;
+} pi_w[PI_WAITERS];
+extern int sweet_spi_register(uint32_t intid, void (*fn)(void *arg, uint32_t intid), void *arg);
+extern int sweet_spi_is_free(uint32_t intid, void (*fn)(void *arg, uint32_t intid));
+extern int sweet_gic_enable_spi(uint32_t intid);
+extern int sweet_gic_enable_spi_edge(uint32_t intid);
+extern int sweet_spi_mask(uint32_t intid, int masked);
+extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
+void sweet_pmem_post(uint32_t id);
+
+static void
+pi_irq(void *arg, uint32_t intid)
+{
+	struct pi_wait *w = arg;
+	for (uint32_t i = 0; i < w->n; i++) {
+		if (w->id[i] == intid) {
+			if (!((w->edge >> i) & 1u)) {
+				(void)sweet_spi_mask(intid, 1);
+				__atomic_fetch_or(&w->masked, 1u << i, __ATOMIC_RELEASE);
+			}
+			__atomic_fetch_or(&w->pending, 1u << i, __ATOMIC_RELEASE);
+		}
+	}
+	thread_wakeup((event_t)w);
+}
+
+/* a soft one: whoever waits for it */
+void
+sweet_pmem_post(uint32_t id)
+{
+	for (unsigned k = 0; k < PI_WAITERS; k++) {
+		struct pi_wait *w = &pi_w[k];
+		for (uint32_t i = 0; i < w->n; i++) {
+			if (w->id[i] == id) {
+				__atomic_fetch_or(&w->pending, 1u << i, __ATOMIC_RELEASE);
+				thread_wakeup((event_t)w);
+			}
+		}
+	}
+}
+
+/* under sweet_pmem_lock */
+static int
+pi_claim(struct pmem_irqs *q)
+{
+	int slot = -1;
+	if (q->n == 0 || q->n > PI_IDS) {
+		return EINVAL;
+	}
+	for (uint32_t i = 0; i < q->n; i++) {
+		if (q->id[i] < 32 || (q->id[i] >= 1020 && q->id[i] < PI_SOFT)) {
+			return EINVAL;
+		}
+		if (q->id[i] < 1020 && !sweet_spi_is_free(q->id[i], pi_irq)) {
+			return EBUSY;                   /* a kernel driver's */
+		}
+	}
+	/* the first name says who it is: a program that starts again, or names more, gets its place back */
+	for (int k = PI_WAITERS - 1; k >= 0; k--) {
+		if (pi_w[k].n == 0 || pi_w[k].id[0] == q->id[0]) {
+			slot = k;
+			if (pi_w[k].n != 0) {
+				break;
+			}
+		}
+	}
+	if (slot < 0) {
+		return ENOSPC;
+	}
+	struct pi_wait *w = &pi_w[slot];
+	for (uint32_t i = 0; i < w->n; i++) {           /* the old ones are quiet while the list changes */
+		if (w->id[i] < 1020) {
+			(void)sweet_spi_mask(w->id[i], 1);
+		}
+	}
+	w->n = 0;
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	memcpy(w->id, q->id, sizeof(w->id));
+	w->edge = q->edge;
+	w->masked = 0;
+	w->pending = 0xffffffffu;                       /* whatever came before: look once */
+	__atomic_store_n(&w->n, q->n, __ATOMIC_RELEASE);
+	for (uint32_t i = 0; i < q->n; i++) {
+		if (q->id[i] < 1020 && (sweet_spi_register(q->id[i], pi_irq, w) != 0 ||
+		    (((q->edge >> i) & 1u) ? sweet_gic_enable_spi_edge(q->id[i]) : sweet_gic_enable_spi(q->id[i])) != 0)) {
+			return EIO;
+		}
+	}
+	q->handle = (uint32_t)slot;
+	printf("SWEET PMEM: pid %d waits for %u interrupts from %u on (place %d)\n", proc_selfpid(), q->n, q->id[0], slot);
+	return 0;
+}
+
+static int
+pi_wait(struct pmem_wait *q)
+{
+	if (q->handle >= PI_WAITERS || pi_w[q->handle].n == 0) {
+		return EINVAL;
+	}
+	struct pi_wait *w = &pi_w[q->handle];
+	uint32_t held = __atomic_exchange_n(&w->masked, 0, __ATOMIC_ACQ_REL);
+	for (uint32_t i = 0; held != 0; i++, held >>= 1) {
+		if (held & 1u) {
+			(void)sweet_spi_mask(w->id[i], 0);
+		}
+	}
+	uint64_t deadline;
+	clock_interval_to_deadline(q->us > 10000000u ? 10000000u : q->us, NSEC_PER_USEC, &deadline);
+	(void)assert_wait_deadline((event_t)w, THREAD_ABORTSAFE, deadline);
+	if (__atomic_load_n(&w->pending, __ATOMIC_ACQUIRE) != 0) {
+		(void)clear_wait(current_thread(), THREAD_AWAKENED);
+	}
+	const wait_result_t r = thread_block(THREAD_CONTINUE_NULL);
+	q->fired = __atomic_exchange_n(&w->pending, 0, __ATOMIC_ACQ_REL);
+	return r == THREAD_INTERRUPTED && q->fired == 0 ? EINTR : 0;
+}
 
 /*
  * 2026-11-26: was 16. wland alone touches ~12 windows (its 16 MB ring/buffer pool at 0xe0000000 is 8, plus WCSS,
@@ -367,8 +514,18 @@ static int
 pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unused struct proc *p)
 {
 	int err = 0;
+	if (cmd == PMEM_WAIT) {                         /* not under the lock */
+		return pi_wait((struct pmem_wait *)data);
+	}
+	if (cmd == PMEM_POKE) {
+		sweet_pmem_post(*(uint32_t *)data);
+		return 0;
+	}
 	lck_mtx_lock(&sweet_pmem_lock);
 	switch (cmd) {
+	case PMEM_IRQS:
+		err = pi_claim((struct pmem_irqs *)data);
+		break;
 	case PMEM_ALLOC:
 		err = pm_do_alloc((struct pmem_alloc *)data);
 		break;

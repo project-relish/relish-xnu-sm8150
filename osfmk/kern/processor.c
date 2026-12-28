@@ -2076,6 +2076,8 @@ sweet_sched_cpu_masks_get(uint64_t *preferred, uint64_t *migrate)
 	splx(s);
 }
 
+extern void bsd_getthreadname(void *uth, char *buffer);
+
 /* Snapshot one process's threads from BSD's root-only kern.sweet_sched_info sysctl. */
 int
 sweet_sched_task_threads(task_t task, char *buffer, size_t capacity)
@@ -2098,6 +2100,16 @@ sweet_sched_task_threads(task_t task, char *buffer, size_t capacity)
 		int pri = thread->base_pri;
 		thread_unlock(thread);
 		splx(s);
+		/* relish74: its name and the CPU time it has had, for scripts/ios/app-slow.sh */
+		struct recount_usage usage = { 0 };
+		recount_thread_usage(thread, &usage);
+		uint64_t ran_ns = 0;
+		absolutetime_to_nanoseconds(recount_usage_time_mach(&usage), &ran_ns);
+		char name[64] = { 0 };          /* MAXTHREADNAMESIZE */
+		if (get_bsdthread_info(thread) != NULL) {
+			bsd_getthreadname(get_bsdthread_info(thread), name);
+		}
+		name[sizeof(name) - 1] = '\0';
 		const char *qos_name = "unspecified";
 		switch (qos) {
 		case 6: qos_name = "user-interactive"; break;
@@ -2108,7 +2120,8 @@ sweet_sched_task_threads(task_t task, char *buffer, size_t capacity)
 		case 1: qos_name = "maintenance"; break;
 		}
 		int wrote = snprintf(buffer + used, capacity - (size_t)used,
-		    "\nthread=%llu cpu=%d qos=%s(%d) base_pri=%d", tid, cpu, qos_name, qos, pri);
+		    "\nthread=%llu cpu=%d qos=%s(%d) base_pri=%d ms=%llu name=%s", tid, cpu, qos_name, qos, pri,
+		    ran_ns / NSEC_PER_MSEC, name);
 		if (wrote < 0) break;
 		if ((size_t)wrote >= capacity - (size_t)used) {
 			used = (int)capacity - 1;

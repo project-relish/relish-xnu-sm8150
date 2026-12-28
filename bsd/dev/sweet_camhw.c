@@ -77,6 +77,7 @@ void sweet_camhw_init(void);
 #define CH_CCI_PA      0x0ac4a000u
 #define CH_NORTH_PA    0x03900000u
 #define CH_EAST_PA     0x03500000u
+#define CH_SOUTH_PA    0x03d00000u
 
 /* GCC branches */
 #define GCC_CAMERA_AHB    0xb008u
@@ -107,6 +108,19 @@ void sweet_camhw_init(void);
 #define PIN_MCLK_F  15u
 #define PIN_SDA_F   31u
 #define PIN_SCL_F   32u
+/* the ultra-wide (device tree slot 3) and the telephoto (slot 1): north unless said otherwise */
+#define PIN_MCLK_U  16u
+#define PIN_RESET_U 23u             /* east */
+#define PIN_SDA_U   33u
+#define PIN_SCL_U   34u
+#define PMG_VANA_U  2u              /* PM8150L GPIOs */
+#define PMG_VAF_U   4u
+#define PIN_MCLK_T  13u
+#define PIN_RESET_T 28u             /* east */
+#define PIN_SDA_T   17u
+#define PIN_SCL_T   18u
+#define PIN_VANA_T  148u            /* south */
+#define PIN_VAF_T   35u
 #define TLMM_CFG(n) ((uint32_t)(n) * 0x1000u)
 #define TLMM_IO(n)  (TLMM_CFG(n) + 4u)
 
@@ -152,6 +166,7 @@ void sweet_camhw_init(void);
 static struct {
 	vm_offset_t base;
 	unsigned m;
+	bool fast;                      /* 400 kHz, else 100 */
 } cc;
 #define CCI_QOFF            (cc.m * 0x200u + CCI_QUEUE * 0x100u)
 #define CCI_MR(off)         (0x100u + cc.m * 0x100u + (off))     /* SCL, SDA 0-2, MISC, READ_DATA, READ_LEVEL */
@@ -179,10 +194,22 @@ static struct {
 /* the frame: one 4000x3000 MIPI RAW10 frame, 5000 bytes a line, written as received (RDI frame-based mode) */
 #define FRAME_PITCH    5008u           /* the WM writes each 5000-byte line padded to 16 bytes (camhw6 frame) */
 #define FRAME_BYTES    (FRAME_PITCH * 3000u)
-#define FRAME_ALLOC    (16u << 20)
+#define FRAME_ALLOC    (22u << 20)      /* the ultra-wide's 5824 x 3496 */
+#define FRAME_L3       (FRAME_ALLOC >> 21)     /* page tables a buffer takes: 2 MB each */
 #define FRAME_IOVA     0x10000000u     /* buffer n at FRAME_IOVA + n * FRAME_ALLOC */
 #define NBUF           4u              /* streaming: one being written, one latched next, the newest done, one being read */
-#define TABLE_PAGES    (2u + NBUF * 8u)
+/*
+ * The IMX586's focus pixels (2026-12-26): the 4000x3000 mode sends them as a second picture, VC 0 / DT 0x34, RAW10, 992x1488: for each
+ * 16x16 of the picture's pixels 4 across and 8 down, left and right halves by turns (the phone's own sensor module file). As Android
+ * was recorded doing: CSID 1 RDI1, CID 1, to write master 1; here as received, like the frame. One buffer beside each frame's.
+ */
+#define PD_PITCH       1248u            /* 1240 bytes a line, padded to 16 */
+#define PD_LINES       1488u
+#define PD_ALLOC       (2u << 20)
+#define PD_IOVA        (FRAME_IOVA + NBUF * FRAME_ALLOC)
+#define TABLE_PAGES    (2u + NBUF * (FRAME_L3 + 1u))
+#define WM1(reg)       ((reg) + 0x100u) /* write master 1's, from write master 0's name */
+#define CSID_RDI1(reg) ((reg) + 0x100u) /* the same for CSID_RDI0_CFG0 .. LINE_PER */
 /* more CAMCC (step 2b) */
 #define CC_PLL4           0x4000u
 #define CC_CAMNOC_AXI_RCG 0xc170u
@@ -266,8 +293,23 @@ static struct {
 #define CC_CSI2PHYTMR_RCG 0x604cu
 #define CC_CSI2PHYTMR     0x6064u
 #define CC_CSIPHY2        0x6068u
+/* the ultra-wide (MCLK3, CSIPHY 3) and the telephoto (MCLK0, CSIPHY 0): camcc-sm8150's offsets */
+#define CC_MCLK0_RCG      0x5004u
+#define CC_MCLK0          0x501cu
+#define CC_MCLK3_RCG      0x5064u
+#define CC_MCLK3          0x507cu
+#define CC_CSI0PHYTMR_RCG 0x6004u
+#define CC_CSI0PHYTMR     0x601cu
+#define CC_CSIPHY0        0x6020u
+#define CC_CSI3PHYTMR_RCG 0x6070u
+#define CC_CSI3PHYTMR     0x6088u
+#define CC_CSIPHY3        0x608cu
 #define IMX471_SID        0x10u         /* 8-bit 0x20 */
 #define IMX471_ID         0x0471u
+#define IMX481_SID        0x1au
+#define IMX481_ID         0x0481u
+#define S5K3M5_SID        0x10u         /* 8-bit 0x20, on another bus than the front's */
+#define S5K3M5_ID         0x30d5u       /* register 0 */
 /* CSID 175 */
 #define CSID_HW_VERSION   0x000u
 #define CSID_RST_STROBES  0x010u
@@ -294,6 +336,8 @@ static struct {
 
 #include "sweet_camhw_imx586.h"
 #include "sweet_camhw_imx471.h"
+#include "sweet_camhw_imx481.h"
+#include "sweet_camhw_s5k3m5.h"
 
 /* CSIPHY v1.1 C-PHY lane settings, lanes 0-2 (cam_csiphy_1_1_hwreg.h csiphy_3ph_v1_1_reg) */
 enum { P_DEF, P_SETTLE_LO, P_SETTLE_HI };
@@ -438,10 +482,11 @@ static const struct { uint16_t reg; uint8_t val, kind; } cphy_lane[3][43] = {
 #define CPHY_LANE_ENABLE 0x2au /* trios 0-2 */
 
 static struct {
-	vm_offset_t gcc, camcc, cci, cci1, north, east, csiphy, csiphy1, csiphy2, csid, ife, smmu;
+	vm_offset_t gcc, camcc, cci, cci1, north, east, south, csiphy, csiphys[4], csid, ife, smmu;
 	vm_offset_t buf[NBUF];          /* FRAME_ALLOC bytes each, wired */
 	vm_offset_t frame;              /* buf[0]: the test capture's, for sysctl kern.sweet_camhw_frame */
-	vm_offset_t tables;             /* 4K pages: L1, L2, 8 L3 per buffer */
+	vm_offset_t pd;                 /* PD_ALLOC bytes for each of them: its focus pixels */
+	vm_offset_t tables;             /* 4K pages: L1, L2, FRAME_L3 L3 per buffer */
 	uint64_t tables_pa;
 	unsigned frame_len;             /* bytes of the last frame (0 none) */
 	lck_grp_t *grp;
@@ -449,7 +494,20 @@ static struct {
 	int last;               /* the last ID read, or -errno */
 } ch;
 static int ch_sleep_chan;
-static bool ch_front;                   /* the sensor being set up: the front IMX471, not the rear IMX586 */
+static unsigned ch_slow;                /* 1 << sensor: it did not start at 400 kHz, 100 from then on (cs_start) */
+/* the sensors, numbered as /dev/hakios-camera numbers them (hakios.camera.h) */
+enum { CAM_WIDE = 1, CAM_FRONT = 2, CAM_ULTRA = 3, CAM_TELE = 4 };
+static unsigned ch_cam = CAM_WIDE;      /* the one being set up */
+
+/* the receive side of each: its CSIPHY, D-PHY settle count (0: C-PHY), clocks, and the lines of its frames */
+static const struct ch_rx {
+	uint32_t phy_pa, phy, settle, csid_cfg, timer_rcg, timer, phy_clk, frame_inc;
+} ch_rx[5] = {
+	[CAM_WIDE]  = { 0x0ac66000u, 1, 0,    0x01102102u, CC_CSI1PHYTMR_RCG, CC_CSI1PHYTMR, CC_CSIPHY1, FRAME_BYTES },
+	[CAM_FRONT] = { 0x0ac67000u, 2, 0x0e, 0x00232103u, CC_CSI2PHYTMR_RCG, CC_CSI2PHYTMR, CC_CSIPHY2, FRAME_BYTES },
+	[CAM_ULTRA] = { 0x0ac68000u, 3, 0x0e, 0x00332103u, CC_CSI3PHYTMR_RCG, CC_CSI3PHYTMR, CC_CSIPHY3, 5824u * 3496u },
+	[CAM_TELE]  = { 0x0ac65000u, 0, 0x10, 0x00032103u, CC_CSI0PHYTMR_RCG, CC_CSI0PHYTMR, CC_CSIPHY0, 5264u * 3120u },
+};
 
 /* MMIO as single base-register LDR/STR (as sweet_gpu.c): the hypervisor traps the apps SMMU and decodes only that */
 static uint32_t
@@ -817,10 +875,18 @@ ch_cci_init(void)
 	ch_wr(cc.base, CCI_M1_RD_THRESHOLD, 0x30u);
 	/* Android's standard mode at 37.5 MHz (thigh 201, tlow 174, tsu_sto 204, tsu_sta 231, thd_dat 22,
 	 * thd_sta 162, tbuf 227, trdhld 6, tsp 3), halved for 19.2 MHz: about 100 kHz */
-	ch_wr(cc.base, CCI_MR(0x00u), (103u << 16) | 89u);
-	ch_wr(cc.base, CCI_MR(0x04u), (105u << 16) | 118u);
-	ch_wr(cc.base, CCI_MR(0x08u), (12u << 16) | 83u);
-	ch_wr(cc.base, CCI_MR(0x0cu), 116u);
+	if (cc.fast) {
+		/* fast mode the same way (its 38, 56, 40, 40, 22, 35, 62, halved): about 400 kHz */
+		ch_wr(cc.base, CCI_MR(0x00u), (20u << 16) | 29u);
+		ch_wr(cc.base, CCI_MR(0x04u), (21u << 16) | 21u);
+		ch_wr(cc.base, CCI_MR(0x08u), (12u << 16) | 18u);
+		ch_wr(cc.base, CCI_MR(0x0cu), 32u);
+	} else {
+		ch_wr(cc.base, CCI_MR(0x00u), (103u << 16) | 89u);
+		ch_wr(cc.base, CCI_MR(0x04u), (105u << 16) | 118u);
+		ch_wr(cc.base, CCI_MR(0x08u), (12u << 16) | 83u);
+		ch_wr(cc.base, CCI_MR(0x0cu), 116u);
+	}
 	ch_wr(cc.base, CCI_MR(0x10u), (0u << 8) | (3u << 4) | 2u);
 	return true;
 }
@@ -829,12 +895,12 @@ ch_cci_init(void)
 static bool ch_cci_quiet;              /* reads not logged (the lens controller's status polls) */
 
 static int
-ch_cci_read(unsigned sid, unsigned reg, unsigned n, uint8_t *out)
+ch_cci_read_at(unsigned sid, uint32_t address, unsigned reg, unsigned n, uint8_t *out)
 {
 	uint32_t words[5] = {
 		CMD_SET_PARAM | (sid << 4) | (3u << 16),
 		CMD_LOCK,
-		CMD_WRITE_DISABLE_P | (2u << 4) | (((reg >> 8) & 0xffu) << 8) | ((reg & 0xffu) << 16),
+		address,
 		CMD_READ | (n << 4),
 		CMD_UNLOCK,
 	};
@@ -885,6 +951,19 @@ ch_cci_read(unsigned sid, unsigned reg, unsigned n, uint8_t *out)
 	ch_wr(cc.base, CCI_IRQ_CLEAR_1, 0xffffffffu);
 	ch_wr(cc.base, CCI_IRQ_GLOBAL_CLR, 1u);
 	return got == n ? 0 : EIO;
+}
+
+static int
+ch_cci_read(unsigned sid, unsigned reg, unsigned n, uint8_t *out)
+{
+	return ch_cci_read_at(sid, CMD_WRITE_DISABLE_P | (2u << 4) | (((reg >> 8) & 0xffu) << 8) | ((reg & 0xffu) << 16), reg, n, out);
+}
+
+/* a byte from an 8-bit register address (the focus motors') */
+static int
+ch_cci_read8(unsigned sid, unsigned reg, uint8_t *out)
+{
+	return ch_cci_read_at(sid, CMD_WRITE_DISABLE_P | (1u << 4) | ((reg & 0xffu) << 8), reg, 1, out);
 }
 
 /* RCG: source select / half-divider as CFG_RCGR (src << 8 | hid), then UPDATE */
@@ -987,8 +1066,8 @@ ch_csiphy_on(void)
 	printf("SWEET CAMHW: CSIPHY 1 set for C-PHY x3 (settle %#x); status0 %#x\n", CPHY_SETTLE, ch_rd(p, 0x8b0));
 }
 
-/* CSIPHY 2 for D-PHY, 4 data lanes + clock (front camera): cam_csiphy_1_1_hwreg.h csiphy_2ph_v1_1_reg (DNP entries
- * left out), common lane enable 0xd5, settle 0x0e -- exactly the writes in Android's trace-front-phy.txt */
+/* a CSIPHY for D-PHY, 4 data lanes + clock (all but the main camera; the values are the front's, CSIPHY 2): cam_csiphy_1_1_hwreg.h csiphy_2ph_v1_1_reg (DNP entries
+ * left out), common lane enable 0xd5, settle 0x0e there -- exactly the writes in Android's trace-front-phy.txt */
 static void
 ch_csiphy_dphy_on(void)
 {
@@ -1020,7 +1099,7 @@ ch_csiphy_dphy_on(void)
 		}
 		ch_wr(p, b + 0x3c, 0xb8);
 		ch_wr(p, b + 0x00, clk ? 0x80 : 0x90);
-		ch_wr(p, b + 0x08, 0x0e);               /* settle */
+		ch_wr(p, b + 0x08, ch_rx[ch_cam].settle);
 		if (clk) {
 			ch_wr(p, b + 0x0c, 0xa5);
 		}
@@ -1032,7 +1111,7 @@ ch_csiphy_dphy_on(void)
 	for (unsigned i = 0; i < 11; ++i) {
 		ch_wr(p, 0x82cu + 4u * i, irq[i]);
 	}
-	printf("SWEET CAMHW: CSIPHY 2 set for D-PHY x4 (settle 0xe); status0 %#x\n", ch_rd(p, 0x8b0));
+	printf("SWEET CAMHW: CSIPHY %u set for D-PHY x4 (settle %#x); status0 %#x\n", ch_rx[ch_cam].phy, ch_rx[ch_cam].settle, ch_rd(p, 0x8b0));
 }
 
 /* CSID 1: global reset, then CSI-2 RX for C-PHY 3 lanes from PHY 1, packet capture on, all RX interrupts unmasked */
@@ -1057,8 +1136,8 @@ ch_csid_on(void)
 	(void)ch_poll(c, CSID_TOP_IRQ_ST, 1u, true, 100000);
 	ch_wr(c, CSID_TOP_IRQ_CLR, 1);
 	ch_wr(c, CSID_IRQ_CMD, 1);
-	/* rear: 3 lanes, lane cfg 0x210, C-PHY, PHY 1; front: 4 lanes, lane cfg 0x3210, D-PHY, PHY 2 (Android's) */
-	ch_wr(c, CSID_RX_CFG0, ch_front ? 0x00232103u : 0x01102102u);
+	/* rear: 3 lanes, lane cfg 0x210, C-PHY, PHY 1; the others: 4 lanes, lane cfg 0x3210, D-PHY, PHY << 20 */
+	ch_wr(c, CSID_RX_CFG0, ch_rx[ch_cam].csid_cfg);
 	ch_wr(c, CSID_RX_CFG1, (1u << 6) | 1u); /* MISR, ECC correction */
 	/* capture: long packets of DT 0x2b VC 0, short packets, C-PHY headers of DT 0x2b */
 	ch_wr(c, CSID_RX_CAPTURE, 1u | (1u << 1) | (1u << 2) | (0x2bu << 4) | (0x2bu << 20));
@@ -1123,6 +1202,35 @@ ch_cci_write(unsigned sid, const uint16_t (*regs)[2], unsigned n)
 			return e;
 		}
 		done += k;
+	}
+	return 0;
+}
+
+/* sensor writes of one or two bytes (16-bit address): {register, value, bytes | milliseconds to wait after << 8} */
+static int
+ch_cci_write16(unsigned sid, const uint16_t (*regs)[3], unsigned n)
+{
+	uint32_t w[16];
+	unsigned k = 0;
+	for (unsigned i = 0; i < n; ++i) {
+		uint32_t reg = regs[i][0], val = regs[i][1], two = (regs[i][2] & 0xffu) == 2u;
+		/* the command's byte, then the register's two and the value's, the high ones first */
+		w[k++] = 9u | ((two ? 4u : 3u) << 4) | ((reg >> 8) << 8) | ((reg & 0xffu) << 16) |
+		    ((two ? val >> 8 : val & 0xffu) << 24);
+		if (two) {
+			w[k++] = val & 0xffu;
+		}
+		if (k > 14 || i + 1 == n || regs[i][2] >> 8) {
+			int e = ch_cci_run(sid, w, k);
+			if (e) {
+				printf("SWEET CAMHW: CCI write at %u (reg %#x) failed\n", i, reg);
+				return e;
+			}
+			k = 0;
+			if (regs[i][2] >> 8) {
+				ch_wait(regs[i][2] >> 8);
+			}
+		}
 	}
 	return 0;
 }
@@ -1195,7 +1303,7 @@ ch_cbp(int cb)
 }
 
 /* the frame buffer and the stage-1 tables: IOVA FRAME_IOVA..+FRAME_ALLOC -> the buffer's pages, 4K granule,
- * 32-bit input (walk starts at level 1), L1[0] -> L2, L2[128..135] -> 8 L3 tables */
+ * 32-bit input (walk starts at level 1), L1[0] -> L2, L2[128..] -> FRAME_L3 L3 tables a buffer */
 static bool
 ch_dma_alloc(void)
 {
@@ -1210,6 +1318,11 @@ ch_dma_alloc(void)
 			return false;
 		}
 	}
+	if (!ch.pd && kmem_alloc(kernel_map, &ch.pd, NBUF * PD_ALLOC, KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+		ch.pd = 0;
+		printf("SWEET CAMHW: no memory for the focus pixels: none taken\n");
+	}
 	ch.frame = ch.buf[0];
 	if (kmem_alloc(kernel_map, &ch.tables, round_page(TABLE_PAGES * 4096u), KMA_DATA | KMA_ZERO | KMA_PERMANENT,
 	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
@@ -1219,14 +1332,17 @@ ch_dma_alloc(void)
 	}
 	uint64_t *l1 = (uint64_t *)ch.tables, *l2 = (uint64_t *)(ch.tables + 4096u);
 	l1[(FRAME_IOVA >> 30) & 3u] = ch_pa(ch.tables + 4096u) | 3u;
-	for (unsigned t = 0; t < NBUF * 8u; ++t) {
-		vm_offset_t l3va = ch.tables + (2u + t) * 4096u, buf = ch.buf[t / 8u];
+	for (unsigned t = 0; t < NBUF * (FRAME_L3 + (ch.pd ? 1u : 0u)); ++t) {
+		const bool pd = t >= NBUF * FRAME_L3;
+		vm_offset_t l3va = ch.tables + (2u + t) * 4096u;
+		vm_offset_t buf = pd ? ch.pd + (vm_offset_t)(t - NBUF * FRAME_L3) * PD_ALLOC :
+		    ch.buf[t / FRAME_L3] + (vm_offset_t)(t % FRAME_L3) * PD_ALLOC;      /* (2 MB a table, either) */
 		uint64_t *l3 = (uint64_t *)l3va;
 		l2[((FRAME_IOVA >> 21) & 511u) + t] = ch_pa(l3va) | 3u;
 		for (unsigned i = 0; i < 512; ++i) {
-			uint64_t pa = ch_pa(buf + ((vm_offset_t)(t % 8u) * 512u + i) * 4096u);
+			uint64_t pa = ch_pa(buf + (vm_offset_t)i * 4096u);
 			if (!pa) {
-				printf("SWEET CAMHW: buffer %u page %u has no physical address\n", t / 8u, (t % 8u) * 512u + i);
+				printf("SWEET CAMHW: buffer %u page %u has no physical address\n", t / FRAME_L3, (t % FRAME_L3) * 512u + i);
 				return false;
 			}
 			/* page, AttrIndx 0 (MAIR 0x44, normal non-cacheable), AP RW, outer shareable, AF */
@@ -1332,6 +1448,42 @@ ch_smmu_report(const char *when)
 	}
 }
 
+/* the focus pixels' way: after ch_capture_prepare(), before the sensor starts; the write master is enabled with the frames' (cs_start_at) */
+static void
+ch_pd_on(void)
+{
+	vm_offset_t c = ch.csid, f = ch.ife;
+	const uint32_t cfg0 = (0x34u << 16) | (1u << 27) | (0xfu << 12) | (1u << 2) | 3u;
+
+	ch_wr(f, WM1(WM0_BURST_LIMIT), 0xf);
+	ch_wr(f, WM1(WM0_WIDTH), 0xff01u);
+	ch_wr(f, WM1(WM0_HEIGHT), 0);
+	ch_wr(f, WM1(WM0_PACKER), 0);
+	ch_wr(f, WM1(WM0_STRIDE), 0xff01u);
+	ch_wr(f, WM1(WM0_SUB_PERIOD), 0);
+	ch_wr(f, WM1(WM0_SUB_PATTERN), 1);
+	ch_wr(f, WM1(WM0_DROP_PERIOD), 0);
+	ch_wr(f, WM1(WM0_DROP_PATTERN), 1);
+	ch_wr(f, WM1(WM0_IMAGE_OFFSET), 0);
+	ch_wr(f, WM1(WM0_IMAGE_ADDR), PD_IOVA);
+	ch_wr(f, WM1(WM0_FRAME_INC), PD_PITCH * PD_LINES);
+	ch_wr(f, WM1(WM0_CFG), 0);
+	ch_wr(f, IFE_REG_UPDATE, 0x4);          /* RDI1 */
+	ch_wr(c, CSID_RDI1(CSID_RDI0_CFG0), cfg0);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_CFG1), 2);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_DROP_PER), 1);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_DROP_PAT), 0);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_SUB_PER), 1);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_SUB_PAT), 0);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_PIX_PAT), 0);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_PIX_PER), 1);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_LINE_PAT), 0);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_LINE_PER), 1);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_CTRL), 0);
+	ch_wr(c, CSID_RDI1(CSID_RDI0_CFG0), cfg0 | (1u << 31));
+	ch_wr(c, CSID_RDI1(CSID_RDI0_CTRL), 1); /* resume at frame boundary */
+}
+
 /* IFE 1: reset (registers too), bus init as cam_vfe_bus_init_hw, write master 0 for RDI0 frame-based MIPI RAW
  * (cam_vfe_bus_start_wm / update_wm with CAM_FORMAT_MIPI_RAW_10), then RDI0 reg update to latch it */
 static bool
@@ -1380,7 +1532,7 @@ ch_ife_on(void)
 	ch_wr(f, WM0_DROP_PATTERN, 1);
 	ch_wr(f, WM0_IMAGE_OFFSET, 0);
 	ch_wr(f, WM0_IMAGE_ADDR, FRAME_IOVA);
-	ch_wr(f, WM0_FRAME_INC, FRAME_BYTES);
+	ch_wr(f, WM0_FRAME_INC, ch_rx[ch_cam].frame_inc);
 	ch_wr(f, WM0_CFG, 0);                    /* enabled later, once the sensor has settled (ch_capture_wait) */
 	ch_wr(f, IFE_REG_UPDATE, 0x2);           /* RDI0 */
 	ch_wait(1);
@@ -1556,14 +1708,14 @@ ch_rx_setup(void)
 	bool ok = ch_pll0();
 	ok = ok && ch_gdsc(CC_IFE1_GDSC, "ife_1");
 	ok = ok && ch_rcg(CC_CPHY_RX_RCG, (3u << 8) | 1u, "cphy_rx 400");
-	ok = ok && ch_rcg(ch_front ? CC_CSI2PHYTMR_RCG : CC_CSI1PHYTMR_RCG, (2u << 8) | 3u, "csiNphytimer 300");
+	ok = ok && ch_rcg(ch_rx[ch_cam].timer_rcg, (2u << 8) | 3u, "csiNphytimer 300");
 	ok = ok && ch_rcg(CC_IFE1_CSID_RCG, (3u << 8) | 1u, "ife_1_csid 400");
 	ok = ok && ch_rcg(CC_IFE1_RCG, 0, "ife_1 xo");
 	if (!ok) {
 		return false;
 	}
-	ok = ch_branch(ch.camcc, ch_front ? CC_CSIPHY2 : CC_CSIPHY1, ch_front ? "csiphy2" : "csiphy1");
-	ok &= ch_branch(ch.camcc, ch_front ? CC_CSI2PHYTMR : CC_CSI1PHYTMR, "csiNphytimer");
+	ok = ch_branch(ch.camcc, ch_rx[ch_cam].phy_clk, "csiphyN");
+	ok &= ch_branch(ch.camcc, ch_rx[ch_cam].timer, "csiNphytimer");
 	ok &= ch_branch(ch.camcc, CC_IFE1_CSID, "ife_1_csid");
 	ok &= ch_branch(ch.camcc, CC_IFE1_CPHY_RX, "ife_1_cphy_rx");
 	ok &= ch_branch(ch.camcc, CC_IFE1, "ife_1");
@@ -1571,11 +1723,10 @@ ch_rx_setup(void)
 	if (!ok) {
 		return false;
 	}
-	if (ch_front) {
-		ch.csiphy = ch.csiphy2;
+	ch.csiphy = ch.csiphys[ch_rx[ch_cam].phy];
+	if (ch_rx[ch_cam].settle) {
 		ch_csiphy_dphy_on();
 	} else {
-		ch.csiphy = ch.csiphy1;
 		ch_csiphy_on();
 	}
 	if (!ch_csid_on()) {
@@ -1585,11 +1736,31 @@ ch_rx_setup(void)
 	return true;
 }
 
-/* the IMX586 started with Android's own writes (the last one is stream on) */
+/* the sensor started with Android's own writes, stream on last */
 static int
 ch_sensor_start(void)
 {
-	if (ch_front) {
+	if (ch_cam == CAM_ULTRA) {
+		const unsigned n = (unsigned)(sizeof(imx481_start) / sizeof(imx481_start[0]));
+		int e = ch_cci_write(IMX481_SID, imx481_start, IMX481_MODE_START);
+		if (!e) {
+			ch_wait(5);
+			e = ch_cci_write(IMX481_SID, imx481_start + IMX481_MODE_START, n - IMX481_MODE_START);
+		}
+		printf("SWEET CAMHW: IMX481 start (%u writes) -> %d\n", n, e);
+		return e;
+	}
+	if (ch_cam == CAM_TELE) {
+		static const uint16_t on[1][2] = { { 0x0100, 0x01 } };
+		const unsigned n = (unsigned)(sizeof(s5k3m5_start) / sizeof(s5k3m5_start[0]));
+		int e = ch_cci_write16(S5K3M5_SID, s5k3m5_start, n);
+		if (!e) {
+			e = ch_cci_write(S5K3M5_SID, on, 1);
+		}
+		printf("SWEET CAMHW: S5K3M5 start (%u writes) -> %d\n", n, e);
+		return e;
+	}
+	if (ch_cam == CAM_FRONT) {
 		int e = ch_cci_write(IMX471_SID, imx471_start, IMX471_MODE_START);
 		if (!e) {
 			ch_wait(5);
@@ -1657,9 +1828,10 @@ static bool
 ch_map(void)
 {
 	if (!ch.gcc) {
-		ch.csiphy1 = ml_io_map(CH_CSIPHY1_PA, 0x1000);
-		ch.csiphy2 = ml_io_map(CH_CSIPHY2_PA, 0x1000);
-		ch.csiphy = ch.csiphy1;
+		for (unsigned i = 1; i < 5; ++i) {
+			ch.csiphys[ch_rx[i].phy] = ml_io_map(ch_rx[i].phy_pa, 0x1000);
+		}
+		ch.csiphy = ch.csiphys[1];
 		ch.csid = ml_io_map(CH_CSID1_PA, 0x1000);
 		ch.ife = ml_io_map(CH_IFE1_PA, 0x4000);
 		ch.smmu = ml_io_map(CH_SMMU_PA, CH_SMMU_SIZE);
@@ -1667,10 +1839,13 @@ ch_map(void)
 		ch.camcc = ml_io_map(CH_CAMCC_PA, 0x10000);
 		ch.cci = ml_io_map(CH_CCI_PA, 0x1000);
 		ch.cci1 = ml_io_map(CH_CCI1_PA, 0x1000);
-		ch.north = ml_io_map(CH_NORTH_PA, TLMM_CFG(PIN_SCL_F + 1));
+		ch.north = ml_io_map(CH_NORTH_PA, TLMM_CFG(PIN_VAF_T + 1));
 		ch.east = ml_io_map(CH_EAST_PA, TLMM_CFG(PIN_RESET + 1));
+		vm_offset_t pin = ml_io_map(CH_SOUTH_PA + TLMM_CFG(PIN_VANA_T), 0x1000);
+		ch.south = pin ? pin - TLMM_CFG(PIN_VANA_T) : 0;
 	}
-	if (!ch.gcc || !ch.camcc || !ch.cci || !ch.cci1 || !ch.north || !ch.east || !ch.csiphy1 || !ch.csiphy2 || !ch.csid) {
+	if (!ch.gcc || !ch.camcc || !ch.cci || !ch.cci1 || !ch.north || !ch.east || !ch.csiphys[0] || !ch.csiphys[1] || !ch.csiphys[2] ||
+	    !ch.csiphys[3] || !ch.south || !ch.csid) {
 		printf("SWEET CAMHW: io map failed\n");
 		return false;
 	}
@@ -1686,6 +1861,7 @@ ch_power_up(void)
 	}
 	cc.base = ch.cci;
 	cc.m = 1;
+	cc.fast = !(ch_slow & (1u << ch_cam));
 	printf("SWEET CAMHW: TLMM before: 11 %#x/%#x 14 %#x 19 %#x 20 %#x 29 %#x/%#x 30 %#x/%#x; GDSC %#x\n",
 	    ch_rd(ch.north, TLMM_CFG(PIN_VANA)), ch_rd(ch.north, TLMM_IO(PIN_VANA)), ch_rd(ch.north, TLMM_CFG(PIN_MCLK)),
 	    ch_rd(ch.north, TLMM_CFG(PIN_SDA1)), ch_rd(ch.north, TLMM_CFG(PIN_SCL1)),
@@ -1767,6 +1943,7 @@ ch_front_power_up(void)
 	}
 	cc.base = ch.cci1;
 	cc.m = 0;
+	cc.fast = !(ch_slow & (1u << ch_cam));
 	ch_gpio(ch.north, PIN_RESET_F, 0, 0, true, false);
 	ch_gpio(ch.north, PIN_SDA_F, 3, 1, false, false);
 	ch_gpio(ch.north, PIN_SCL_F, 3, 1, false, false);
@@ -1806,15 +1983,143 @@ ch_front_power_up(void)
 	return e == 0 ? (int)v : -e;
 }
 
+#define LENS_FW_MAX     16384u
+
+static struct {
+	bool powered, ok;
+	bool kept;                      /* left on with its program while another back sensor has the frames (cs_stop_for) */
+	uint32_t focus;                 /* 0..1023 as last set */
+	unsigned motor;                 /* the focus motor's bus address; 0: none has answered */
+	bool ak, wide_ak;               /* it is an AK7374, not an LC898217XC; the main camera's was */
+	unsigned fw_len;
+	uint8_t fw[LENS_FW_MAX];
+} cl;
+
+/*
+ * The ultra-wide (IMX481) and the telephoto (S5K3M5): Android's steps for both are VANA (bob behind a switch), VDIG 1.056 V (its own
+ * rail), VIO, MCLK, RESET. The focus motor's switch (VAF) comes on with them. The ultra-wide's motor is an AK7374; the telephoto's an
+ * LC898217XC or an AK7374 behind a second stabilizer, which gets its rails (the motor's too) but no program: its lens stays where its
+ * springs hold it.
+ */
+static void
+ch_aux_off(void)
+{
+	const uint32_t off[1] = { 4 }, zero[1] = { 0 };
+	if (ch_cam == CAM_ULTRA) {
+		ch_gpio(ch.east, PIN_RESET_U, 0, 0, true, false);
+		ch_wait(1);
+		ch_gpio(ch.north, PIN_MCLK_U, 1, 0, false, false);
+		ch_branch_off(ch.camcc, CC_MCLK3);
+		(void)pop_out(PG_SID_PM8150L, PMG_VAF_U, false, 0x05, 0x01);
+		(void)pop_out(PG_SID_PM8150L, PMG_VANA_U, false, 0x05, 0x01);
+		(void)sweet_rpmh_write("ldof4", 1, off, zero);
+	} else {
+		ch_gpio(ch.east, PIN_RESET_T, 0, 0, true, false);
+		ch_wait(1);
+		ch_gpio(ch.north, PIN_MCLK_T, 1, 0, false, false);
+		ch_branch_off(ch.camcc, CC_MCLK0);
+		ch_gpio(ch.north, PIN_VAF_T, 0, 0, true, false);
+		ch_gpio(ch.south, PIN_VANA_T, 0, 0, true, false);
+		(void)sweet_rpmh_write("ldof2", 1, off, zero);
+		if (!cl.kept) {                 /* (the main camera's lens is on the same two) */
+			(void)sweet_rpmh_write("ldof5", 1, off, zero);
+			(void)sweet_rpmh_write("ldof6", 1, off, zero);
+		}
+	}
+	cl.motor = 0;
+	printf("SWEET CAMHW: %s sensor off\n", ch_cam == CAM_ULTRA ? "ultra-wide" : "telephoto");
+}
+
+/* ch_cam's sensor up, its ID read: 0 if it is the right one (left powered) */
+static int
+ch_aux_power_up(unsigned *id_read)
+{
+	const bool ultra = ch_cam == CAM_ULTRA;
+	*id_read = 0;
+	if (!ch_map()) {
+		return ENOMEM;
+	}
+	cc.base = ultra ? ch.cci1 : ch.cci;
+	cc.m = ultra ? 1 : 0;
+	cc.fast = !(ch_slow & (1u << ch_cam));
+	ch_gpio(ch.east, ultra ? PIN_RESET_U : PIN_RESET_T, 0, 0, true, false);
+	ch_gpio(ch.north, ultra ? PIN_SDA_U : PIN_SDA_T, 3, 1, false, false);
+	ch_gpio(ch.north, ultra ? PIN_SCL_U : PIN_SCL_T, 3, 1, false, false);
+	if (!ch_clocks_on()) {
+		return EIO;
+	}
+	if (ultra) {
+		(void)ch_rcg_xo(CC_CCI1_RCG, "cci_1");
+		if (!ch_branch(ch.camcc, CC_CCI1, "cci_1")) {
+			return EIO;
+		}
+	}
+	if (!ch_cci_init() || ch_bob(3300) != 0 || sweet_spmi_init() != 0) {
+		return EIO;
+	}
+	if (ultra) {
+		int a = pop_out(PG_SID_PM8150L, PMG_VANA_U, true, 0x05, 0x01), f = pop_out(PG_SID_PM8150L, PMG_VAF_U, true, 0x05, 0x01);
+		if (a != 0 || f != 0) {
+			printf("SWEET CAMHW: ultra-wide: its switches NOT set (PM8150L GPIO 2 -> %d, 4 -> %d)\n", a, f);
+		}
+		if (a != 0) {
+			return EIO;
+		}
+	} else {
+		ch_gpio(ch.south, PIN_VANA_T, 0, 0, true, true);
+		(void)ch_ldo("ldof6", 2856);
+		(void)ch_ldo("ldof5", 2800);
+		ch_gpio(ch.north, PIN_VAF_T, 0, 0, true, true);
+	}
+	ch_wait(2);
+	if (ch_ldo(ultra ? "ldof4" : "ldof2", 1056) != 0) {
+		return EIO;
+	}
+	ch_wait(2);
+	if (ch_ldo("ldoc1", 1800) != 0) {
+		return EIO;
+	}
+	ch_wait(5);
+	(void)ch_rcg_xo(ultra ? CC_MCLK3_RCG : CC_MCLK0_RCG, "mclk");
+	(void)ch_branch(ch.camcc, ultra ? CC_MCLK3 : CC_MCLK0, "mclk");
+	ch_gpio(ch.north, ultra ? PIN_MCLK_U : PIN_MCLK_T, 0, 1, false, false);        /* cam_mclk */
+	ch_wait(3);
+	ch_gpio(ch.east, ultra ? PIN_RESET_U : PIN_RESET_T, 0, 0, true, true);
+	ch_wait(20);
+
+	const unsigned sid = ultra ? IMX481_SID : S5K3M5_SID, want = ultra ? IMX481_ID : S5K3M5_ID;
+	uint8_t id[2] = { 0, 0 };
+	int e = ch_cci_read(sid, ultra ? IMX586_ID_REG : 0, 2, id);
+	*id_read = ((unsigned)id[0] << 8) | id[1];
+	printf("SWEET CAMHW: %s chip ID %#06x -> %d %s, at %u kHz\n", ultra ? "IMX481" : "S5K3M5", *id_read, e,
+	    e == 0 && *id_read == want ? "(right)" : "(NOT the one)", cc.fast ? 400 : 100);
+	return e ? e : *id_read == want ? 0 : ENODEV;
+}
+
+static void ch_lens_motor(void);
+
 static int
 ch_probe(int mode)
 {
 	if (mode == 5) {                /* the front sensor's ID only (it reads with the camera down) */
-		ch_front = true;
+		ch_cam = CAM_FRONT;
 		int v = ch_front_power_up();
 		ch_front_off();
-		ch_front = false;
+		ch_cam = CAM_WIDE;
 		return v;
+	}
+	if (mode == 6 || mode == 7) {   /* the ultra-wide's, the telephoto's, and its focus motor */
+		unsigned id = 0;
+		ch_cam = mode == 6 ? CAM_ULTRA : CAM_TELE;
+		int e = ch_aux_power_up(&id);
+		if (e == 0) {
+			ch_lens_motor();
+		}
+		if (ch.south) {
+			ch_aux_off();
+		}
+		ch_cam = CAM_WIDE;
+		return e == 0 || e == ENODEV ? (int)id : -e;
 	}
 	int v = ch_power_up();
 	if (mode >= 2 && v == IMX586_ID) {
@@ -1835,21 +2140,24 @@ ch_probe(int mode)
  * VAF bob + TLMM 25 CAM_VAF_0). Its program is RAM, downloaded at every power-up as OnePlus's GPL cam_ois_core.c
  * does (DownloadToEP3; the program from tools/lc898124-fw.py, handed in by ISP.mediacapture as
  * HAKIOS_CAMERA_LENS_FIRMWARE); then the writes Android's trace shows (gyro/accel coefficients, 0x8970, 0xf111,
- * 0xf000, servo on 0xf010 = 3, OIS on 0xf012 = 1, still mode 0xf013 = 1). Focus: CMD_AF_POSITION 0xf01a = position
- * | 0x10000 (HighLevelCmd.c SetTregAf), position = af_offset + focus * af_span / 1024 (sysctls, default 0 and 1024:
- * the 10-bit uni-directional range).
+ * 0xf000, servo on 0xf010 = 3, OIS on 0xf012 = 1, still mode 0xf013 = 1). That is the stabilizer only.
+ *
+ * Focus is another chip's (2026-12-25; before, positions went to the stabilizer's CMD_AF_POSITION, which moves nothing here): the
+ * sensor modules' actuator, by module maker (com.qti.sensormodule.*_imx586: actuatorName), on the same bus:
+ *   LC898217XC (Semco), 7-bit 0x72: the position, 0..1023, as 16 bits (high byte first) to register 0x84. The 7 Pro's Android trace:
+ *     84 is polled, then positions from 97 to 1000 while Camera focuses.
+ *   AK7374 (O-Film; the ultra-wide's by either maker): register 2 = 0 makes it active, then the position, 9 bits at the top of the 16 of register 0.
+ * Which one it is, is asked at every power-up. focus 0..1023 is the LC898217XC's scale; the AK7374 gets half of it.
  */
 #define LENS_SID        0x3eu
+/* the motors' bus addresses, by camera, from the modules' files (com.qti.sensormodule.*: actuatorDriver); 0: none of that make */
+static const struct { unsigned lc, ak; } lens_sids[5] = {
+	[CAM_WIDE]  = { 0x72, 0x2d },
+	[CAM_ULTRA] = { 0, 0x0c },
+	[CAM_TELE]  = { 0x74, 0x74 },   /* the same for either: the maker's, who made the main camera beside it (cl.wide_ak) */
+};
 #define PIN_VAF         25u             /* east tile */
-#define LENS_FW_MAX     16384u
 
-static struct {
-	bool powered, ok;
-	uint32_t focus;                 /* 0..1023 as last set */
-	uint32_t offset, span;
-	unsigned fw_len;
-	uint8_t fw[LENS_FW_MAX];
-} cl = { .span = 1024 };
 
 static int
 ch_lens_rd(uint32_t addr, uint32_t *v)
@@ -1885,6 +2193,69 @@ ch_lens_idle(unsigned ms)
 	return false;
 }
 
+/* ch.lock held: the position, 0..1023 */
+static int
+ch_lens_focus(uint32_t focus)
+{
+	focus = focus > 1023u ? 1023u : focus;
+	uint8_t b[3];
+	if (cl.motor && !cl.ak) {
+		b[0] = 0x84;
+		b[1] = (uint8_t)(focus >> 8);
+		b[2] = (uint8_t)focus;
+	} else if (cl.motor) {
+		uint32_t v = (focus >> 1) << 7;
+		b[0] = 0;
+		b[1] = (uint8_t)(v >> 8);
+		b[2] = (uint8_t)v;
+	} else {
+		return ENODEV;
+	}
+	int e = ch_cci_burst(cl.motor, b, 3);
+	if (e == 0) {
+		cl.focus = focus;
+	}
+	return e;
+}
+
+/* ch.lock held, just powered: which focus motor answers, and the lens to where a search may begin */
+static void
+ch_lens_motor(void)
+{
+	static const uint8_t active[2] = { 0x02, 0x00 };
+	uint8_t lc = 0, ak = 0;
+	int el, ea = -1, e = -1;
+
+	const unsigned lsid = lens_sids[ch_cam].lc, asid = lens_sids[ch_cam].ak;
+	const bool only_ak = lsid == asid && cl.wide_ak;
+
+	cl.motor = 0;
+	cl.ak = false;
+	ch_cci_quiet = true;
+	el = lsid && !only_ak ? ch_cci_read8(lsid, 0x84, &lc) : -1;
+	if (el != 0) {
+		ch_wait(2);
+		ea = asid && (lsid != asid || only_ak) ? ch_cci_read8(asid, 0x02, &ak) : -1;
+		ch_wait(2);
+	}
+	ch_cci_quiet = false;
+	if (el == 0) {
+		cl.motor = lsid;
+	} else if (ea == 0 && ch_cci_burst(asid, active, 2) == 0) {
+		cl.motor = asid;
+		cl.ak = true;
+		ch_wait(5);
+	}
+	if (ch_cam == CAM_WIDE && cl.motor) {
+		cl.wide_ak = cl.ak;
+	}
+	if (cl.motor) {
+		e = ch_lens_focus(300);
+	}
+	printf("SWEET CAMHW: focus motor: %s (LC898217XC %#x -> %d reads %#x, AK7374 %#x -> %d reads %#x); to 300 -> %d\n",
+	    !cl.motor ? "NONE answers" : cl.ak ? "AK7374" : "LC898217XC", lsid, el, lc, asid, ea, ak, e);
+}
+
 /* ch.lock held: power and check it answers (ROM code version, CMD_ROMVER 0xf00f) */
 static void
 ch_lens_power(bool on)
@@ -1893,12 +2264,26 @@ ch_lens_power(bool on)
 		(void)ch_ldo("ldof6", 2856);    /* vdig */
 		(void)ch_ldo("ldof5", 2800);    /* vaf */
 		ch_gpio(ch.east, PIN_VAF, 0, 0, true, true);
+		if (cl.kept) {
+			/* 2026-12-26: on since the zoom went to another sensor: a value of its start still there, and the program is, too */
+			uint32_t coef = 0;
+			int ke = ch_lens_rd(0x86a8, &coef);
+			cl.kept = false;
+			cl.powered = cl.ok = ke == 0 && coef == 0x7fffffffu;
+			printf("SWEET CAMHW: lens controller %s (%#x -> %d)\n", cl.ok ? "still running" : "lost its program: loaded again",
+			    coef, ke);
+			if (cl.ok) {
+				ch_lens_motor();
+				return;
+			}
+		}
 		ch_wait(20);
 		uint32_t rom = 0;
 		int e = ch_lens_rd(0xf00f, &rom);
 		cl.powered = e == 0;
 		printf("SWEET CAMHW: lens controller (LC898124EP3, 0x3e): ROM version %#x -> %d%s\n", rom, e,
 		    e ? " (NOT answering)" : "");
+		ch_lens_motor();
 	} else {
 		if (cl.ok) {
 			(void)ch_lens_wr(0xf012, 0);    /* OIS off */
@@ -1909,25 +2294,9 @@ ch_lens_power(bool on)
 		const uint32_t off[1] = { 4 }, zero[1] = { 0 };
 		(void)sweet_rpmh_write("ldof5", 1, off, zero);
 		(void)sweet_rpmh_write("ldof6", 1, off, zero);
-		cl.powered = cl.ok = false;
+		cl.powered = cl.ok = cl.kept = false;
+		cl.motor = 0;
 	}
-}
-
-/* ch.lock held: the position, 0..1023 */
-static int
-ch_lens_focus(uint32_t focus)
-{
-	if (!cl.ok) {
-		return ENODEV;
-	}
-	focus = focus > 1023u ? 1023u : focus;
-	uint32_t pos = cl.offset + focus * cl.span / 1024u;
-	pos = pos > 0x7ffu ? 0x7ffu : pos;
-	int e = ch_lens_wr(0xf01a, pos | 0x10000u);       /* bit 16: FST mode */
-	if (e == 0) {
-		cl.focus = focus;
-	}
-	return e;
 }
 
 /* ch.lock held: DownloadToEP3 + Android's start (cam_ois_fw_download and the trace) from cl.fw */
@@ -2028,13 +2397,51 @@ ch_lens_start(void)
 	(void)ch_lens_wr(0xf013, 1);
 	(void)ch_lens_idle(100);
 	cl.ok = e == 0;
-	if (cl.ok) {
-		(void)ch_lens_focus(300);
-	}
-	uint32_t af = 0;
-	(void)ch_lens_rd(0xf01a, &af);
-	printf("SWEET CAMHW: lens: servo and OIS on -> %d; focus %u (0xf01a reads %#x)\n", e, cl.focus, af);
+	printf("SWEET CAMHW: lens: servo and OIS on -> %d\n", e);
 	return cl.ok ? 0 : EIO;
+}
+
+/* ch.lock held: 16 looks over some 40 ms at the gyro (0x310, 0x314) and at where the lens is (hall, 0x268, 0x26c), least and most */
+static void
+ch_lens_report(const char *when)
+{
+	static const uint16_t at[4] = { 0x0310, 0x0314, 0x0268, 0x026c };
+	int32_t lo[4] = { INT32_MAX, INT32_MAX, INT32_MAX, INT32_MAX }, hi[4] = { INT32_MIN, INT32_MIN, INT32_MIN, INT32_MIN };
+	uint32_t v = 0, gyro = 0, gain[2] = { 0, 0 }, on = 0;
+	unsigned bad = 0;
+	for (unsigned n = 0; n < 16; ++n) {
+		for (unsigned i = 0; i < 4; ++i) {
+			if (ch_lens_rd(at[i], &v)) {
+				bad++;
+				continue;
+			}
+			int32_t w = (int32_t)v >> 16;
+			lo[i] = w < lo[i] ? w : lo[i];
+			hi[i] = w > hi[i] ? w : hi[i];
+		}
+		ch_wait(2);
+	}
+	(void)ch_lens_rd(0xf112, &gyro);
+	(void)ch_lens_rd(0x82b8, &gain[0]);
+	(void)ch_lens_rd(0x8318, &gain[1]);
+	(void)ch_lens_rd(0xf012, &on);
+	printf("SWEET CAMHW: stabilizer %s (0xf012 reads %u): gyro id %#x (Android's 0x6a), x %d..%d y %d..%d; lens x %d..%d y %d..%d; "
+	    "gains %#x %#x; %u reads failed\n", when, on, gyro, lo[0], hi[0], lo[1], hi[1], lo[2], hi[2], lo[3], hi[3], gain[0], gain[1], bad);
+}
+
+/* ch.lock held */
+static int
+ch_lens_ois(bool on, bool report)
+{
+	if (!cl.ok) {
+		return ENODEV;
+	}
+	int e = ch_lens_wr(0xf012, on ? 1u : 0u);
+	(void)ch_lens_idle(50);
+	if (report) {
+		ch_lens_report(on ? "on" : "off");
+	}
+	return e;
 }
 
 /* ---------------------------------------------------------------- /dev/hakios-camera: the frames, for ISP.mediacapture
@@ -2046,23 +2453,26 @@ ch_lens_start(void)
  * to WM0 for the frame after; at each WM0 buffer done the oldest latched buffer is the newest frame. A read waits
  * (at most a second) for a frame newer than the last read and copies the header and the RAW10 lines (pitch 5008). A
  * write takes HAKIOS_CAMERA_EXPOSURE (lines, gain with 256 for 1x, frame lines), written to the sensor under group
- * hold; HAKIOS_CAMERA_SENSOR other than 1 (the wide) is ENODEV (ISP.mediacapture then makes up that camera's frames);
- * KEEP and FOCUS are taken and ignored (no lens motor yet).
+ * hold; HAKIOS_CAMERA_SENSOR: 1 the wide, 2 the front, 3 the ultra-wide, 4 the telephoto (others ENODEV);
+ * KEEP is taken and ignored.
  */
 #define CS_BLACK       64u
 #define CS_GAIN_UNITY  256u
 #define CS_GAIN_MAX    (CS_GAIN_UNITY * 16u)  /* analog gain code 960 */
 #define CS_MARGIN      48u
 
-/* the two cameras' modes: the frames as the WM writes them (lines padded to 16 bytes), the shortest frame (30 a
+/* the cameras' modes: the frames as the WM writes them (lines padded to 16 bytes), the shortest frame (30 a
  * second), a line's time until measured (1/30 s over it), and Android's last exposure as the start */
 static const struct cs_mode {
 	uint32_t sensor, sid, width, height, pitch, fl_min, line_ns, lines, gain, fl;
 	const char *name;
-} cs_modes[3] = {
+} cs_modes[5] = {
 	[1] = { 1, IMX586_SID, 4000, 3000, 5008, 3695, 9021, 6672, CS_GAIN_MAX, 6720, "rear IMX586" },
 	[2] = { 2, IMX471_SID, 2328, 1748, 2912, 2685, 12415, 4040, CS_GAIN_UNITY * 1024u / (1024u - 0x391u), 4058,
 	        "front IMX471" },
+	/* their files' 30 a second modes; no recording of Android's exposure: the usual start */
+	[3] = { 3, IMX481_SID, 4656, 3496, 5824, 3566, 9304, 3518, CS_GAIN_UNITY * 2u, 3566, "ultra-wide IMX481" },
+	[4] = { 4, S5K3M5_SID, 4208, 3120, 5264, 3303, 10060, 3255, CS_GAIN_UNITY * 2u, 3303, "telephoto S5K3M5" },
 };
 #define CS_FL_MIN      (cs.md->fl_min)
 #define CS_FL_MAX      (cs.md->fl_min * 4u)
@@ -2075,11 +2485,13 @@ static struct {
 	int pending;                    /* given to the WM, waiting for the next SOF */
 	int ready, reading;
 	uint64_t seq, ready_seq, read_seq, ready_time, last_done;
-	uint32_t lines, gain, frame_lines, line_ns, bayer, bayer_front;
+	uint32_t lines, gain, frame_lines, line_ns, bayer, bayer_front, bayer_ultra, bayer_tele;
 	unsigned frames, drops, opens;
-	uint32_t want;                  /* the camera the next start is for (HAKIOS_CAMERA_SENSOR): 1 rear, 2 front */
+	bool pd;                        /* the focus pixels come with the frames */
+	unsigned pds;
+	uint32_t want;                  /* the camera the next start is for (HAKIOS_CAMERA_SENSOR) */
 	const struct cs_mode *md;       /* the one streaming */
-} cs = { .bayer = 3, .bayer_front = 0, .want = 1, .md = &cs_modes[1] };  /* rear BGGR: blue Gatorade came out orange with RGGB */
+} cs = { .bayer = 3, .bayer_front = 0, .bayer_ultra = 3, .bayer_tele = 2, .want = 1, .md = &cs_modes[1] };  /* rear BGGR: blue Gatorade came out orange with RGGB */
 
 /* IMX586 analog gain: 1024 / (1024 - code), code 0..960 */
 static uint32_t
@@ -2104,6 +2516,22 @@ cs_exposure(uint32_t lines, uint32_t gain, uint32_t fl)
 	}
 	fl = fl < CS_FL_MIN ? CS_FL_MIN : fl > CS_FL_MAX ? CS_FL_MAX : fl;
 	lines = lines > fl - CS_MARGIN ? fl - CS_MARGIN : lines;
+	if (cs.md->sensor == CAM_TELE) {        /* 16-bit registers, the gain 32 for 1x */
+		uint32_t code = gain / 8u < 32u ? 32u : gain / 8u > 512u ? 512u : gain / 8u;
+		const uint16_t w[5][3] = {
+			{ 0x0104, 1, 1 }, { 0x0340, (uint16_t)fl, 2 }, { 0x0202, (uint16_t)lines, 2 }, { 0x0204, (uint16_t)code, 2 },
+			{ 0x0104, 0, 1 },
+		};
+		int e = ch_cci_write16(cs.md->sid, w, 5);
+		if (e == 0) {
+			lck_mtx_lock(cs.mtx);
+			cs.lines = lines;
+			cs.gain = code * 8u;
+			cs.frame_lines = fl;
+			lck_mtx_unlock(cs.mtx);
+		}
+		return e;
+	}
 	uint32_t code = cs_gain_code(gain);
 	uint16_t w[8][2] = {
 		{ 0x0104, 1 },
@@ -2149,7 +2577,10 @@ cs_give(void)
 	int b = cs_free();
 	if (b >= 0) {
 		ch_wr(ch.ife, WM0_IMAGE_ADDR, FRAME_IOVA + (uint32_t)b * FRAME_ALLOC);
-		ch_wr(ch.ife, IFE_REG_UPDATE, 0x2);
+		if (cs.pd) {
+			ch_wr(ch.ife, WM1(WM0_IMAGE_ADDR), PD_IOVA + (uint32_t)b * PD_ALLOC);
+		}
+		ch_wr(ch.ife, IFE_REG_UPDATE, cs.pd ? 0x6 : 0x2);
 		cs.pending = b;
 	}
 }
@@ -2184,6 +2615,7 @@ cs_poll(void *arg, wait_result_t result)
 		uint32_t fsr = chs.cb >= 0 ? ch_rd(ch_cbp(chs.cb), 0x58) & ~0x600u : 0;
 		uint64_t now = mach_absolute_time();
 		lck_mtx_lock(cs.mtx);
+		cs.pds += (b1 >> 1) & 1u;
 		if ((b1 & 1u) && cs.queued) {   /* WM0 buffer done: the oldest latched buffer is the newest frame */
 			int b = cs.queue[0];
 			cs.queue[0] = cs.queue[1];
@@ -2227,8 +2659,8 @@ cs_poll(void *arg, wait_result_t result)
 		absolutetime_to_nanoseconds(now - log_at, &ns);
 		if (ns >= 10ull * NSEC_PER_SEC) {
 			printf("SWEET CAMHW: streaming: %u frames (%u done, %u reg updates in 10 s), %u dropped; line %u ns, "
-			    "frame %u lines, exposure %u lines, gain %u/256; IFE errors %#x, bus %#x/%#x\n", cs.frames, dones, regs,
-			    cs.drops, cs.line_ns, cs.frame_lines, cs.lines, cs.gain, errs1, bus0, errs2);
+			    "frame %u lines, exposure %u lines, gain %u/256; focus pixels %u; IFE errors %#x, bus %#x/%#x\n", cs.frames, dones, regs,
+			    cs.drops, cs.line_ns, cs.frame_lines, cs.lines, cs.gain, cs.pds, errs1, bus0, errs2);
 			log_at = now;
 			errs1 = errs2 = bus0 = 0;
 			regs = dones = 0;
@@ -2240,11 +2672,29 @@ cs_poll(void *arg, wait_result_t result)
 	lck_mtx_unlock(cs.mtx);
 }
 
-/* ch.lock held */
+/* ch.lock held: the main camera's lens off, left on for a camera that has not come back: its bus may be another's, no goodbye */
 static void
-cs_stop(void)
+cs_lens_let_go(void)
 {
+	if (cl.kept) {
+		cl.ok = false;
+		ch_lens_power(false);
+	}
+}
+
+/*
+ * ch.lock held. next: the camera whose frames come now, 0 none. From the main camera to the ultra-wide or the telephoto its lens
+ * controller stays on: loading its program is 0.3 s of the 0.7 the way back takes (2026-12-26, the zoom goes to and fro).
+ */
+static void
+cs_stop_for(uint32_t next)
+{
+	const bool keep = next == CAM_ULTRA || next == CAM_TELE;
+
 	if (!cs.on) {
+		if (!keep && next != CAM_WIDE) {
+			cs_lens_let_go();
+		}
 		return;
 	}
 	lck_mtx_lock(cs.mtx);
@@ -2259,30 +2709,63 @@ cs_stop(void)
 	static const uint16_t stop[1][2] = { { 0x0100, 0x00 } };
 	(void)ch_cci_write(cs.md->sid, stop, 1);
 	ch_wr(ch.ife, WM0_CFG, 0);
-	ch_wr(ch.ife, IFE_REG_UPDATE, 0x2);
+	if (cs.pd) {
+		ch_wr(ch.ife, WM1(WM0_CFG), 0);
+		ch_wr(ch.csid, CSID_RDI1(CSID_RDI0_CTRL), 2);
+		ch_wr(ch.csid, CSID_RDI1(CSID_RDI0_CFG0), ch_rd(ch.csid, CSID_RDI1(CSID_RDI0_CFG0)) & ~(1u << 31));
+	}
+	ch_wr(ch.ife, IFE_REG_UPDATE, cs.pd ? 0x6 : 0x2);
 	ch_wr(ch.csid, CSID_RDI0_CTRL, 2);
 	ch_wr(ch.csid, CSID_RDI0_CFG0, ch_rd(ch.csid, CSID_RDI0_CFG0) & ~(1u << 31));
 	ch_wait(40);
-	if (cs.md->sensor == 2) {
+	if (cs.md->sensor >= CAM_ULTRA) {
+		ch_aux_off();
+		if (!keep && next != CAM_WIDE) {
+			cs_lens_let_go();
+		}
+	} else if (cs.md->sensor == 2) {
 		ch_front_off();
 		if (pop_pos == 1) {
 			(void)pop_command(2);   /* the camera back down */
 		}
 	} else {
-		ch_lens_power(false);
+		cl.kept = keep && cl.ok;
+		if (cl.kept) {
+			cl.motor = 0;
+		} else {
+			ch_lens_power(false);
+		}
 		ch_sensor_off();
 	}
-	ch_front = false;
+	ch_cam = CAM_WIDE;
 	printf("SWEET CAMHW: /dev/hakios-camera: the %s stopped: %u frames, %u dropped\n", cs.md->name, cs.frames, cs.drops);
 }
 
 /* ch.lock held */
-static int
-cs_start(uint32_t which)
+static void
+cs_stop(void)
 {
-	const struct cs_mode *md = &cs_modes[which == 2 ? 2 : 1];
-	ch_front = md->sensor == 2;
-	if (ch_front) {
+	cs_stop_for(0);
+}
+
+/* ch.lock held */
+static int
+cs_start_at(uint32_t which)
+{
+	const struct cs_mode *md = &cs_modes[which >= 1 && which <= 4 ? which : 1];
+	uint64_t began = mach_absolute_time(), ns;
+	ch_cam = md->sensor;
+	if (md->sensor >= CAM_ULTRA) {
+		unsigned id;
+		if (ch_aux_power_up(&id) != 0 || !ch_rx_setup() || !ch_capture_prepare()) {
+			if (ch.south) {
+				ch_aux_off();
+			}
+			ch_cam = CAM_WIDE;
+			return EIO;
+		}
+		ch_lens_motor();
+	} else if (md->sensor == CAM_FRONT) {
 		if (pop_pos == 0) {
 			int pe = pop_command(1);        /* the camera up first */
 			printf("SWEET CAMHW: front camera up -> %d\n", pe);
@@ -2293,7 +2776,7 @@ cs_start(uint32_t which)
 			if (pop_pos == 1) {
 				(void)pop_command(2);
 			}
-			ch_front = false;
+			ch_cam = CAM_WIDE;
 			return EIO;
 		}
 	} else {
@@ -2319,7 +2802,8 @@ cs_start(uint32_t which)
 	cs.pending = cs.ready = cs.reading = -1;
 	cs.seq = cs.ready_seq = cs.read_seq = cs.last_done = 0;
 	cs.fault = cs.stop = false;
-	cs.frames = cs.drops = 0;
+	cs.frames = cs.drops = cs.pds = 0;
+	cs.pd = md->sensor == CAM_WIDE && ch.pd;
 	cs.lines = md->lines;
 	cs.gain = md->gain;
 	cs.frame_lines = md->fl;
@@ -2331,6 +2815,10 @@ cs_start(uint32_t which)
 	ch_wr(f, BUS_IRQ_CLR1, 0xffffffffu);
 	ch_wr(f, BUS_IRQ_CLR2, 0xffffffffu);
 	ch_wr(f, BUS_IRQ_GLOBAL_CLR, 1);
+	if (cs.pd) {
+		ch_pd_on();
+		ch_wr(f, WM1(WM0_CFG), 3);
+	}
 	ch_wr(f, WM0_CFG, 3);           /* enable, frame based; buffer 0 latched at the first SOF */
 	cs_give();
 	cs.polling = true;
@@ -2353,9 +2841,23 @@ cs_start(uint32_t which)
 		cs_stop();
 		return EIO;
 	}
-	printf("SWEET CAMHW: /dev/hakios-camera streaming the %s (%ux%u RAW10, %u buffers)\n", md->name, md->width,
-	    md->height, NBUF);
+	absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	printf("SWEET CAMHW: /dev/hakios-camera streaming the %s (%ux%u RAW10, %u buffers), started in %u ms\n", md->name, md->width,
+	    md->height, NBUF, (unsigned)(ns / 1000000u));
 	return 0;
+}
+
+/* ch.lock held: at 400 kHz, and if the sensor does not take that, at 100 from then on */
+static int
+cs_start(uint32_t which)
+{
+	int e = cs_start_at(which);
+	if (e == EIO && !(ch_slow & (1u << which))) {
+		ch_slow |= 1u << which;
+		printf("SWEET CAMHW: camera %u did not start: again, with the bus at 100 kHz\n", which);
+		e = cs_start_at(which);
+	}
+	return e;
 }
 
 /* cs.mtx held */
@@ -2369,7 +2871,7 @@ cs_header(struct hakios_camera_frame *h, const struct cs_mode *md)
 	h->height = md->height;
 	h->stride = md->pitch;
 	h->format = 1;
-	h->bayer = md->sensor == 2 ? cs.bayer_front : cs.bayer;
+	h->bayer = md->sensor == 2 ? cs.bayer_front : md->sensor == 3 ? cs.bayer_ultra : md->sensor == 4 ? cs.bayer_tele : cs.bayer;
 	h->black = CS_BLACK;
 	h->sequence = cs.ready_seq;
 	h->time = cs.ready_time;
@@ -2383,7 +2885,11 @@ cs_header(struct hakios_camera_frame *h, const struct cs_mode *md)
 	h->frame_lines_max = md->fl_min * 4u;
 	h->margin = CS_MARGIN;
 	h->sensor = md->sensor;
-	h->focus = md->sensor == 1 && cl.ok ? cl.focus : HAKIOS_CAMERA_NO_FOCUS;
+	if (md == cs.md && cs.on && cs.pd) {
+		h->pd_stride = PD_PITCH;
+		h->pd_lines = PD_LINES;
+	}
+	h->focus = md == cs.md && cl.motor ? cl.focus : HAKIOS_CAMERA_NO_FOCUS;
 }
 
 static int
@@ -2397,7 +2903,7 @@ cs_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if (!cs.on) {
 		if (want == (user_ssize_t)sizeof(h)) {   /* the size of the frames to come, nothing started */
 			lck_mtx_lock(cs.mtx);
-			cs_header(&h, &cs_modes[cs.want == 2 ? 2 : 1]);
+			cs_header(&h, &cs_modes[cs.want]);
 			lck_mtx_unlock(cs.mtx);
 			return uiomove((caddr_t)&h, (int)sizeof(h), uio);
 		}
@@ -2442,6 +2948,13 @@ cs_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		user_ssize_t n = uio_resid(uio);
 		e = uiomove((caddr_t)ch.buf[b], (int)(n < bytes ? n : bytes), uio);
 	}
+	if (e == 0 && uio_resid(uio) > 0 && h.pd_stride) {      /* room for more: the focus pixels after the frame */
+		user_ssize_t n = uio_resid(uio), all = (user_ssize_t)PD_PITCH * PD_LINES;
+		vm_offset_t pd = ch.pd + (vm_offset_t)b * PD_ALLOC;
+		n = n < all ? n : all;
+		flush_dcache64((addr64_t)pd, (unsigned)n, FALSE);
+		e = uiomove((caddr_t)pd, (int)n, uio);
+	}
 	lck_mtx_lock(cs.mtx);
 	cs.reading = -1;
 	lck_mtx_unlock(cs.mtx);
@@ -2481,19 +2994,24 @@ cs_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_unlock(ch.lock);
 		return e;
 	case HAKIOS_CAMERA_SENSOR:     /* the frames stop; the next read starts that one */
-		if (c.a != 1 && c.a != 2) {
+		if (c.a < 1 || c.a > 4) {
 			return ENODEV;
 		}
 		lck_mtx_lock(ch.lock);
-		if (cs.on && cs.md->sensor != c.a) {
-			cs_stop();
+		if (cs.md->sensor != c.a || !cs.on) {
+			cs_stop_for(c.a);
 		}
 		cs.want = c.a;
 		lck_mtx_unlock(ch.lock);
 		return 0;
 	case HAKIOS_CAMERA_FOCUS:
 		lck_mtx_lock(ch.lock);
-		e = cs.on && cs.md->sensor == 1 ? ch_lens_focus(c.a) : ENODEV;
+		e = cs.on && cl.motor ? ch_lens_focus(c.a) : ENODEV;
+		lck_mtx_unlock(ch.lock);
+		return e;
+	case HAKIOS_CAMERA_OIS:
+		lck_mtx_lock(ch.lock);
+		e = cs.on && cs.md->sensor == 1 ? ch_lens_ois(c.a != 0, c.b != 0) : ENODEV;
 		lck_mtx_unlock(ch.lock);
 		return e;
 	default:
@@ -2563,7 +3081,7 @@ sysctl_sweet_camhw SYSCTL_HANDLER_ARGS
 	if (err || !req->newptr) {
 		return err;
 	}
-	if (value < 1 || (value > 3 && value != 5) || !ch.lock) {
+	if (value < 1 || value == 4 || value > 7 || !ch.lock) {
 		return EINVAL;
 	}
 	lck_mtx_lock(ch.lock);
@@ -2576,13 +3094,13 @@ sysctl_sweet_camhw SYSCTL_HANDLER_ARGS
 	return 0;
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_camhw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_camhw, "I", "IMX586 bring-up: 1 reads the chip ID, 2 also streams into CSID 1, 3 also captures one frame");
+    sysctl_sweet_camhw, "I", "IMX586 bring-up: 1 reads the chip ID, 2 also streams into CSID 1, 3 also captures one frame; the chip IDs of 5 the front, 6 the ultra-wide, 7 the telephoto");
 
 static int
 sysctl_sweet_camhw_focus SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int value = cl.ok ? (int)cl.focus : -1;
+	int value = cl.motor ? (int)cl.focus : -1;
 	int err = sysctl_handle_int(oidp, &value, 0, req);
 	if (err || !req->newptr) {
 		return err;
@@ -2597,10 +3115,6 @@ sysctl_sweet_camhw_focus SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_camhw_focus, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_camhw_focus, "I", "the rear main camera's lens, 0 (far) to 1023, while it streams (-1: no lens)");
-SYSCTL_UINT(_kern, OID_AUTO, sweet_camhw_af_offset, CTLFLAG_RW | CTLFLAG_LOCKED, &cl.offset, 0,
-    "lens position for focus 0 (LC898124 CMD_AF_POSITION)");
-SYSCTL_UINT(_kern, OID_AUTO, sweet_camhw_af_span, CTLFLAG_RW | CTLFLAG_LOCKED, &cl.span, 0,
-    "lens positions over focus 0..1023 (1024: 0..0x3ff)");
 static int
 sysctl_sweet_popup SYSCTL_HANDLER_ARGS
 {
@@ -2623,6 +3137,8 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_popup, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
 
 SYSCTL_UINT(_kern, OID_AUTO, sweet_camhw_bayer_front, CTLFLAG_RW | CTLFLAG_LOCKED, &cs.bayer_front, 0,
     "the Bayer order of the front camera's frames (0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR)");
+SYSCTL_UINT(_kern, OID_AUTO, sweet_camhw_bayer_ultra, CTLFLAG_RW | CTLFLAG_LOCKED, &cs.bayer_ultra, 0, "the ultra-wide camera's");
+SYSCTL_UINT(_kern, OID_AUTO, sweet_camhw_bayer_tele, CTLFLAG_RW | CTLFLAG_LOCKED, &cs.bayer_tele, 0, "the telephoto camera's");
 SYSCTL_UINT(_kern, OID_AUTO, sweet_camhw_bayer, CTLFLAG_RW | CTLFLAG_LOCKED, &cs.bayer, 0,
     "the Bayer order /dev/hakios-camera reports: 0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR (boot-arg sweetcambayer; default 3)");
 

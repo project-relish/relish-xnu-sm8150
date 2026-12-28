@@ -657,6 +657,21 @@ hap_ensure(const char *who)
 #define HI_SLOTS                (HI_WINDOW_MS / HI_SLOT_MS + 1)
 #define HI_GAIN_TOP             0x80    /* Android's strongest (aw8697_haptic_effect_strength) */
 static volatile uint64_t hi_heard_us, hi_quiet_us, hi_onset_us;
+static int hi_idle_chan;
+extern kern_return_t clear_wait(thread_t, wait_result_t);
+
+/* relish84: nothing plays: until iOS starts to (hi_write), looking once a second, instead of every 4 ms */
+static void
+hi_idle_wait(uint64_t heard)
+{
+	uint64_t deadline;
+	clock_interval_to_deadline(1000, NSEC_PER_MSEC, &deadline);
+	(void)assert_wait_deadline((event_t)&hi_idle_chan, THREAD_UNINT, deadline);
+	if (hi_heard_us != heard) {             /* it began just now */
+		(void)clear_wait(current_thread(), THREAD_AWAKENED);
+	}
+	thread_block(THREAD_CONTINUE_NULL);
+}
 static volatile uint32_t hi_peak;
 static uint64_t hi_last_log_us;
 
@@ -689,13 +704,17 @@ hi_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		}
 		uint64_t now = hi_now_us();
 		if (peak > HI_SILENT_BELOW) {
-			if (hi_heard_us == 0 || hi_quiet_us > hi_heard_us || now - hi_heard_us >= HI_ACTIVE_US) {
+			const bool first = hi_heard_us == 0 || hi_quiet_us > hi_heard_us || now - hi_heard_us >= HI_ACTIVE_US;
+			if (first) {
 				hi_onset_us = now;
 				hi_peak = 0;
 			}
 			hi_heard_us = now;
 			if (peak > hi_peak) {
 				hi_peak = peak;
+			}
+			if (first) {
+				thread_wakeup((event_t)&hi_idle_chan);
 			}
 		} else {
 			hi_quiet_us = now;
@@ -747,7 +766,8 @@ hi_thread(__unused void *arg, __unused wait_result_t result)
 	printf("SWEET HAPTIC: /dev/hakios-haptic: the motor plays iOS's Actuator (HakiosAudio.driver)\n");
 	for (;;) {
 		uint64_t now = hi_now_us(), slot = now / (HI_SLOT_MS * 1000), window = 0;
-		bool active = hi_heard_us != 0 && now - hi_heard_us < HI_ACTIVE_US;
+		const uint64_t heard = hi_heard_us;
+		bool active = heard != 0 && (now <= heard || now - heard < HI_ACTIVE_US);
 		uint32_t peak = hi_peak;
 		uint8_t gain = hi_gain(peak);
 		int err = 0;
@@ -885,7 +905,11 @@ hi_thread(__unused void *arg, __unused wait_result_t result)
 			}
 			break;
 		}
-		hap_wait(4);
+		if (state == IDLE && !active && oneshot_at == 0) {
+			hi_idle_wait(heard);
+		} else {
+			hap_wait(4);
+		}
 	}
 }
 

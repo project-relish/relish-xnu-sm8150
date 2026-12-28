@@ -290,6 +290,284 @@ mw_init(void)
 	return 0;
 }
 
+/*
+ * ===== relish93: the display controller's rest (2026-12-27) =====
+ *
+ * With the display off and the panel asleep (sweet_sleep.c) the controller still had all its clocks. Its registers keep what they hold as
+ * long as its power domain (MDSS GDSC), its rail and its bus clock stay on, so what goes off comes back as it was, in the reverse order.
+ * kern.sweet_mdss: 1 its clocks and those of DSI0; 2 the DSI PHY's PLL (needs 1); 4 DISPCC's PLL0 and the MMCX rail down to LOW_SVS (needs
+ * 1). Sequences after Linux: dispcc-sm8150.c, clk-alpha-pll.c (Trion), mdss-dsi-pll-7nm.c. PLL1 feeds the bus clock and stays.
+ * mw_lock guards it: a writeback job (sweet_mdpwb_begin) wakes it first. No display register may be touched while sweet_mdss_resting.
+ */
+#define DISPCC_BASE     0x0af00000ull
+#define GCC_DISP_BASE   0x0010b000ull
+#define DSI0_BASE       0x0ae94000ull
+#define RCG_MDP         0x20c8u
+#define RCG_ROT         0x20e0u
+#define RCG_AHB         0x22bcu
+#define PHY(r)          (0x400u + (r))
+#define DPLL(r)         (0x900u + (r))
+extern int sweet_display_off, sweet_panel_asleep;
+extern int sweet_mmcx_vote(unsigned client, unsigned corner);
+int sweet_mdss_resting;                 /* what is off now */
+int sweet_mdss_want = 7;                /* what may go off; on by default since relish94 (4 rests, 0 failures, back in 20 ms) */
+static int mdp_fast;
+static vm_offset_t md_cc, md_gcc, md_dsi;
+static const uint16_t md_branch[] = { 0x2004, 0x202c, 0x2028, 0x2038, 0x2024, 0x2014, 0x201c, 0x200c };
+#define MD_BRANCHES     (sizeof(md_branch) / sizeof(md_branch[0]))
+static uint32_t md_was[MD_BRANCHES], md_axi[2], md_rcg[3], md_user, md_cfg1, md_rbuf, md_ctrl0, md_mux;
+static int md_asked;                     /* what sweet_mdss_resting was made from: a part may have been left on */
+static uint32_t md_rests, md_fails;
+static uint64_t md_wake_ns, md_since, md_total;
+static char md_note[400];
+
+static void
+md_say(const char *what, uint32_t v)
+{
+	const size_t n = strlen(md_note);
+	snprintf(md_note + n, sizeof(md_note) - n, "; %s %#x", what, v);
+}
+
+static void
+md_cbc(vm_offset_t base, uint32_t off, uint32_t val, const char *name)
+{
+	wr(base, off, val);
+	for (int i = 0; i < 500; i++) {
+		if ((rd(base, off) >> 31) == !(val & 1u)) {
+			return;
+		}
+		delay(1);
+	}
+	if (val & 1u) {
+		md_say(name, rd(base, off));
+		md_fails++;
+	}
+}
+
+/* a clock's root to CFG, its two sources both running */
+static bool
+md_rcg_set(uint32_t rcg, uint32_t cfg)
+{
+	const uint32_t was = rd(md_cc, rcg) & 2u;
+	wr(md_cc, rcg, rd(md_cc, rcg) | 2u);              /* ROOT_EN: or it does not take the change */
+	wr(md_cc, rcg + 4, cfg);
+	wr(md_cc, rcg, rd(md_cc, rcg) | 1u);
+	for (int i = 0; i < 1000 && (rd(md_cc, rcg) & 1u); i++) {
+		delay(1);
+	}
+	const bool ok = !(rd(md_cc, rcg) & 1u);
+	if (!was) {
+		wr(md_cc, rcg, rd(md_cc, rcg) & ~2u);
+	}
+	return ok;
+}
+
+/* mw_lock held */
+static void
+md_wake(void)
+{
+	const int off = sweet_mdss_resting;
+	if (!off) {
+		return;
+	}
+	const uint64_t t = mach_absolute_time();
+	if (off & 4) {
+		(void)sweet_mmcx_vote(1, mdp_fast ? 256 : 192);
+		delay(200);
+		if (!md_rcg_set(RCG_AHB, md_rcg[2])) {
+			md_say("bus clock did not come back", rd(md_cc, RCG_AHB));
+			md_fails++;
+		}
+		wr(md_cc, 0x38, 1);                       /* PLL0: OPMODE run */
+		int i = 0;
+		while (i < 2000 && !(rd(md_cc, 0) >> 31)) {
+			delay(1);
+			i++;
+		}
+		if (i >= 2000) {
+			md_say("PLL0 not locked", rd(md_cc, 0));        /* its clocks stay on XO: registers answer */
+			md_fails++;
+		}
+		wr(md_cc, 0xc, md_user);
+		wr(md_cc, 0, rd(md_cc, 0) | 1u);
+		delay(1);
+		if (i < 2000 && (!md_rcg_set(RCG_MDP, md_rcg[0]) || !md_rcg_set(RCG_ROT, md_rcg[1]))) {
+			md_say("MDP clock did not come back", rd(md_cc, RCG_MDP));
+			md_fails++;
+		}
+	}
+	if (off & 2) {
+		bool lock = false;
+		for (int t2 = 0; t2 < 3 && !lock; t2++) {
+			wr(md_dsi, PHY(0x24), md_ctrl0 | (1u << 5));
+			wr(md_dsi, DPLL(0x28), md_mux);
+			delay(1);
+			wr(md_dsi, PHY(0x3c), 1);
+			for (int i = 0; i < 5000 && !(lock = rd(md_dsi, DPLL(0x1b0)) & 1u); i++) {
+				delay(1);
+			}
+			if (!lock) {
+				wr(md_dsi, PHY(0x3c), 0);
+				delay(50);
+			}
+		}
+		if (!lock) {
+			md_say("DSI PLL not locked", rd(md_dsi, DPLL(0x1b0)));
+			md_fails++;
+		}
+		wr(md_dsi, PHY(0x128), 1);                /* the PHY's digital part anew */
+		wr(md_dsi, PHY(0x128), 0);
+		wr(md_dsi, PHY(0x30), 4);
+		wr(md_dsi, PHY(0x14), md_cfg1 | (1u << 5) | (1u << 4));
+	}
+	if (off & 1) {
+		md_cbc(md_gcc, 0x38, md_axi[0], "HF AXI");
+		md_cbc(md_gcc, 0x3c, md_axi[1], "SF AXI");
+		for (unsigned k = MD_BRANCHES; k-- > 0;) {
+			md_cbc(md_cc, md_branch[k], md_was[k], "clock");
+		}
+	}
+	if (off & 2) {
+		wr(md_dsi, PHY(0x1c), 0);                 /* its resync FIFO, after every change of its clocks */
+		wr(md_dsi, PHY(0x1c), md_rbuf);
+	}
+	sweet_mdss_resting = 0;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	absolutetime_to_nanoseconds(mach_absolute_time() - t, &md_wake_ns);
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(t - md_since, &ns);
+	md_total += ns;
+}
+
+/* mw_lock held */
+static void
+md_sleep(int want)
+{
+	if (!md_cc) {
+		md_cc = ml_io_map(DISPCC_BASE, 0x5000);
+		md_gcc = ml_io_map(GCC_DISP_BASE, 0x1000);
+		md_dsi = ml_io_map(DSI0_BASE, 0x1000);
+	}
+	if (!md_cc || !md_gcc || !md_dsi || md_fails || (rd(md_cc, 0x2040) & 1u)) {     /* DisplayPort runs */
+		return;
+	}
+	if (!(want & 1)) {
+		return;
+	}
+	/* as probed, or that part stays: the PHY's PLL on; MDP and rotator from XO or PLL0, PLL0 not voted for by hardware */
+	if ((want & 2) && (!(rd(md_dsi, PHY(0x3c)) & 1u) || !(rd(md_dsi, DPLL(0x1b0)) & 1u) || !(rd(md_dsi, PHY(0x14)) & (1u << 5)))) {
+		want &= ~2;
+	}
+	md_rcg[0] = rd(md_cc, RCG_MDP + 4);
+	md_rcg[1] = rd(md_cc, RCG_ROT + 4);
+	const uint32_t s0 = (md_rcg[0] >> 8) & 7u, s1 = (md_rcg[1] >> 8) & 7u;
+	if ((want & 4) && (s0 != 1 || s1 > 1 || (rd(md_cc, 0) & (1u << 20)) || !(rd(md_cc, 0) >> 31))) {
+		want &= ~4;
+	}
+	sweet_mdss_resting = want;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	md_since = mach_absolute_time();
+	md_rests++;
+	IOSleep(1);
+	if (want & 4) {
+		if (!md_rcg_set(RCG_MDP, 0) || !md_rcg_set(RCG_ROT, 0)) {
+			md_say("MDP clock not to XO", rd(md_cc, RCG_MDP));
+			want &= ~4;
+			(void)md_rcg_set(RCG_MDP, md_rcg[0]);
+			(void)md_rcg_set(RCG_ROT, md_rcg[1]);
+			sweet_mdss_resting = want;
+		}
+	}
+	for (unsigned k = 0; k < MD_BRANCHES; k++) {
+		md_was[k] = rd(md_cc, md_branch[k]) & 0x7fffffffu;
+		if (md_was[k] & 1u) {
+			md_cbc(md_cc, md_branch[k], md_was[k] & ~1u, "clock off");
+		}
+	}
+	md_axi[0] = rd(md_gcc, 0x38) & 0x0fffffffu;
+	md_axi[1] = rd(md_gcc, 0x3c) & 0x0fffffffu;
+	md_cbc(md_gcc, 0x38, md_axi[0] & ~1u, "HF AXI off");
+	md_cbc(md_gcc, 0x3c, md_axi[1] & ~1u, "SF AXI off");
+	if (want & 2) {
+		md_cfg1 = rd(md_dsi, PHY(0x14));
+		md_rbuf = rd(md_dsi, PHY(0x1c));
+		md_ctrl0 = rd(md_dsi, PHY(0x24));
+		md_mux = rd(md_dsi, DPLL(0x28));
+		wr(md_dsi, PHY(0x14), md_cfg1 & ~(1u << 5));
+		wr(md_dsi, PHY(0x3c), 0);
+		wr(md_dsi, PHY(0x1c), 0);
+		wr(md_dsi, DPLL(0x28), 0);
+		wr(md_dsi, PHY(0x24), md_ctrl0 & ~(1u << 5));
+	}
+	if (want & 4) {
+		md_user = rd(md_cc, 0xc);
+		wr(md_cc, 0, rd(md_cc, 0) & ~1u);         /* PLL0: outputs, then standby */
+		wr(md_cc, 0xc, md_user & ~7u);
+		wr(md_cc, 0x38, 0);
+		wr(md_cc, 0, rd(md_cc, 0) | (1u << 2));
+		md_rcg[2] = rd(md_cc, RCG_AHB + 4);       /* the bus on XO: LOW_SVS is good for 19.2 MHz of it, not for 37.5 */
+		if (md_rcg_set(RCG_AHB, 0)) {
+			(void)sweet_mmcx_vote(1, 64);
+		} else {
+			md_say("bus clock not to XO", rd(md_cc, RCG_AHB));
+		}
+	}
+}
+
+/* rest: what may go off does (display off and panel asleep only); !rest: all of it on again */
+void sweet_mdss_rest(int rest);
+void
+sweet_mdss_rest(int rest)
+{
+	lck_mtx_lock(&mw_lock);                 /* also when nothing rests: it may be about to */
+	if (!rest) {
+		md_wake();
+	} else if ((sweet_mdss_resting ? md_asked : 0) != sweet_mdss_want && sweet_display_off && sweet_panel_asleep == 1) {
+		md_wake();
+		md_asked = sweet_mdss_want;
+		md_sleep(md_asked);
+	}
+	lck_mtx_unlock(&mw_lock);
+}
+
+static int
+sysctl_sweet_mdss SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int v = sweet_mdss_want;
+	const int error = sysctl_handle_int(oidp, &v, 0, req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (v < 0 || v > 7) {
+		return EINVAL;
+	}
+	sweet_mdss_want = v;
+	sweet_mdss_rest(v != 0);                /* at once, if the display is off */
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_mdss, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_mdss, "I",
+    "SWEET: what of the display controller goes off with the display: 1 clocks, 2 DSI PLL, 4 its own PLL and rail");
+
+static int
+sysctl_sweet_mdss_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char s[700];
+	lck_mtx_lock(&mw_lock);
+	int n = snprintf(s, sizeof(s), "off now %d, rested %u times for %llu ms, last wake %llu us, %u failures", sweet_mdss_resting, md_rests,
+	    md_total / 1000000, md_wake_ns / 1000, md_fails);
+	if (md_cc && md_gcc && md_dsi) {
+		n += snprintf(s + n, sizeof(s) - (size_t)n, "; MDP %#x cfg %#x PLL0 %#x byte %#x axi %#x DSI PLL %#x/%#x", rd(md_cc, 0x200c),
+		    rd(md_cc, RCG_MDP + 4), rd(md_cc, 0), rd(md_cc, 0x2028), rd(md_gcc, 0x38), rd(md_dsi, PHY(0x3c)), rd(md_dsi, DPLL(0x1b0)));
+	}
+	lck_mtx_unlock(&mw_lock);
+	snprintf(s + n, sizeof(s) - (size_t)n, "%s", md_note);
+	return SYSCTL_OUT(req, s, strlen(s) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_mdss_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_mdss_stats, "A",
+    "SWEET: the display controller's rest, and how it came back");
+
 int
 sweet_mdpwb_begin(void)
 {
@@ -305,6 +583,7 @@ sweet_mdpwb_begin(void)
 		return ENODEV;
 	}
 	lck_mtx_lock(&mw_lock);
+	md_wake();
 	if (mw_state == 0) {
 		(void)mw_init();
 	}
@@ -626,7 +905,6 @@ static struct sweet_mdpvid vid_last;
 static uint32_t vid_ui_op[2], vid_ui_const[2];
 static uint64_t st_vid, st_vid_ur, st_vid_starts;
 static vm_offset_t g_dispcc;
-static int mdp_fast;
 static char mdp_clk_why[96] = "345 MHz";
 
 int
@@ -803,6 +1081,9 @@ sweet_mdp_clock(int fast)
 {
 	if (fast == mdp_fast) {
 		return 0;
+	}
+	if (sweet_mdss_resting) {
+		return EBUSY;
 	}
 	if (!g_dispcc && !(g_dispcc = ml_io_map(DISPCC_PA, 0x4000))) {
 		return ENOMEM;

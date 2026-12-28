@@ -112,6 +112,7 @@ osm_wr(vm_offset_t b, uint32_t off, uint32_t v)
 extern void sweet_cpu_idle_mach(uint64_t *idle, unsigned n);
 extern int sweet_sched_qos;
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
+extern unsigned sweet_quiet_ms(unsigned ms, unsigned off_ms);  /* sweet_sleep.c */
 extern void thread_deallocate(thread_t);
 void sweet_cpufreq_boost(void);
 
@@ -233,7 +234,7 @@ gov_thread(__unused void *arg, __unused wait_result_t wr)
 	sweet_cpu_idle_mach(idle0, GOV_CPUS);
 	t0 = mach_absolute_time();
 	for (;;) {
-		gov_wait_ms(GOV_PERIOD_MS);
+		gov_wait_ms(sweet_quiet_ms(GOV_PERIOD_MS, 100));
 		sweet_cpu_idle_mach(idle1, GOV_CPUS);
 		t1 = mach_absolute_time();
 		uint64_t elapsed = t1 - t0;
@@ -288,6 +289,13 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_lowpower, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_
 SYSCTL_INT(_kern, OID_AUTO, sweet_sched_qos, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_sched_qos, 0,
     "utility/background threads on the little cores first: 1 (default), 0 = off");
 
+/* relish74: osfmk/kern/syscall_subr.c sweet_yield_backoff */
+extern int sweet_yield_us;
+extern uint64_t sweet_yield_sleeps;
+SYSCTL_INT(_kern, OID_AUTO, sweet_yield_us, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_yield_us, 0,
+    "a thread spinning in sched_yield sleeps this long at first, us (0: never)");
+SYSCTL_QUAD(_kern, OID_AUTO, sweet_yield_sleeps, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_yield_sleeps, "how often one did");
+
 static pid_t sweet_sched_info_pid;
 
 static int
@@ -319,7 +327,7 @@ sysctl_sweet_sched_info(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 		if (!have_digit) return EINVAL;
 		sweet_sched_info_pid = pid;
 	}
-	const size_t cap = 16384;
+	const size_t cap = 32768;
 	char *buf = kalloc_data(cap, Z_WAITOK | Z_ZERO);
 	if (!buf) return ENOMEM;
 	uint64_t preferred = 0, migrate = 0;
@@ -360,7 +368,8 @@ static int
 sysctl_sweet_cpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char s[400];
+	char s[600];
+	extern uint64_t sweet_held_kept, sweet_held_lost;       /* osfmk/kern/sched_prim.c, relish76 */
 	int n = snprintf(s, sizeof(s), "gov %d qos %d lowpower %d%s", sweet_cpufreq_gov, sweet_sched_qos, sweet_lowpower,
 	    gov_running ? "" : " (governor not running)");
 	for (unsigned d = 0; d < GOV_DOMAINS && n < (int)sizeof(s) - 80; d++) {
@@ -369,8 +378,9 @@ sysctl_sweet_cpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 			    gov_khz[d][gov_row[d]] / 1000, gov_row[d], gov_rows[d] - 1, gov_load[d]);
 		}
 	}
-	snprintf(s + n, sizeof(s) - (size_t)n, " | touch boosts %llu, frame boosts %llu (frame boost %s), row changes %llu", gov_boosts,
-	    gov_frame_boosts, sweet_frame_boost ? "on" : "off", gov_changes);
+	snprintf(s + n, sizeof(s) - (size_t)n, " | touch boosts %llu, frame boosts %llu (frame boost %s), row changes %llu"
+	    " | interface threads kept for a big core %llu, lost %llu", gov_boosts,
+	    gov_frame_boosts, sweet_frame_boost ? "on" : "off", gov_changes, sweet_held_kept, sweet_held_lost);
 	return SYSCTL_OUT(req, s, strlen(s) + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_cpufreq_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,

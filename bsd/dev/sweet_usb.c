@@ -796,6 +796,8 @@ ud_event(uint32_t ev)
 	}
 }
 
+extern unsigned sweet_quiet_ms(unsigned ms, unsigned off_ms);  /* sweet_sleep.c */
+
 static void
 ud_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -824,7 +826,7 @@ ud_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		/* The DWC3 event IRQ is masked; poll slowly during enumeration and
 		 * idle, and retain 1 ms latency only while the gadget is configured. */
-		ud_sleep_ms(ud.configured ? 1 : 100);
+		ud_sleep_ms(ud.configured ? 1 : sweet_quiet_ms(100, 1000));
 	}
 }
 

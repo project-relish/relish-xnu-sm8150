@@ -896,6 +896,12 @@ arm_init_idle_cpu(
 		arm_debug_set(NULL);
 	}
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	{
+		extern void sweet_idle_resume(cpu_data_t *cdp);
+		sweet_idle_resume(cpu_data_ptr);
+	}
+#endif
 	fiq_context_init(FALSE);
 
 	cpu_idle_exit(TRUE);

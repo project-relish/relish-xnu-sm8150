@@ -169,6 +169,7 @@ enum {
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <IOKit/system.h>
@@ -231,6 +232,12 @@ enum {
 #define SWEET_FB_NOTIFY_VSYNC           5
 #define SWEET_FB_NOTIFY_HOTPLUG         0       /* IOMobileFramebufferEnableHotPlugDetectNotifications */
 #define SWEET_FB_VSYNC_US               16667
+extern "C" int sweet_quiet;             /* kern.sweet_quiet (bsd/dev/sweet_sleep.c): bit 1, no panel refresh while off */
+extern "C" int sweet_panel(int what);   /* the panel's sleep (same file): 0 in, 1 out but dark, 2 light */
+extern "C" void sweet_mdss_rest(int rest);      /* the display controller's (bsd/dev/sweet_mdpwb.c) */
+extern "C" int sweet_mdss_resting;
+extern "C" void sweet_gpu_power(int on);        /* its sleep (same file) */
+extern "C" void sweet_gpu_memory(int low);      /* the memory's speed (bsd/dev/sweet_gpu.c) */
 extern "C" int sweet_display_off;       /* kern.sweet_display_off (bsd/dev/sweet_keys.c): slpid's raise to wake */
 extern "C" int sweet_lowpower;          /* bsd/dev/sweet_cpufreq.c: Low Power Mode, set by sweet-displayd */
 extern "C" void sweet_cpufreq_frame(void);   /* bsd/dev/sweet_cpufreq.c frame boost */
@@ -739,6 +746,11 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_fb_dp_at_swap, CTLFLAG_RW | CTLFLAG_LOCKED, &s
     "SweetFramebuffer DP: compose and flip a frame at its swap (1, default) or at the 60 Hz timer only (0)");
 #endif
 
+#if !XNU_TARGET_OS_OSX
+static uint32_t sweet_fb_refresh_kept;           /* the autorefresh setting while it is off with the display */
+static uint32_t sweet_fb_off_ticks;              /* 10 Hz ticks since then */
+#endif
+
 /* 0198: the vsync timer's next timeout, so that it fires at the start of the panel's next frame */
 static uint32_t
 sweet_fb_next_tick_us(void)
@@ -777,7 +789,7 @@ sweet_fb_next_tick_us(void)
 	}
 	return (uint32_t)us + 50;               /* just past the start */
 }
-#define SWEET_FB_DOT_PITCH              (sweet_fb_logical_w == 1179 ? 460 : 458)     /* ppi: iPhone 14 Pro 460, iPhone X 458 */
+#define SWEET_FB_DOT_PITCH              (sweet_fb_logical_w >= 1179 && sweet_fb_logical_w <= 1320 ? 460 : 458)     /* ppi: iPhone 14 Pro and the Pro Max ones 460, iPhone X 458 */
 /*
  * The iOS userland only has status bar / layout data for real iPhone
  * screens (UIKit: "No status bar visual provider for screen", the red
@@ -879,6 +891,7 @@ public:
 	uint16_t     *fColMap;        /* panel x -> logical x (fScaleUp) */
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
 	bool          fPowerOff;      /* RequestPowerChange(0) */
+	void          tickSoon(void) { fVsync->setTimeoutUS(1000); }     /* relish81: out of the slow ticks of a display that is off */
 	uint32_t      fShownSwapID;   /* 0169: the latest swap on the panel (or queued on the GPU behind its drawing) */
 	uint32_t      fSwapSubmits;   /* 0169: the swapping process's GPU job count at its previous swap */
 	uint8_t       fLayers[SWEET_FB_SWAP_REC_SIZE];  /* 0184: the screen's layers as the swaps so far left them */
@@ -903,6 +916,7 @@ public:
 	uint32_t      fPanelLW, fPanelLH;       /* macOS: the panel's logical size (the undocked mode) */
 	vm_size_t     fComposeBytes, fComposeXBytes;    /* what fCompose / fComposeX were allocated with */
 	void          applyDisplayMode(uint32_t w, uint32_t h);
+	int           setLogicalSize(uint32_t w, uint32_t h, uint32_t scale);
 	void          notifyHotplug(uint64_t a0, uint64_t a1);
 	bool presentScaled(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, int32_t dy,
 	    int32_t w, int32_t h);
@@ -1625,6 +1639,8 @@ fbflip_wr(uint32_t off, uint32_t v)
  * dpu_hw_setup_scaler3; separate INIT_* registers as the version is not 0x1002). The pipes are switched over on the
  * first flip after setup (fbflip_program), together with the first logical frame. A panic restores the 1:1 setup on
  * buffer 0 for the panic screen (sweet_console_panic_hook, serial_console.c). Boot-arg sweetfbhwscale=0: off.
+ * 2026-12-27 (relish96): odd widths too (1125, 1179): the halves meet in the middle of a source column, so both pipes read
+ * that column: `half` is rounded up, the right pipe starts at W/2 rounded down with half a column as its first phase.
  */
 #define FBSCALE_QSEED3          0xa00u          /* VIG + 0xa00 */
 #define FBSCALE_SRC_SIZE        0x000u
@@ -1652,19 +1668,20 @@ fbscale_program_pipes(void)
 {
 	static const uint32_t vig[2] = { FBFLIP_VIG0, FBFLIP_VIG1 };
 	const uint32_t size = (sweet_fbscale.lh << 16) | sweet_fbscale.half;
-	const uint32_t step_h = (uint32_t)(((uint64_t)sweet_fbscale.half << 21) / sweet_fbscale.outw);
+	const uint32_t step_h = (uint32_t)(((uint64_t)sweet_fbscale.lw << 20) / sweet_fbscale.outw);    /* W/2 over 720 */
 	const uint32_t step_v = (uint32_t)(((uint64_t)sweet_fbscale.lh << 21) / sweet_fbscale.outh);
 	for (unsigned p = 0; p < 2; p++) {
 		const uint32_t v = vig[p], q = vig[p] + FBSCALE_QSEED3;
 		fbflip_wr(v + FBSCALE_SRC_SIZE, size);
-		fbflip_wr(v + FBSCALE_SRC_XY, p * sweet_fbscale.half);
+		fbflip_wr(v + FBSCALE_SRC_XY, p * (sweet_fbscale.lw / 2));
+		const uint32_t phase_h = p != 0 && (sweet_fbscale.lw & 1) ? 1u << 20 : 0;
 		fbflip_wr(v + FBFLIP_YSTRIDE0, sweet_fbscale.pitch);
 		for (unsigned c = 0; c < 3; c++) {
 			fbflip_wr(v + FBSCALE_REQ_C0 + 0x10 * c, size);
 		}
-		fbflip_wr(q + 0x90, 0);                 /* PHASE_INIT_Y_H, _Y_V, _UV_H, _UV_V */
+		fbflip_wr(q + 0x90, phase_h);           /* PHASE_INIT_Y_H, _Y_V, _UV_H, _UV_V */
 		fbflip_wr(q + 0x94, 0);
-		fbflip_wr(q + 0x98, 0);
+		fbflip_wr(q + 0x98, phase_h);
 		fbflip_wr(q + 0x9c, 0);
 		fbflip_wr(q + 0x10, step_h);            /* PHASE_STEP_Y_H */
 		fbflip_wr(q + 0x14, step_v);            /* PHASE_STEP_Y_V */
@@ -1686,7 +1703,7 @@ static void
 fbscale_panic_restore(void)
 {
 	static const uint32_t vig[2] = { FBFLIP_VIG0, FBFLIP_VIG1 };
-	if (!sweet_fbflip.ok || sweet_fbflip.mdp == NULL) {
+	if (!sweet_fbflip.ok || sweet_fbflip.mdp == NULL || sweet_mdss_resting) {     /* resting: no clocks, and the panel sleeps */
 		return;
 	}
 	sweet_mdpvid_panic();
@@ -2187,6 +2204,42 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		 * (~0.5 s), each under fPresentLock so no present runs at the same time; nothing presents while off.
 		 */
 		uint32_t step = fb->fFadeStep;
+#if !XNU_TARGET_OS_OSX
+		/*
+		 * relish81: the panel keeps its last picture by itself. Once it is black for sure, the display controller stops
+		 * sending it 90 times a second and this timer runs at 10 Hz. RequestPowerChange turns both on again.
+		 */
+		if (step >= SWEET_FB_OFF_CLEARS && sweet_fb_te != NULL && (sweet_quiet & 2)) {
+			if (sweet_fb_refresh_kept == 0 && !sweet_mdss_resting) {
+				uint32_t was = sweet_fb_te[SWEET_FB_TE_AUTOREFRESH / 4];
+				if (was & 0x80000000u) {
+					sweet_fb_refresh_kept = was;
+					sweet_fb_te[SWEET_FB_TE_AUTOREFRESH / 4] = 0;
+					__asm__ volatile ("dsb sy" ::: "memory");
+				}
+			}
+			const uint32_t ticks = ++sweet_fb_off_ticks;
+			IOLockUnlock(fb->fLock);
+			/* relish83: both check that the display is still off, under their own locks */
+			if (ticks == 10 && (sweet_quiet & 4)) {
+				sweet_gpu_memory(1);
+			}
+			if (ticks == 20 && (sweet_quiet & 8)) {
+				(void)sweet_panel(0);
+			}
+			if (ticks >= 30 && ticks % 50 == 30) {  /* 3 s, then every 5: work may have woken it */
+				sweet_gpu_power(0);
+				sweet_mdss_rest(1);     /* kern.sweet_mdss */
+			}
+			sender->setTimeoutUS(100000);
+			return;
+		}
+		if (sweet_fb_refresh_kept != 0) {       /* kern.sweet_quiet changed meanwhile */
+			sweet_mdss_rest(0);
+			sweet_fb_te[SWEET_FB_TE_AUTOREFRESH / 4] = sweet_fb_refresh_kept;
+			sweet_fb_refresh_kept = 0;
+		}
+#endif
 #if XNU_TARGET_OS_OSX
 		if (sweet_fbdp_active()) {
 			step = SWEET_FB_OFF_CLEARS;     /* 2026-12-14: docked, the panel's memory may be a DP buffer */
@@ -2842,10 +2895,10 @@ fbflip_setup(uint64_t panel_pa, uint32_t row_bytes, uint64_t panel_bytes, uintpt
 	/* hardware scaling (fbscale_program_pipes): only on the layout scanprobe saw */
 	uint32_t hw = 1;
 	(void)PE_parse_boot_argn("sweetfbhwscale", &hw, sizeof(hw));
-	const uint32_t half = logical_w / 2, outw = panel_w / 2, pitch = (logical_w * 4 + 63) & ~63u;
+	const uint32_t half = (logical_w + 1) / 2, outw = panel_w / 2, pitch = (logical_w * 4 + 63) & ~63u;
 	const uint32_t ver0 = fbflip_rd(FBFLIP_VIG0 + FBSCALE_QSEED3), ver1 = fbflip_rd(FBFLIP_VIG1 + FBSCALE_QSEED3);
 	const uint32_t panel_half = (panel_h << 16) | outw;
-	if (!hw || (logical_w & 1) || (panel_w & 1) || logical_w >= panel_w || logical_h >= panel_h ||
+	if (!hw || (panel_w & 1) || logical_w >= panel_w || logical_h >= panel_h ||
 	    (uint64_t)pitch * logical_h > FBFLIP_SECOND || ver0 != ver1 || (ver0 >> 12) != 1 || ver0 == 0x1002 ||
 	    fbflip_rd(FBFLIP_VIG0 + FBSCALE_SRC_SIZE) != panel_half || fbflip_rd(FBFLIP_VIG1 + FBSCALE_SRC_SIZE) != panel_half ||
 	    fbflip_rd(FBFLIP_VIG0 + FBSCALE_SRC_XY) != 0 || fbflip_rd(FBFLIP_VIG1 + FBSCALE_SRC_XY) != outw ||
@@ -3141,6 +3194,108 @@ sysctl_sweet_fb_relock SYSCTL_HANDLER_ARGS
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_relock, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_fb_relock, "I", "SweetFramebuffer: 1 = measure the panel refresh again; N >= 4000 = N us (2026-12-19)");
+
+#if !XNU_TARGET_OS_OSX
+/*
+ * relish96: the size iOS draws at, without a reboot. The device tree's answers (canvas size, display scale), the frame buffers' layout,
+ * the pipes' scaling and the CPU path's column table all follow; the panel keeps its own mode. Only screens iOS has layouts for.
+ * backboardd, SpringBoard and the apps read the size when they start, so the caller resprings (relish-userland/ios/settings).
+ */
+static const struct { uint32_t w, h, scale; } sweet_fb_sizes[] = {
+	{ 828, 1792, 2 }, { 1125, 2436, 3 }, { 1179, 2556, 3 },
+	{ 1290, 2796, 3 }, { 1320, 2868, 3 },   /* relish97: iPhone 14 Pro Max, 16 Pro Max */
+};
+
+int
+AppleCLCD::setLogicalSize(uint32_t w, uint32_t h, uint32_t scale)
+{
+	const uint32_t pitch = (w * 4 + 63) & ~63u;
+	if (!fScaleUp || fColMap == NULL || fPresentLock == NULL || !sweet_fbflip.ok || !sweet_fbscale.on || w >= fWidth || h >= fHeight ||
+	    (uint64_t)pitch * h > (uint64_t)fRowBytes * fHeight) {
+		return ENOTSUP;
+	}
+	IOLockLock(fPresentLock);
+	if (!fbflip_wait(50)) {
+		IOLockUnlock(fPresentLock);
+		return EBUSY;
+	}
+	IOLockLock(fLock);
+	const uint32_t ow = fLogicalW, oh = fLogicalH;
+	fDirty = false;                         /* the old size's frames are not shown any more */
+	fLayerMask = 0;
+	bzero(fLayers, sizeof(fLayers));
+	if (fCompose != NULL) {
+		IOFreeData(fCompose, fComposeBytes);
+	}
+	if (fComposeX != NULL) {
+		IOFreeData(fComposeX, fComposeXBytes);
+	}
+	fCompose = NULL;
+	fComposeX = NULL;
+	fComposeBytes = fComposeXBytes = 0;
+	fLogicalW = sweet_fb_logical_w = w;
+	fLogicalH = sweet_fb_logical_h = h;
+	for (uint32_t x = 0; x < fWidth; x++) {
+		fColMap[x] = (uint16_t)(((uint64_t)x * w) / fWidth);
+	}
+	/* the buffer that is not shown: black, at the new pitch; the pipes go over to the new size with the flip to it */
+	const unsigned back = sweet_fbflip.front ^ 1u;
+	bzero((void *)sweet_fbflip.cpu[back], (size_t)pitch * h);
+	__asm__ volatile ("dsb sy" ::: "memory");
+	sweet_fbscale.lw = w;
+	sweet_fbscale.lh = h;
+	sweet_fbscale.half = (w + 1) / 2;
+	sweet_fbscale.pitch = pitch;
+	sweet_fbscale.programmed = false;
+	IOLockUnlock(fLock);
+	if (!sweet_mdss_resting) {              /* off: with the first flip after */
+		fbvid_drop(&fbvid_next);
+		fbflip_program(back);
+		(void)fbflip_wait(50);
+	}
+	IOLockUnlock(fPresentLock);
+	IOService *node = getProvider();
+	if (node != NULL) {
+		node->setProperty("canvas-width", &w, sizeof(w));
+		node->setProperty("canvas-height", &h, sizeof(h));
+	}
+	IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (chosen != NULL) {
+		chosen->setProperty("display-scale", &scale, sizeof(scale));
+		chosen->release();
+	}
+	publishRefresh();
+	IOLog("SWEET FB: iOS draws at %ux%u @%ux (was %ux%u)%s\n", w, h, scale, ow, oh, chosen == NULL ? "; no /chosen" : "");
+	return 0;
+}
+
+static int
+sysctl_sweet_fb_size SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	char s[32];
+	snprintf(s, sizeof(s), "%ux%u", sweet_fb_logical_w, sweet_fb_logical_h);
+	int err = sysctl_handle_string(oidp, s, sizeof(s), req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	s[sizeof(s) - 1] = 0;
+	for (unsigned i = 0; i < sizeof(sweet_fb_sizes) / sizeof(sweet_fb_sizes[0]); i++) {
+		char t[32];
+		snprintf(t, sizeof(t), "%ux%u", sweet_fb_sizes[i].w, sweet_fb_sizes[i].h);
+		if (strncmp(s, t, sizeof(t)) == 0) {
+			if (sweet_fb_sizes[i].w == sweet_fb_logical_w) {
+				return 0;
+			}
+			return gSweetCLCD == NULL ? ENODEV : gSweetCLCD->setLogicalSize(sweet_fb_sizes[i].w, sweet_fb_sizes[i].h,
+			    sweet_fb_sizes[i].scale);
+		}
+	}
+	return EINVAL;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_size, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+    sysctl_sweet_fb_size, "A", "the size iOS draws at: 828x1792, 1125x2436, 1179x2556, 1290x2796 or 1320x2868; respring after a change");
+#endif
 
 #if XNU_TARGET_OS_OSX
 /*
@@ -5033,13 +5188,38 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (args->scalarInputCount >= 1) {
 			bool off = args->scalarInput[0] == 0;
 			sweet_display_off = off;
+#if !XNU_TARGET_OS_OSX
+			int panelDark = 0;
+			if (!off) {
+				sweet_gpu_memory(0);
+				sweet_mdss_rest(0);
+				sweet_gpu_power(1);
+				panelDark = sweet_panel(1);     /* ~11 ms, before its pictures start again */
+			}
+#endif
 			IOLockLock(fFB->fLock);
+#if !XNU_TARGET_OS_OSX
+			if (off != fFB->fPowerOff) {
+				sweet_fb_off_ticks = 0;
+			}
+			if (!off && sweet_fb_refresh_kept != 0) {
+				sweet_fb_te[SWEET_FB_TE_AUTOREFRESH / 4] = sweet_fb_refresh_kept;
+				__asm__ volatile ("dsb sy" ::: "memory");
+				sweet_fb_refresh_kept = 0;
+				fFB->tickSoon();
+			}
+#endif
 			if (off != fFB->fPowerOff) {
 				fFB->fPowerOff = off;
 				fFB->fFadeStep = 0;
 				fFB->fDirty = true;     /* on: redraw the latest frame */
 			}
 			IOLockUnlock(fFB->fLock);
+#if !XNU_TARGET_OS_OSX
+			if (panelDark) {
+				(void)sweet_panel(2);
+			}
+#endif
 			IOLog("SWEET FB: display %s\n", off ? "off" : "on");
 		}
 		break;
