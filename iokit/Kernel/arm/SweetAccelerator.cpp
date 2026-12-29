@@ -31,6 +31,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>     /* 2026-12-11: unified GPU memory fallback */
 #include <pexpert/pexpert.h>
 #include "SweetGPUABI.h"
+#include "SweetSurface.h"     /* relish107: sweet_surface_gpu_wait */
 #include <sys/sysctl.h>     /* 2026-12-07: kern.sweet_gpu_surfgen */
 
 extern "C" {
@@ -530,6 +531,7 @@ class SweetAcceleratorUserClient : public IOUserClient {
 	void v2PoolUnreserve(uint64_t bytes);
 public:
 	void censusLine(uint64_t *listed);
+	bool drawsInto(const uint64_t *pa, unsigned n, uint32_t *fence, int *pid);      /* relish107 */
 private:
 	IOReturn v2Method(uint32_t method, const void *in, uint32_t inSize, void *out, uint32_t *outSize);
 	SweetV2BO *v2Find(uint64_t handle);
@@ -724,6 +726,188 @@ SweetAcceleratorUserClient::v2PoolUnreserve(uint64_t bytes)
 	IOLockUnlock(sweet_census_lock);
 }
 
+/* ------------------------------------------------------------------ relish107: pictures read while the GPU draws them */
+
+/* does this process have memory with one of these pages on the GPU? Its last job then. A client busy with its own lock counts as one that has. */
+bool
+SweetAcceleratorUserClient::drawsInto(const uint64_t *pa, unsigned n, uint32_t *fence, int *pid)
+{
+	bool has = false;
+	if (!IOLockTryLock(fLock)) {            /* (others take the list's lock with this one held: never wait here) */
+		has = true;
+	} else {
+		for (uint32_t i = 0; i < fBOCap && !has; i++) {
+			const SweetV2BO *bo = &fBO[i];
+			for (unsigned k = 0; bo->md != NULL && bo->imported && k < n && !has; k++) {
+				has = pa[k] != 0 && (bo->key_pa[0] == pa[k] || bo->key_pa[2] == pa[k]);
+			}
+		}
+		IOLockUnlock(fLock);
+	}
+	*fence = fLastFence;
+	*pid = fPid;
+	return has;
+}
+
+static struct sweet_capture_stats {
+	uint64_t pictures, elsewhere, waited, wait_ns, wait_max, timeouts, late, late_came;
+} sweet_cap[2];                                 /* [0] the encoder, [1] the scaler */
+static struct {
+	uint64_t copies, copy_ns, copy_max, first, last, gaps;
+	uint32_t w, h, format;
+	char reader[2][20];
+	int drawer[2];
+} sweet_cap_enc;
+static int sweet_cap_pid;
+static uint32_t sweet_cap_submits;              /* its jobs when the last picture was read */
+
+/* the newest job still running of a process that has the surface on the GPU, else 0; pid: such a process, the one with the newest job */
+static uint32_t
+sweet_cap_job(const uint64_t *pa, unsigned n, bool idle, int *pid)
+{
+	uint32_t want = 0, newest = 0;
+	*pid = 0;
+	IOLockLock(sweet_census_lock_get());
+	for (unsigned i = 0; i < SWEET_CENSUS_MAX; i++) {
+		SweetAcceleratorUserClient *c = sweet_census[i];
+		uint32_t fence = 0;
+		int p = 0;
+		if (c == NULL) {
+			continue;
+		}
+		(void)c->drawsInto(NULL, 0, &fence, &p);        /* only its last job: most have none running */
+		const bool running = fence != 0 && sweet_gpu_wait_fence_ns(fence, 0) != 0;
+		if (fence == 0 || (!running && !idle) || !c->drawsInto(pa, n, &fence, &p)) {
+			continue;
+		}
+		if (*pid == 0 || (int32_t)(fence - newest) > 0) {
+			newest = fence;
+			*pid = p;
+		}
+		if (running && (want == 0 || (int32_t)(fence - want) > 0)) {
+			want = fence;
+		}
+	}
+	IOLockUnlock(sweet_census_lock);
+	return want;
+}
+
+void
+sweet_surface_gpu_wait(SweetSurface *s, unsigned who, bool late)
+{
+	struct sweet_capture_stats *st = &sweet_cap[who & 1];
+	const uint64_t now = mach_absolute_time();
+	OSAddAtomic64(1, (volatile SInt64 *)&st->pictures);
+	proc_selfname(sweet_cap_enc.reader[who & 1], sizeof(sweet_cap_enc.reader[0]));
+	if (who == 0) {
+		uint64_t gap = 0;
+		if (sweet_cap_enc.last != 0) {
+			absolutetime_to_nanoseconds(now - sweet_cap_enc.last, &gap);
+		}
+		if (sweet_cap_enc.first == 0) {
+			sweet_cap_enc.first = now;
+		}
+		sweet_cap_enc.gaps += gap > 50000000ull;
+		sweet_cap_enc.last = now;
+		sweet_cap_enc.w = s->width;
+		sweet_cap_enc.h = s->height;
+		sweet_cap_enc.format = s->pixelFormat;
+	}
+	const uint32_t seed = s->state != NULL ? *(volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xc) : 0;       /* SWEET_SURFACE_STATE_SEED */
+	const bool other = seed != s->readSeed || s->kwritten != s->readKwritten;
+	s->readSeed = seed;
+	s->readKwritten = s->kwritten;
+	if (other || s->memory == NULL) {
+		OSAddAtomic64(1, (volatile SInt64 *)&st->elsewhere);
+		return;                         /* the camera, a decoder, the scaler: the GPU at most looks at it */
+	}
+	/* a process maps the whole surface or a plane of it */
+	uint64_t pa[4] = {};
+	const uint64_t len = s->memory->getLength();
+	const uint64_t at[4] = { 0, s->planeCount > 0 ? s->planes[0].offset : 0, s->planeCount > 1 ? s->planes[1].offset : 0, len != 0 ? len - 1 : 0 };
+	for (unsigned k = 0; k < 4; k++) {
+		IOByteCount seg = 0;
+		pa[k] = at[k] < len ? s->memory->getPhysicalSegment(at[k] & ~4095ull, &seg, kIOMemoryMapperNone) : 0;
+	}
+	int pid = 0;
+	uint32_t last = 0, want = sweet_cap_job(pa, 4, late, &pid);
+	if (want == 0 && late && pid != 0 && pid == sweet_cap_pid && sweet_mtl_pid_submits(pid, &last) == sweet_cap_submits) {
+		/* nothing drawn since the last picture: this one's drawing is still on its way to the ring */
+		OSAddAtomic64(1, (volatile SInt64 *)&st->late);
+		for (unsigned i = 0; i < 20 && sweet_mtl_pid_submits(pid, &last) == sweet_cap_submits; i++) {
+			uint64_t until = 0;
+			clock_interval_to_deadline(200, NSEC_PER_USEC, &until);
+			assert_wait_deadline((event_t)&sweet_cap_submits, THREAD_UNINT, until);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		if (sweet_mtl_pid_submits(pid, &last) != sweet_cap_submits) {
+			OSAddAtomic64(1, (volatile SInt64 *)&st->late_came);
+			want = last;
+		}
+	}
+	if (pid != 0) {
+		sweet_cap_enc.drawer[who & 1] = pid;
+		sweet_cap_submits = sweet_mtl_pid_submits(pid, &last);
+		sweet_cap_pid = pid;
+	}
+	if (want != 0 && sweet_gpu_wait_fence_ns(want, 30000000ull) != 0) {
+		OSAddAtomic64(1, (volatile SInt64 *)&st->timeouts);
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - now, &ns);
+	if (want != 0) {
+		OSAddAtomic64(1, (volatile SInt64 *)&st->waited);
+		OSAddAtomic64((SInt64)ns, (volatile SInt64 *)&st->wait_ns);
+		if (ns > st->wait_max) {
+			st->wait_max = ns;
+		}
+	}
+}
+
+void
+sweet_capture_copied(uint64_t ns)
+{
+	sweet_cap_enc.copies++;
+	sweet_cap_enc.copy_ns += ns;
+	if (ns > sweet_cap_enc.copy_max) {
+		sweet_cap_enc.copy_max = ns;
+	}
+}
+
+extern "C" uint32_t sweet_venus_enc_counts(uint32_t *dropped);          /* bsd/dev/sweet_venus.c: encoded, refused */
+static int
+sysctl_sweet_capture SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr != USER_ADDR_NULL) {
+		bzero(sweet_cap, sizeof(sweet_cap));
+		bzero(&sweet_cap_enc, sizeof(sweet_cap_enc));
+		return 0;
+	}
+	char b[1100];
+	int n = 0;
+	for (unsigned i = 0; i < 2; i++) {
+		const struct sweet_capture_stats *t = &sweet_cap[i];
+		n += snprintf(b + n, sizeof(b) - (size_t)n, "%s: pictures %llu (by %s, drawn by pid %d), not the GPU's %llu, waited for the GPU %llu, "
+		    "avg %llu us, longest %llu us, timeouts %llu, not on the ring yet %llu (came %llu)\n", i ? "scaler" : "encoder", t->pictures,
+		    sweet_cap_enc.reader[i][0] ? sweet_cap_enc.reader[i] : "-", sweet_cap_enc.drawer[i], t->elsewhere, t->waited,
+		    t->waited ? t->wait_ns / t->waited / 1000 : 0, t->wait_max / 1000, t->timeouts, t->late, t->late_came);
+	}
+	uint64_t span = 0;
+	uint32_t refused = 0;
+	const uint32_t encoded = sweet_venus_enc_counts(&refused), f = sweet_cap_enc.format;
+	absolutetime_to_nanoseconds(sweet_cap_enc.last - sweet_cap_enc.first, &span);
+	const uint64_t c = sweet_cap_enc.copies, fps10 = span && sweet_cap[0].pictures > 1 ? (sweet_cap[0].pictures - 1) * 10000000000ull / span : 0;
+	n += snprintf(b + n, sizeof(b) - (size_t)n, "encoder's pictures: %ux%u '%c%c%c%c', %llu.%llu a second, %llu gaps over 50 ms; copy avg %llu us, "
+	    "longest %llu us; encoded %u, refused %u (since boot)\n", sweet_cap_enc.w, sweet_cap_enc.h, f >> 24 ? (int)(f >> 24 & 0x7f) : '-',
+	    f >> 16 & 0x7f ? (int)(f >> 16 & 0x7f) : '-', f >> 8 & 0x7f ? (int)(f >> 8 & 0x7f) : '-', f & 0x7f ? (int)(f & 0x7f) : '-', fps10 / 10,
+	    fps10 % 10, sweet_cap_enc.gaps, c ? sweet_cap_enc.copy_ns / c / 1000 : 0, sweet_cap_enc.copy_max / 1000, encoded, refused);
+	n = n < (int)sizeof(b) ? n : (int)sizeof(b) - 1;
+	return SYSCTL_OUT(req, b, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_capture, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_capture, "A",
+    "screen recording: pictures read by the encoder and the scaler, waits for the GPU, copy times; any write starts it again (relish107)");
+
 IOReturn
 SweetAcceleratorUserClient::clientClose(void)
 {
@@ -734,6 +918,7 @@ SweetAcceleratorUserClient::clientClose(void)
 void
 SweetAcceleratorUserClient::free(void)
 {
+	sweet_census_remove(this);              /* first (relish107): who finds it in the list may look at its buffers */
 	/*
 	 * Submits are asynchronous: a client that exits (or crashes) may leave work queued. Unmapping its
 	 * memory under the GPU would fault, or hand the VAs and pages to someone else while the GPU still
@@ -762,7 +947,6 @@ SweetAcceleratorUserClient::free(void)
 		IOLockFree(fLock);
 		fLock = NULL;
 	}
-	sweet_census_remove(this);
 	IOUserClient::free();
 }
 

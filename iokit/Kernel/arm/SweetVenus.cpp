@@ -68,6 +68,7 @@ sweet_venus_surf_place(uint32_t id, const uint8_t *src, uint32_t stride, uint32_
 		CleanPoC_DcacheRegion((vm_offset_t)dy, (size_t)ybpr * ch);
 		CleanPoC_DcacheRegion((vm_offset_t)dc, (size_t)cbpr * crows);
 		__builtin_arm_dsb(0xf);
+		s->kwritten++;
 	}
 	s->release();
 	return err;
@@ -77,6 +78,8 @@ sweet_venus_surf_place(uint32_t id, const uint8_t *src, uint32_t stride, uint32_
  * relish41 (encoder): copy IOSurface id ('420v'/'420f', w x h) into Venus's NV12 input layout at dst (Y stride x
  * scanlines, then CbCr). The surface's lines are flushed first (a camera or the GPU may have written it behind the
  * CPU's caches). 0 or an errno.
+ * relish107: first the GPU has to be done with it (sweet_surface_gpu_wait): a screen recording's pictures came with half of the frame before in
+ * them. And they are read through the cacheable view: every read of the write-combined one was uncached. Not with sv_lock held.
  */
 extern "C" int
 sweet_venus_surf_read(uint32_t id, uint8_t *dst, uint32_t stride, uint32_t scanlines, uint32_t w, uint32_t h)
@@ -100,11 +103,14 @@ sweet_venus_surf_read(uint32_t id, uint8_t *dst, uint32_t stride, uint32_t scanl
 			err = EINVAL;
 		}
 	}
-	uint8_t *kva = err ? NULL : (uint8_t *)s->kernelAddress();
+	uint8_t *kva = err ? NULL : (uint8_t *)s->kernelAddressCached();
 	if (!err && kva == NULL) {
 		err = ENOMEM;
 	}
 	if (!err) {
+		sweet_surface_gpu_wait(s, 0, true);
+		const uint64_t began = mach_absolute_time();
+		uint64_t ns = 0;
 		const uint8_t *sy = kva + s->planes[0].offset, *sc = kva + s->planes[1].offset;
 		uint32_t ybpr = s->planes[0].bytesPerRow, cbpr = s->planes[1].bytesPerRow;
 		FlushPoC_DcacheRegion((vm_offset_t)sy, (size_t)ybpr * ch);
@@ -117,6 +123,8 @@ sweet_venus_surf_read(uint32_t id, uint8_t *dst, uint32_t stride, uint32_t scanl
 		for (uint32_t r = 0; r < crows; r++) {
 			memcpy(dc + (size_t)r * stride, sc + (size_t)r * cbpr, cw);
 		}
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		sweet_capture_copied(ns);
 	}
 	s->release();
 	return err;

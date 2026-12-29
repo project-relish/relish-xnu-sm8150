@@ -1076,9 +1076,12 @@ sweet_mdpvid_panic(void)
 	}
 }
 
+static int mdp_hold;                    /* a monitor mode needs 460 MHz (sysctl kern.sweet_mdp_hold, dpaux): do not go below it */
+
 int
 sweet_mdp_clock(int fast)
 {
+	fast = fast || mdp_hold;
 	if (fast == mdp_fast) {
 		return 0;
 	}
@@ -1117,6 +1120,26 @@ sweet_mdp_clock(int fast)
 	}
 	return 0;
 }
+
+static int
+sysctl_sweet_mdp_hold SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int v = mdp_hold;
+	int error = sysctl_handle_int(oidp, &v, 0, req);
+
+	if (error || !req->newptr) {
+		return error;
+	}
+	mdp_hold = v != 0;
+	error = sweet_mdp_clock(mdp_hold);
+	if (error) {
+		mdp_hold = 0;
+	}
+	return error;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_mdp_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_mdp_hold, "I",
+    "1: the display controller stays at 460 MHz (a fast monitor mode)");
 
 extern char sweet_fb_video_why[128];    /* SweetFramebuffer.cpp */
 extern uint64_t sweet_fb_video_cpu;

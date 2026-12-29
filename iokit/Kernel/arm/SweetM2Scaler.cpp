@@ -120,9 +120,17 @@ sweet_scaler_clamp(int v)
 static bool sweet_scaler_p010_is(SweetSurface *s);
 static bool sweet_scaler_p010_whole(SweetSurface *src, SweetSurface *dst, uintptr_t dstOverride);
 
+/* relish107: a 32-bit picture is the GPU's to draw; YUV ones come from the camera and the decoder. (dstOverride: a check after the GPU's own copy) */
+static bool
+sweet_scaler_gpu_drawn(SweetSurface *s)
+{
+    return s->planeCount <= 1 && s->bytesPerElement == 4;
+}
+
 static bool
 sweet_scaler_convert(SweetSurface *src, SweetSurface *dst, uintptr_t dstOverride = 0)
 {
+    if (src != NULL && dstOverride == 0 && sweet_scaler_gpu_drawn(src)) sweet_surface_gpu_wait(src, 1, false);       /* relish107 */
     if (src == NULL || dst == NULL || !src->width || !src->height ||
         !dst->width || !dst->height || src->width > 16384 || src->height > 16384 ||
         dst->width > 16384 || dst->height > 16384) return false;
@@ -731,6 +739,7 @@ sweet_scaler_turned(SweetSurface *src, SweetSurface *dst)
 static bool
 sweet_scaler_rotate(SweetSurface *src, SweetSurface *dst, int dir, uintptr_t dstOverride = 0)
 {
+    if (src != NULL && dstOverride == 0 && sweet_scaler_gpu_drawn(src)) sweet_surface_gpu_wait(src, 1, false);       /* relish107 */
     if (dir < 1 || dir > 5) return false;
     uintptr_t sb = src->kernelAddress(), db = dstOverride ? dstOverride : dst->kernelAddress();
     if (!sb || !db) return false;
@@ -1052,6 +1061,7 @@ static bool
 sweet_scaler_convert_rect(SweetSurface *src, SweetSurface *dst, const sweet_scaler_rect &sr,
     const sweet_scaler_rect &dr, uintptr_t dstOverride = 0, const char **why = NULL)
 {
+    if (src != NULL && dstOverride == 0 && sweet_scaler_gpu_drawn(src)) sweet_surface_gpu_wait(src, 1, false);       /* relish107 */
     if (why) *why = "unknown";
     if (src == NULL || dst == NULL || src->width > 16384 || src->height > 16384 ||
         dst->width > 16384 || dst->height > 16384) { if (why) *why = "surface-size"; return false; }
@@ -1504,6 +1514,8 @@ sweet_scaler_mdp(SweetSurface *src, SweetSurface *dst, const sweet_scaler_rect &
             src ? src->pixelFormat : 0, dst ? dst->pixelFormat : 0);
         return false;
     }
+    /* relish107: the display reads memory: the GPU has to be done with a picture it draws (a screen recording's are made here) */
+    if (s32) sweet_surface_gpu_wait(src, 1, dYUV);
     if (sweet_mdpwb_begin() != 0) {
         snprintf(sweet_scaler_mdp_why, sizeof(sweet_scaler_mdp_why), "writeback off or not ready");
         return false;
@@ -1757,6 +1769,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
             }
         }
         if (to) sweet_video_unlink(to);         /* relish57: what it showed is about to go */
+        if (to) to->kwritten++;                 /* relish107: not the GPU's picture */
         if (turnedReq && bbMdp && sweet_scaler_full_turn(from, to, fr, tr, sweet_scaler_rot,
             sweet_scaler_u32(in + 0x20) & 7u)) {
             rect = true;
@@ -1856,6 +1869,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
             to = src;
         }
         sweet_video_unlink(to);
+        to->kwritten++;                         /* relish107 */
         int rotDir = sweet_scaler_rot;
         if (transposed && (sweet_scaler_u32(in + 0x20) & 7u) == 7u) rotDir = 3 - sweet_scaler_rot;
         if (transposed || sameSizeTransform) {

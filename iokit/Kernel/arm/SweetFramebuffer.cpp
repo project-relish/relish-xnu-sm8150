@@ -46,6 +46,7 @@ extern "C" uint32_t redwood_gpu_last(void);                                     
 extern "C" bool redwood_gpu_ready(void);
 extern "C" int sweet_gpu_window_alloc(uint64_t bytes, uint64_t *base);         /* 0144 */
 extern "C" int sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t npages);
+extern "C" void sweet_gpu_unmap_at(uint64_t iova, uint64_t bytes);              /* relish106 */
 extern "C" uint32_t sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, bool *busy);
 extern "C" int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
 extern "C" int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);   /* 0144 */
@@ -515,11 +516,12 @@ extern "C" void sweet_hid_set_clamshell(int active, uint32_t width, uint32_t hei
 #define FBDP_W                  1920u
 #define FBDP_H                  1080u
 #define FBDP_MDP_PA             0x0ae02000ull   /* base for CTL1 and DMA0 */
-#define FBDP_MDP_BYTES          0x24000u
+#define FBDP_MDP_BYTES          0x26000u
 #define FBDP_CTL1_FLUSH         0x0218u
 #define FBDP_DMA0_SRC_SIZE      0x23000u
 #define FBDP_DMA0_SRC0          0x23014u
 #define FBDP_DMA0_STRIDE        0x23024u
+#define FBDP_DMA1_SRC0          0x25014u        /* the right half, when dpaux uses two mixers (sweet_fbdp_dual) */
 #define FBDP_SPLASH_PA          0x9d200000ull   /* cont-splash 0x9c000000 + 0x1200000 */
 #define FBDP_SPLASH_END         0x9e400000ull   /* cont-splash end (0x2400000 long) */
 static uint32_t sweet_fbdp_mode;                /* boot-arg sweetfb_dp (macOS default 1: DP allowed) */
@@ -535,6 +537,7 @@ static int sweet_fbdp_on;                       /* kern.sweet_fb_dp_on */
  */
 static uint32_t sweet_fbdp_w = FBDP_W, sweet_fbdp_h = FBDP_H, sweet_fbdp_mhz = 60000;
 static int sweet_fbdp_retiming;
+static uint32_t sweet_fbdp_dual;                /* 1: left half DMA0/LM2, right half DMA1/LM3 (2560x1440 at 120 Hz: more than one pipe draws at 460 MHz) */
 struct sweet_fbdp_modeent {
 	uint32_t w, h, mhz;
 	bool pref;
@@ -567,6 +570,365 @@ static struct {
 } sweet_fbdp;
 
 /*
+ * relish106: docked frames copied by the GPU (fbdp_gpu_frame, below the panel's blit). How the frames were made, and how long from the
+ * swap to the flip: kern.sweet_fb_dp_frames.
+ */
+enum {
+	FBDPG_SHOWN,            /* by the GPU */
+	FBDPG_OFF,              /* kern.sweet_fb_dp_gpu=0, or no GPU */
+	FBDPG_LAYERS,           /* not the desktop alone, or with one small unscaled layer (the cursor) over it */
+	FBDPG_RECT,             /* scaled, moved or smaller than the desktop */
+	FBDPG_SURFACE,          /* not a BGRA surface, or too small for its rectangle */
+	FBDPG_PITCH,            /* rows or a start the blit cannot address (64 bytes) */
+	FBDPG_MAP,              /* no GPU address for the surface or the DP buffers */
+	FBDPG_BUSY,             /* an earlier blit that never ended, or the ring full */
+	FBDPG_LATE,             /* the blit did not end in time */
+	FBDPG_FLIP,             /* the flip before not taken yet */
+	FBDPG_WRONG,            /* the copy is not what the surface holds (fbout_check) */
+	FBDPG_TIMER,            /* shown by the vsync timer (kern.sweet_fb_dp_at_swap=0) */
+	FBDPG_MOVED,            /* not a CPU frame: only the cursor changed, the desktop stayed as it was */
+	FBDPG_COUNT
+};
+static struct {
+	uint64_t frames[FBDPG_COUNT];
+	uint64_t n[3], ns[3], max_ns[3];        /* swap to flip: [0] GPU frames, [1] CPU frames, [2] cursor only */
+	uint64_t blended;                       /* GPU frames whose cursor the CPU blended in (no pipe for it) */
+} sweet_fbdp_frames[2];                         /* [0] the monitor, [1] relish107: the phone's panel */
+static void fbdp_gpu_drop(void);
+static void sweet_fbdp_quiet(void);
+
+/*
+ * relish107: the same for the phone's own panel, undocked. Every macOS frame there was composed and copied by the CPU into the one buffer the
+ * panel is refreshed from. Now, as iOS does it (fbflip_*): two buffers, the panel's own and the upper half of the splash region (the DP buffers'
+ * place: only one of the two is in use, fbpan_home), the GPU copies the desktop into the hidden one, turned and enlarged as the boot-args ask, and
+ * VIG0 and VIG1 are pointed at it. Self-contained: sweet_fbflip stays off on macOS, and after fbpan_home everything is as before relish107.
+ * The panel must never stay black or old: a flip not taken within 100 ms, a display not set up as known, copies that come out wrong (fbout_check)
+ * or do not end: back to the CPU path by itself (broken), until kern.sweet_fb_panel_gpu=1 is written again.
+ */
+static int sweet_fbpan_on = 1, sweet_fbpan_cursor_on = 1;
+static struct {
+	bool active;                    /* the pipes are ours (under the present lock) */
+	bool broken;
+	const char *why;
+	unsigned front;
+	uint32_t pending;               /* CTL0 flush bits not seen to be taken */
+	unsigned bad;                   /* copies in a row that did not work */
+	uint64_t hold;                  /* not before this time (mach_absolute_time): dpaux at work, or a start that failed */
+} sweet_fbpan;
+/* where frames go: set by fbdp_layout or fbpan_start, under the present lock */
+static struct {
+	bool panel;
+	uint32_t w, h;                  /* the desktop */
+	uint32_t pw, ph, pitch;         /* the buffers */
+	uint32_t rot, k;                /* as fRot (0, 1, 3), and how many times larger; 0 and 1 for DP */
+	uint64_t pa[2];
+	uint8_t *cpu[2];
+	unsigned checks, wrong;         /* copies still to be compared, and those found wrong */
+} sweet_fbout;
+#define FBPAN_CTL0              0x01000u
+#define FBPAN_VIG0              0x04000u
+#define FBPAN_VIG1              0x06000u
+#define FBPAN_LM0               0x44000u
+#define FBPAN_LM1               0x45000u
+#define FBPAN_CHECKS            30
+
+/* a rectangle of the desktop on the buffers */
+static void
+fbout_rect(int32_t *x, int32_t *y, uint32_t *w, uint32_t *h)
+{
+	const int32_t k = (int32_t)sweet_fbout.k, ox = *x, oy = *y, ow = (int32_t)*w, oh = (int32_t)*h;
+	if (sweet_fbout.rot == 0) {
+		*x = ox * k;
+		*y = oy * k;
+	} else if (sweet_fbout.rot == 1) {
+		*x = (int32_t)sweet_fbout.pw - (oy + oh) * k;
+		*y = ox * k;
+	} else {
+		*x = oy * k;
+		*y = (int32_t)sweet_fbout.ph - (ox + ow) * k;
+	}
+	*w = (uint32_t)((sweet_fbout.rot ? oh : ow) * k);
+	*h = (uint32_t)((sweet_fbout.rot ? ow : oh) * k);
+}
+
+/* the pixel (lx, ly) of a w x h picture that its turned and enlarged copy shows at (bx, by): fRotA, fRotB */
+static inline void
+fbout_from(uint32_t w, uint32_t h, uint32_t bx, uint32_t by, uint32_t *lx, uint32_t *ly)
+{
+	const uint32_t k = sweet_fbout.k;
+	if (sweet_fbout.rot == 0) {
+		*lx = bx / k;
+		*ly = by / k;
+	} else if (sweet_fbout.rot == 1) {
+		*lx = by / k;
+		*ly = h - 1 - bx / k;
+	} else {
+		*lx = w - 1 - by / k;
+		*ly = bx / k;
+	}
+}
+
+/*
+ * relish106: the hardware cursor. macOS sends its cursor as a second layer (128x128, premultiplied BGRA), so nearly every docked frame has two. It
+ * gets a display pipe of its own above the desktop: DMA2 on LM2, and DMA3 on LM3 for the right half of a two-mixer mode. Free: the panel has VIG0
+ * and VIG1, the desktop DMA0 and DMA1, sweet_mdpwb VIG2 (and VIG3 on iOS); fbdpc_ready looks at the other CTLs before the first use.
+ * Registers as the panel's video layer (sweet_mdpwb.c) and Linux (dpu_hw_ctl.c: DMA2 and DMA3 are bits 3:0 and 7:4 of LAYER_EXT2, flush bits 24, 25).
+ * All of it under the present lock. kern.sweet_fb_dp_cursor=0: the CPU blends it into the frame.
+ */
+#define FBDPC_MDP_PA            0x0ae01000ull
+#define FBDPC_MDP_BYTES         0x48000u
+#define FBDPC_CTL1              0x01200u
+#define FBDPC_LM2               0x46000u
+#define FBDPC_LM3               0x47000u
+#define FBDPC_DMA0              0x24000u
+#define FBDPC_DMA1              0x26000u
+#define FBDPC_DMA2              0x28000u
+#define FBDPC_DMA3              0x2a000u
+#define FBDPC_MAX               256u
+static int sweet_fbdp_cursor_on = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_fb_dp_cursor, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fbdp_cursor_on, 0,
+    "SweetFramebuffer DP: the cursor on a display pipe of its own (1) or blended into the frame (0)");
+static struct {
+	volatile uint32_t *mdp;
+	uint32_t *next, *shadow;        /* FBDPC_MAX squared: the pixels wanted, and those in buffer shadow_buf */
+	uint32_t shadow_w, shadow_h, side;      /* side: the buffers are side x side pixels; 0: no room for them */
+	unsigned shadow_buf, scan;      /* scan: the buffer the pipes read */
+	uint64_t pa[2];
+	uint8_t *cpu[2];
+	uint32_t ext[2];                /* LAYER_EXT2 of LM2 and LM3 as last written */
+	uint32_t pending;               /* flush bits written for the cursor and not seen to be taken */
+	bool checked, broken;
+} sweet_fbdpc;
+/* what WindowServer had written when it swapped: the frame waiting (under fLock), and the one taken (under the present lock) */
+struct sweet_fbdp_work {
+	int pid;
+	uint32_t submits, fence;        /* its GPU jobs so far and the last of them */
+};
+static struct sweet_fbdp_work sweet_fbdp_pend, sweet_fbdp_taken;
+static uint32_t sweet_fbdp_scaled;      /* pictures the scaler has written (sweet_video_unlink) */
+/* the desktop in the buffer on screen, when nothing else is in it */
+static struct {
+	bool valid;
+	bool moved;                     /* shown again since for the cursor alone: the vsync timer looks for late drawing */
+	uint32_t late;
+	uint32_t id, sx, sy, pitch, offset, seed, scaled;
+	uint64_t pa0;
+	struct sweet_fbdp_work work;
+} sweet_fbdp_desk;
+
+/* the two cursor buffers: behind the DP buffers in the splash region, which the display controller reads anyway; used: bytes taken there */
+static void
+fbdpc_layout(uint64_t used)
+{
+	const uint64_t region = FBDP_SPLASH_END - FBDP_SPLASH_PA, at = (used + 0xffffull) & ~0xffffull;
+	const uint64_t left = at < region ? region - at : 0;
+	sweet_fbdpc.side = left >= 2 * 256 * 256 * 4 ? 256 : left >= 2 * 128 * 128 * 4 ? 128 : 0;
+	for (unsigned i = 0; i < 2; i++) {
+		const uint64_t off = at + (uint64_t)i * sweet_fbdpc.side * sweet_fbdpc.side * 4;
+		sweet_fbdpc.pa[i] = FBDP_SPLASH_PA + off;
+		sweet_fbdpc.cpu[i] = sweet_fbdp.regcpu + off;
+	}
+	sweet_fbdpc.shadow_w = 0;       /* nothing known to be in them */
+}
+
+/* the DP desktop comes on (dpaux has cleared CTL1's layers), or the panel's path */
+static void
+fbdpc_reset(void)
+{
+	sweet_fbdpc.ext[0] = sweet_fbdpc.ext[1] = 0;
+	sweet_fbdpc.pending = 0;
+	sweet_fbdpc.shadow_w = 0;
+	sweet_fbdpc.checked = sweet_fbdpc.broken = false;
+	sweet_fbdp_desk.valid = sweet_fbdp_desk.moved = false;
+}
+
+static bool
+fbdpc_map(void)
+{
+	if (sweet_fbdpc.mdp == NULL) {
+		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(FBDPC_MDP_PA, FBDPC_MDP_BYTES, kIODirectionInOut);
+		IOMemoryMap *map = md != NULL ? md->map(kIOMapInhibitCache) : NULL;
+		if (map != NULL) {
+			sweet_fbdpc.mdp = (volatile uint32_t *)map->getVirtualAddress();        /* md and map stay for good */
+		} else {
+			OSSafeReleaseNULL(md);
+		}
+	}
+	return sweet_fbdpc.mdp != NULL;
+}
+
+/* can the pipes show it? */
+static bool
+fbdpc_ready(void)
+{
+	if (!(sweet_fbout.panel ? sweet_fbpan_cursor_on : sweet_fbdp_cursor_on) || sweet_fbdpc.broken || sweet_fbdpc.side == 0) {
+		return false;
+	}
+	if (sweet_fbdpc.next == NULL) {
+		sweet_fbdpc.next = (uint32_t *)IOMallocData(FBDPC_MAX * FBDPC_MAX * 4);
+	}
+	if (sweet_fbdpc.shadow == NULL) {
+		sweet_fbdpc.shadow = (uint32_t *)IOMallocData(FBDPC_MAX * FBDPC_MAX * 4);
+	}
+	(void)fbdpc_map();
+	if (sweet_fbdpc.next == NULL || sweet_fbdpc.shadow == NULL || sweet_fbdpc.mdp == NULL) {
+		sweet_fbdpc.broken = true;
+		return false;
+	}
+	if (!sweet_fbdpc.checked) {
+		sweet_fbdpc.checked = true;
+		for (uint32_t c = 0; c < 6; c++) {
+			for (uint32_t lm = 0; lm < 6; lm++) {
+				if (sweet_fbdpc.mdp[(0x1000u + 0x200u * c + 0x70u + 4 * lm) / 4] & 0xffu) {
+					sweet_fbdpc.broken = true;      /* DMA2 or DMA3 staged by someone else */
+				}
+			}
+		}
+		if (sweet_fbout.panel && sweet_fbdpc.mdp[FBPAN_LM1 / 4] != 0x80000000u) {
+			sweet_fbdpc.broken = true;      /* LM1 not the right half of a pair: one pipe does not reach across both */
+		}
+	}
+	return !sweet_fbdpc.broken;
+}
+
+/* w x h pixels of buffer buf from (sx, sy) on, at (ox, oy) of the mixer: DMA2 or DMA3, fetching as the desktop's own pipe does */
+static void
+fbdpc_pipe(uint32_t pipe, uint32_t like, unsigned buf, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, uint32_t ox, uint32_t oy)
+{
+	volatile uint32_t *mdp = sweet_fbdpc.mdp, *q = mdp + pipe / 4;
+	static const uint32_t as[] = { 0x48, 0x4c, 0x60, 0x64, 0x6c, 0x74, 0x78 };      /* fetch, danger, safe, creq */
+	const uint32_t size = h << 16 | w;
+	for (unsigned i = 0; i < sizeof(as) / sizeof(as[0]); i++) {
+		q[as[i] / 4] = mdp[(like + as[i]) / 4];
+	}
+	q[0x00 / 4] = size;
+	q[0x04 / 4] = sweet_fbdpc.side << 16 | sweet_fbdpc.side;
+	q[0x08 / 4] = sy << 16 | sx;
+	q[0x0c / 4] = size;
+	q[0x10 / 4] = oy << 16 | ox;
+	q[0x14 / 4] = (uint32_t)sweet_fbdpc.pa[buf];
+	q[0x18 / 4] = q[0x1c / 4] = q[0x20 / 4] = 0;
+	q[0x24 / 4] = sweet_fbdpc.side * 4;
+	q[0x28 / 4] = 0;
+	q[0x30 / 4] = 0x000237ffu;      /* BGRA 8888, linear, with alpha */
+	q[0x34 / 4] = 0x03020001u;
+	q[0x38 / 4] = 0x80000000u;      /* the pixel extension below holds */
+	q[0x3c / 4] = 0;
+	q[0x170 / 4] = 0;               /* one rectangle */
+	for (unsigned c = 0; c < 3; c++) {
+		q[(0x100 + 0x10 * c) / 4] = 0;
+		q[(0x104 + 0x10 * c) / 4] = 0;
+		q[(0x108 + 0x10 * c) / 4] = size;
+	}
+}
+
+/*
+ * relish107: on the panel. DMA2 alone, on both mixers, placed from the panel's left edge, as iOS's video layer has VIG3 (sweet_mdpwb.c): LM1 is
+ * marked as the right half and takes what lies there. The stage above the UI's (field 5): field 6, its blend registers at +0x80.
+ */
+static uint32_t
+fbpan_program(bool on, int32_t x, int32_t y, uint32_t w, uint32_t h, unsigned buf)
+{
+	volatile uint32_t *mdp = sweet_fbdpc.mdp;
+	const int32_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, pw = (int32_t)sweet_fbout.pw, ph = (int32_t)sweet_fbout.ph;
+	const int32_t x1 = x + (int32_t)w > pw ? pw : x + (int32_t)w, y1 = y + (int32_t)h > ph ? ph : y + (int32_t)h;
+	uint32_t flush = 0, ext = 0;
+	if (on && x1 > x0 && y1 > y0) {
+		fbdpc_pipe(FBDPC_DMA2, FBPAN_VIG0, buf, (uint32_t)(x0 - x), (uint32_t)(y0 - y), (uint32_t)(x1 - x0), (uint32_t)(y1 - y0),
+		    (uint32_t)x0, (uint32_t)y0);
+		ext = 6;
+		flush = 1u << 24;
+	}
+	if (ext != sweet_fbdpc.ext[0]) {
+		for (unsigned m = 0; m < 2; m++) {
+			const uint32_t lm = m ? FBPAN_LM1 : FBPAN_LM0;
+			mdp[(lm + 0x84) / 4] = 0x00ff00ffu;
+			mdp[(lm + 0x80) / 4] = 0x600u;          /* premultiplied: cursor + desktop * (1 - its alpha) */
+			mdp[(FBPAN_CTL0 + 0x70 + 4 * m) / 4] = ext;
+			sweet_fbdpc.ext[m] = ext;
+		}
+		flush |= 1u << 17 | 1u << 7 | 1u << 6;          /* CTL, LM1, LM0 */
+	}
+	if (on) {
+		sweet_fbdpc.scan = buf;
+	}
+	return flush;
+}
+
+/*
+ * The cursor's place and pixels (w x h of buffer buf, its corner at x, y of the desktop, clipped here), or none: written to the pipes, nothing
+ * taken before the flush. Returns the flush bits. The bits of the flush before must have been taken.
+ */
+static uint32_t
+fbdpc_program(bool on, int32_t x, int32_t y, uint32_t w, uint32_t h, unsigned buf)
+{
+	volatile uint32_t *mdp = sweet_fbdpc.mdp;
+	if (mdp == NULL || (!on && sweet_fbdpc.ext[0] == 0 && sweet_fbdpc.ext[1] == 0)) {
+		return 0;
+	}
+	if (sweet_fbout.panel) {
+		return fbpan_program(on, x, y, w, h, buf);
+	}
+	const unsigned halves = sweet_fbdp_dual ? 2 : 1;
+	const int32_t part = (int32_t)(sweet_fbdp_w / halves), y0 = y < 0 ? 0 : y;
+	const int32_t y1 = y + (int32_t)h > (int32_t)sweet_fbdp_h ? (int32_t)sweet_fbdp_h : y + (int32_t)h;
+	/* as dpaux set up DMA1 (as the bootloader did the panel's right half): staged on both mixers or on LM3 only, placed from the desktop's left
+	 * edge or from the half's */
+	const bool both = halves == 2 && ((mdp[(FBDPC_CTL1 + 0x008) / 4] >> 21) & 7) != 0;
+	const uint32_t right = halves == 2 ? mdp[(FBDPC_DMA1 + 0x10) / 4] & 0xffffu : 0;
+	uint32_t flush = 0, ext[2] = { 0, 0 };
+	for (unsigned p = 0; on && p < halves; p++) {
+		const int32_t from = (int32_t)p * part;
+		const int32_t x0 = x < from ? from : x, x1 = x + (int32_t)w > from + part ? from + part : x + (int32_t)w;
+		if (x1 <= x0 || y1 <= y0) {
+			continue;
+		}
+		fbdpc_pipe(p ? FBDPC_DMA3 : FBDPC_DMA2, FBDPC_DMA0, buf, (uint32_t)(x0 - x), (uint32_t)(y0 - y), (uint32_t)(x1 - x0),
+		    (uint32_t)(y1 - y0), (uint32_t)(x0 - from) + (p ? right : 0), (uint32_t)y0);
+		const uint32_t stage = 2u << (4 * p);           /* the one above the base, where DMA0 and DMA1 are */
+		ext[p] |= stage;
+		if (both) {
+			ext[p ^ 1u] |= stage;
+		}
+		flush |= 1u << (24 + p);
+	}
+	if (ext[0] != sweet_fbdpc.ext[0] || ext[1] != sweet_fbdpc.ext[1]) {
+		for (unsigned p = 0; p < halves; p++) {
+			const uint32_t lm = p ? FBDPC_LM3 : FBDPC_LM2;
+			mdp[(lm + 0x24) / 4] = 0x00ff00ffu;
+			mdp[(lm + 0x20) / 4] = 0x600u;          /* premultiplied: cursor + desktop * (1 - its alpha) */
+			mdp[(FBDPC_CTL1 + 0x78 + 4 * p) / 4] = ext[p];
+			sweet_fbdpc.ext[p] = ext[p];
+		}
+		flush |= 1u << 17 | 1u << 8 | (halves == 2 ? 1u << 9 : 0);      /* CTL, LM2, LM3 */
+	}
+	if (on) {
+		sweet_fbdpc.scan = buf;
+	}
+	return flush;
+}
+
+/* off the screen, and seen to be: before an undock and before the buffers move */
+static void
+fbdpc_off(void)
+{
+	sweet_fbdp_desk.valid = sweet_fbdp_desk.moved = false;
+	if (sweet_fbout.panel) {
+		return;                 /* fbpan_home does it, on the panel's CTL */
+	}
+	volatile uint32_t *ctl = sweet_fbdp.mdp;
+	const uint32_t bits = fbdpc_program(false, 0, 0, 0, 0, 0);
+	if (bits != 0 && ctl != NULL) {
+		__asm__ volatile ("dsb sy" ::: "memory");
+		ctl[FBDP_CTL1_FLUSH / 4] = ctl[FBDP_CTL1_FLUSH / 4] | bits;
+		for (unsigned i = 0; i < 50 && (ctl[FBDP_CTL1_FLUSH / 4] & bits) != 0; i++) {
+			IOSleep(1);
+		}
+	}
+	sweet_fbdpc.pending = 0;
+}
+
+/*
  * The DP buffers for a w x h desktop (2026-12-14: any size, was 1920x1080 only). Both in the upper half of the
  * splash region when two fit (up to ~1920x1200); otherwise buffer 0 there and buffer 1 in the panel's own memory,
  * which nothing shows while docked (up to ~2560x1600). false: the size does not fit; nothing changed.
@@ -592,6 +954,8 @@ fbdp_layout(uint32_t w, uint32_t h)
 		IOLog("SWEET FB: DP: %ux%u does not fit the buffers (%llu KB each)\n", w, h, len >> 10);
 		return false;
 	}
+	fbdpc_off();                    /* relish106: no pipe on the old cursor buffers */
+	fbdp_gpu_drop();                /* ... and no blit into the old DP buffers from here on */
 	sweet_fbdp.pa[0] = FBDP_SPLASH_PA;
 	sweet_fbdp.cpu[0] = sweet_fbdp.regcpu;
 	sweet_fbdp.pa[1] = pa1;
@@ -601,8 +965,36 @@ fbdp_layout(uint32_t w, uint32_t h)
 	sweet_fbdp_h = h;
 	bzero(sweet_fbdp.cpu[0], (size_t)pitch * h);
 	bzero(sweet_fbdp.cpu[1], (size_t)pitch * h);
+	fbdpc_layout(pa1 == FBDP_SPLASH_PA + second ? second + len : len);
+	bzero(&sweet_fbout, sizeof(sweet_fbout));
+	sweet_fbout.w = sweet_fbout.pw = w;
+	sweet_fbout.h = sweet_fbout.ph = h;
+	sweet_fbout.pitch = pitch;
+	sweet_fbout.k = 1;
+	sweet_fbout.checks = FBPAN_CHECKS;
+	for (unsigned b = 0; b < 2; b++) {
+		sweet_fbout.pa[b] = sweet_fbdp.pa[b];
+		sweet_fbout.cpu[b] = sweet_fbdp.cpu[b];
+	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	IOLog("SWEET FB: DP: buffers %#llx and %#llx for %ux%u (pitch %u)\n", sweet_fbdp.pa[0], sweet_fbdp.pa[1], w, h, pitch);
+	return true;
+}
+
+static bool
+fbdp_region(void)
+{
+	if (sweet_fbdp.regcpu == NULL) {
+		IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(FBDP_SPLASH_PA, FBDP_SPLASH_END - FBDP_SPLASH_PA, kIODirectionInOut);
+		IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
+		if (map == NULL) {
+			IOLog("SWEET FB: DP: splash region %#llx not mapped\n", FBDP_SPLASH_PA);
+			OSSafeReleaseNULL(md);
+			return false;
+		}
+		sweet_fbdp.regmap = map;
+		sweet_fbdp.regcpu = (uint8_t *)map->getVirtualAddress();
+	}
 	return true;
 }
 
@@ -615,19 +1007,30 @@ fbdp_alloc(void)
 	 * this region (its IOMMU may map only the splash). 2026-12-09 v52: a contiguous IOBufferMemoryDescriptor below
 	 * 4 GB was not available at boot (pa 0). 2026-12-14: the whole upper half mapped once; fbdp_layout cuts it up.
 	 */
-	const uint64_t region = FBDP_SPLASH_END - FBDP_SPLASH_PA;
-	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(FBDP_SPLASH_PA, region, kIODirectionInOut);
-	IOMemoryMap *map = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
-	if (map == NULL) {
-		IOLog("SWEET FB: DP: splash region %#llx not mapped\n", FBDP_SPLASH_PA);
-		OSSafeReleaseNULL(md);
+	if (!fbdp_region()) {
 		return;
 	}
-	sweet_fbdp.regmap = map;
-	sweet_fbdp.regcpu = (uint8_t *)map->getVirtualAddress();
 	if (!fbdp_layout(sweet_fbdp_w, sweet_fbdp_h)) {
 		sweet_fbdp.pa[0] = sweet_fbdp.pa[1] = 0;
 	}
+}
+
+/* DMA0 (and DMA1: the right half) to this buffer at the next vsync; its pixels are in memory. cursor: fbdpc_program's bits, taken with it */
+static void
+fbdp_flip(unsigned back, uint32_t cursor)
+{
+	volatile uint32_t *mdp = sweet_fbdp.mdp;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mdp[FBDP_DMA0_SRC0 / 4] = (uint32_t)sweet_fbdp.pa[back];
+	if (sweet_fbdp_dual) {
+		mdp[FBDP_DMA1_SRC0 / 4] = (uint32_t)sweet_fbdp.pa[back] + sweet_fbdp_w / 2 * 4;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mdp[FBDP_CTL1_FLUSH / 4] = (1u << 11) | (sweet_fbdp_dual ? 1u << 12 : 0) | cursor;      /* SSPP DMA0, DMA1 */
+	sweet_fbdpc.pending = cursor;
+	sweet_fbdp_desk.valid = sweet_fbdp_desk.moved = false;  /* fbdp_gpu_frame knows better */
+	sweet_fbdp.front = back;
+	sweet_fbdp.flips++;
 }
 
 /* one composed 1920x1080 frame into the hidden buffer, then DMA0 flipped to it; false: not on */
@@ -653,12 +1056,7 @@ fbdp_present(const uint32_t *frame, uint32_t w, uint32_t h)
 	}
 	unsigned back = sweet_fbdp.front ^ 1u;
 	memcpy(sweet_fbdp.cpu[back], frame, (size_t)w * h * 4);
-	__asm__ volatile ("dsb sy" ::: "memory");
-	mdp[FBDP_DMA0_SRC0 / 4] = (uint32_t)sweet_fbdp.pa[back];
-	__asm__ volatile ("dsb sy" ::: "memory");
-	mdp[FBDP_CTL1_FLUSH / 4] = 1u << 11;     /* SSPP DMA0 */
-	sweet_fbdp.front = back;
-	sweet_fbdp.flips++;
+	fbdp_flip(back, fbdpc_program(false, 0, 0, 0, 0, 0));   /* the cursor is in the frame */
 	return true;
 }
 
@@ -672,6 +1070,71 @@ sysctl_sweet_fb_dp SYSCTL_HANDLER_ARGS
 	    sweet_fbdp.front, sweet_fbdp.flips, sweet_fbdp.waits, sweet_fbdp.dropped);
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
+/* a line of its own: dpaux reads kern.sweet_fb_dp into 256 bytes. Any write starts the counting again. */
+static int
+sysctl_sweet_fb_dp_frames SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1)
+	const unsigned panel = arg2 != 0;
+	if (req->newptr != USER_ADDR_NULL) {
+		bzero(&sweet_fbdp_frames[panel], sizeof(sweet_fbdp_frames[panel]));
+		return 0;
+	}
+	const uint64_t *f = sweet_fbdp_frames[panel].frames;
+	uint64_t cpu = 0, us[3], max[3];
+	for (unsigned i = FBDPG_OFF; i < FBDPG_MOVED; i++) {
+		cpu += f[i];
+	}
+	for (unsigned i = 0; i < 3; i++) {
+		us[i] = sweet_fbdp_frames[panel].n[i] ? sweet_fbdp_frames[panel].ns[i] / sweet_fbdp_frames[panel].n[i] / 1000 : 0;
+		max[i] = sweet_fbdp_frames[panel].max_ns[i] / 1000;
+	}
+	char state[160] = "";
+	if (panel) {
+		snprintf(state, sizeof(state), "%s%s%s, ", sweet_fbpan.active ? "on" : !sweet_fbpan_on ? "off" : sweet_fbpan.broken ? "gave up" : "waiting",
+		    sweet_fbpan.why != NULL ? ": " : "", sweet_fbpan.why != NULL ? sweet_fbpan.why : "");
+	}
+	const bool ours = sweet_fbout.panel == (panel != 0);
+	const char *pipe = !(panel ? sweet_fbpan_cursor_on : sweet_fbdp_cursor_on) ? "off" : !ours ? "idle" : sweet_fbdpc.broken ? "failed" :
+	    sweet_fbdpc.side == 0 ? "no room" : sweet_fbdpc.ext[0] | sweet_fbdpc.ext[1] ? "shown" : "idle";
+	char buf[800];
+	int n = snprintf(buf, sizeof(buf), "%sgpu %llu cursor only %llu cpu %llu (off %llu layers %llu rect %llu surface %llu pitch %llu map %llu busy %llu late %llu "
+	    "flip %llu wrong %llu timer %llu) cursor blended %llu pipe %s; swap to flip us: gpu avg %llu max %llu cursor only avg %llu max %llu "
+	    "cpu avg %llu max %llu", state, f[FBDPG_SHOWN], f[FBDPG_MOVED], cpu, f[FBDPG_OFF],
+	    f[FBDPG_LAYERS], f[FBDPG_RECT], f[FBDPG_SURFACE], f[FBDPG_PITCH], f[FBDPG_MAP], f[FBDPG_BUSY], f[FBDPG_LATE], f[FBDPG_FLIP],
+	    f[FBDPG_WRONG], f[FBDPG_TIMER], sweet_fbdp_frames[panel].blended, pipe, us[0], max[0], us[2], max[2], us[1], max[1]);
+	n = n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1;
+	return SYSCTL_OUT(req, buf, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp_frames, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_fb_dp_frames, "A",
+    "SweetFramebuffer DP: frames copied by the GPU, by the CPU and why, and the time from swap to flip");
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_panel_frames, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1, sysctl_sweet_fb_dp_frames, "A",
+    "SweetFramebuffer: the same for the phone's panel, undocked (relish107)");
+SYSCTL_INT(_kern, OID_AUTO, sweet_fb_panel_cursor, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fbpan_cursor_on, 0,
+    "SweetFramebuffer: the cursor on a display pipe of its own on the phone's panel (1) or blended into the frame (0)");
+static void fbpan_leave(uint64_t hold_ms);
+static void fbpan_home(void);
+static int
+sysctl_sweet_fb_panel_gpu SYSCTL_HANDLER_ARGS
+{
+#pragma unused(arg1, arg2)
+	int v = sweet_fbpan_on;
+	int err = sysctl_handle_int(oidp, &v, 0, req);
+	if (err != 0 || req->newptr == USER_ADDR_NULL) {
+		return err;
+	}
+	sweet_fbpan_on = v != 0;
+	sweet_fbpan.broken = false;
+	sweet_fbpan.why = NULL;
+	sweet_fbpan.bad = 0;
+	if (!sweet_fbpan_on) {
+		fbpan_leave(0);
+	}
+	return 0;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_panel_gpu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_fb_panel_gpu, "I",
+    "SweetFramebuffer: undocked macOS frames copied by the GPU into a hidden buffer (1) or by the CPU as before (0)");
+
 SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_fb_dp, "A",
     "SweetFramebuffer DisplayPort desktop buffers");
 
@@ -688,6 +1151,8 @@ sysctl_sweet_fb_dp_on SYSCTL_HANDLER_ARGS
 		bool was = sweet_fbdp_active();
 		sweet_fbdp_on = 0;
 		sweet_fbdp_retiming = 0;
+		sweet_fbdp_quiet();     /* relish106 */
+		fbpan_leave(3000);      /* relish107: dpaux takes the DP path down now; its buffer is the panel's second one */
 		/* Restore absolute touch mapping as the external scanout is taken offline. */
 		sweet_hid_set_clamshell(0, 0, 0);
 		IOLog("SWEET FB: DP: off (%llu flips)\n", sweet_fbdp.flips);
@@ -711,15 +1176,20 @@ sysctl_sweet_fb_dp_on SYSCTL_HANDLER_ARGS
 	}
 	volatile uint32_t *mdp = sweet_fbdp.mdp;
 	uint32_t size = mdp[FBDP_DMA0_SRC_SIZE / 4], src = mdp[FBDP_DMA0_SRC0 / 4], stride = mdp[FBDP_DMA0_STRIDE / 4];
-	if (size != ((sweet_fbdp_h << 16) | sweet_fbdp_w) || stride != sweet_fbdp.pitch || (src != (uint32_t)sweet_fbdp.pa[0] &&
+	if (size != ((sweet_fbdp_h << 16) | (sweet_fbdp_dual ? sweet_fbdp_w / 2 : sweet_fbdp_w)) || stride != sweet_fbdp.pitch || (src != (uint32_t)sweet_fbdp.pa[0] &&
 	    src != (uint32_t)sweet_fbdp.pa[1])) {
 		IOLog("SWEET FB: DP: DMA0 not set up for the DP buffers (size %08x src %08x stride %u): not on\n", size, src,
 		    stride);
 		return EINVAL;
 	}
+	if (sweet_fbout.panel) {
+		fbpan_leave(3000);
+		return EBUSY;           /* no kern.sweet_fb_dp_mode before this: the buffers are not laid out for DP */
+	}
 	sweet_fbdp.front = src == (uint32_t)sweet_fbdp.pa[1] ? 1u : 0u;
 	bool retimed = sweet_fbdp_retiming != 0;
 	sweet_fbdp_retiming = 0;
+	fbdpc_reset();
 	sweet_fbdp_on = 1;
 	/* Switch the same touch stream before reporting the external scanout active. */
 	sweet_hid_set_clamshell(1, sweet_fbdp_w, sweet_fbdp_h);
@@ -744,6 +1214,13 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp_on, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
 static int sweet_fb_dp_at_swap = 1;
 SYSCTL_INT(_kern, OID_AUTO, sweet_fb_dp_at_swap, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_dp_at_swap, 0,
     "SweetFramebuffer DP: compose and flip a frame at its swap (1, default) or at the 60 Hz timer only (0)");
+/* relish106 */
+static int sweet_fbdp_gpu_on = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_fb_dp_gpu, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fbdp_gpu_on, 0,
+    "SweetFramebuffer DP: a frame of one layer that fills the desktop is copied by the GPU (1, default) or by the CPU (0)");
+static uint64_t sweet_fbdp_swapped;             /* when the pending frame was swapped (under fLock) */
+static int sweet_fbdp_worker_wake;              /* the event swap() wakes */
+static int sweet_fbdp_worker_running;           /* it takes every docked frame; the timer leaves them alone */
 #endif
 
 #if !XNU_TARGET_OS_OSX
@@ -1473,6 +1950,9 @@ fbvid_link_free(struct fbvid_link_s *l)
 void
 sweet_video_unlink(SweetSurface *copy)
 {
+#if XNU_TARGET_OS_OSX
+	__atomic_add_fetch(&sweet_fbdp_scaled, 1, __ATOMIC_RELEASE);    /* relish106: the scaler is about to write a picture */
+#endif
 	if (fbvid_link_lock == NULL || !fbvid_link_any) {
 		return;
 	}
@@ -1997,6 +2477,11 @@ sweet_fb_scanout_sample(AppleCLCD *fb, uint64_t tick)
  * when the display took it, and then shows the frame that came in meanwhile (the latest swap, fDirty), as the swap
  * itself would have. Runs on the work loop, like vsyncFired.
  */
+#if XNU_TARGET_OS_OSX
+static bool fbpan_wants(AppleCLCD *fb);
+static void fbpan_home(void);
+#endif
+
 void
 AppleCLCD::flipFired(OSObject *owner, IOTimerEventSource *sender)
 {
@@ -2253,6 +2738,9 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			if (fb->fPresentLock != NULL) {
 				IOLockLock(fb->fPresentLock);
 			}
+#if XNU_TARGET_OS_OSX
+			fbpan_home();           /* relish107: the panel's own buffer on screen, without a cursor over it */
+#endif
 			fbflip_for_cpu();
 			for (uint32_t y = 0; y < fb->fHeight; y++) {
 				bzero((void *)(fb->fPixels + (uint64_t)y * fb->fRowBytes), (size_t)fb->fWidth * 4);
@@ -2265,6 +2753,31 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		return;
 	}
 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+#if XNU_TARGET_OS_OSX
+	/* relish106: the DP present worker shows it (it may be waiting for the last flip: this thread would copy the frame by CPU meanwhile) */
+	if (flush && ((sweet_fbdp_on && sweet_fb_dp_at_swap) || fbpan_wants(fb)) && __atomic_load_n(&sweet_fbdp_worker_running, __ATOMIC_ACQUIRE)) {
+		flush = false;
+		thread_wakeup((event_t)&sweet_fbdp_worker_wake);
+	}
+	/*
+	 * A frame for the cursor alone left the desktop as it was, because WindowServer had drawn nothing since. Drawing that reached the GPU only
+	 * after that swap would stay unseen: three ticks without another swap, and the frame is shown again, whole.
+	 */
+	if ((sweet_fbdp_on || sweet_fbpan.active) && sweet_fbdp_desk.moved && !fb->fDirty) {
+		uint32_t last = 0;
+		const uint32_t submits = sweet_mtl_pid_submits(sweet_fbdp_pend.pid, &last);
+		if (submits == sweet_fbdp_pend.submits && last == sweet_fbdp_pend.fence) {
+			sweet_fbdp_desk.late = 0;
+		} else if (++sweet_fbdp_desk.late >= 3) {
+			sweet_fbdp_desk.late = 0;
+			sweet_fbdp_pend.submits = submits;
+			sweet_fbdp_pend.fence = fb->fPendingFence = last;
+			sweet_fbdp_swapped = mach_absolute_time();
+			fb->fDirty = true;
+			thread_wakeup((event_t)&sweet_fbdp_worker_wake);
+		}
+	}
+#endif
 	/*
 	 * 0145: with Metal (sweetmtl=2) backboardd swaps once CoreAnimation has submitted a frame, not once
 	 * the GPU has drawn it (eagl.c finished every frame first): the copy below showed frames half drawn
@@ -2346,6 +2859,13 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 				return;
 			}
 			/* 2026-12-13: under the present lock (a DP frame at swap composes in fCompose too) */
+#if XNU_TARGET_OS_OSX
+			if (sweet_fbdp_on) {
+				sweet_fbdp_frames[0].frames[FBDPG_TIMER]++;
+			} else if (!sweet_fbdp_active()) {
+				sweet_fbdp_frames[1].frames[FBDPG_TIMER]++;
+			}
+#endif
 			if (!flipped) {
 				if (fb->fPresentLock != NULL) {
 					IOLockLock(fb->fPresentLock);
@@ -2451,9 +2971,57 @@ static uint32_t sweet_fb_persist_logged;
  * a swap), and its frames came every 45-50 ms instead of 24. Now swap() only wakes this kernel thread, which takes the
  * newest pending frame, waits for its GPU work (at most 50 ms), composes and flips; SwapWait waits for that, not for
  * a timer tick.
+ * relish106: the desktop is copied by the GPU (fbdp_gpu_frame), behind its own drawing on the ring, the cursor has a pipe of its own, and this
+ * thread waits for the copy. The present lock is held from the frame's choice to its flip: a mode change or an undock, which take it
+ * too, find no copy running.
  */
-static int sweet_fbdp_worker_wake;      /* the event swap() wakes */
 static int sweet_fbdp_worker_started;
+
+static unsigned fbdp_gpu_frame(AppleCLCD *fb, const uint8_t *rec);
+static bool fbpan_begin(AppleCLCD *fb);
+static void fbpan_cpu(AppleCLCD *fb, const uint8_t *rec);
+
+/* the last flip taken, the cursor's too (or 50 ms gone): only then are the hidden buffers off the screen. Asleep between looks. */
+static void
+fbdp_wait_taken(void)
+{
+	if (sweet_fbpan.active) {
+		volatile uint32_t *pan = sweet_fbdpc.mdp;
+		uint64_t end = 0;
+		clock_interval_to_deadline(100, NSEC_PER_MSEC, &end);
+		while (sweet_fbpan.active && (pan[(FBPAN_CTL0 + 0x18) / 4] & sweet_fbpan.pending) && mach_absolute_time() < end) {
+			uint64_t until = 0;
+			clock_interval_to_deadline(200, NSEC_PER_USEC, &until);
+			assert_wait_deadline((event_t)&sweet_fbdp_worker_started, THREAD_UNINT, until);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
+		return;
+	}
+	volatile uint32_t *mdp = sweet_fbdp.mdp;
+	uint64_t end = 0;
+	clock_interval_to_deadline(50, NSEC_PER_MSEC, &end);
+	bool waited = false;
+	const uint32_t cursor = sweet_fbdpc.pending;
+	while (mdp != NULL && sweet_fbdp_on && (mdp[FBDP_CTL1_FLUSH / 4] & (1u << 11 | cursor)) && mach_absolute_time() < end) {
+		uint64_t until = 0;
+		clock_interval_to_deadline(200, NSEC_PER_USEC, &until);
+		assert_wait_deadline((event_t)&sweet_fbdp_worker_started, THREAD_UNINT, until);
+		thread_block(THREAD_CONTINUE_NULL);
+		waited = true;
+	}
+	if (waited) {
+		sweet_fbdp.waits++;
+	}
+	if (mdp != NULL && sweet_fbdp_on && cursor != 0) {
+		const uint32_t left = mdp[FBDP_CTL1_FLUSH / 4];
+		if ((left & (1u << 11 | cursor)) == 0) {
+			sweet_fbdpc.pending = 0;
+		} else if ((left & (1u << 11)) == 0) {
+			sweet_fbdpc.broken = true;      /* the desktop's was taken, the cursor's was not: blended from now on, until the next dock */
+			sweet_fbdpc.pending = 0;
+		}
+	}
+}
 
 static void
 sweet_fbdp_worker(void *arg, wait_result_t wr __unused)
@@ -2466,13 +3034,11 @@ sweet_fbdp_worker(void *arg, wait_result_t wr __unused)
 		return;
 	}
 	IOLog("SWEET FB: DP present worker running\n");
+	__atomic_store_n(&sweet_fbdp_worker_running, 1, __ATOMIC_RELEASE);
 	for (;;) {
 		IOLockLock(fb->fLock);
-		bool have = fb->fDirty && !fb->fPowerOff && sweet_fbdp_on && sweet_fb_dp_at_swap;
-		uint32_t fence = fb->fPendingFence;
-		if (have) {
-			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
-		} else {
+		bool have = fb->fDirty && !fb->fPowerOff && ((sweet_fbdp_on && sweet_fb_dp_at_swap) || fbpan_wants(fb));
+		if (!have) {
 			assert_wait((event_t)&sweet_fbdp_worker_wake, THREAD_UNINT);
 		}
 		IOLockUnlock(fb->fLock);
@@ -2480,25 +3046,52 @@ sweet_fbdp_worker(void *arg, wait_result_t wr __unused)
 			thread_block(THREAD_CONTINUE_NULL);
 			continue;
 		}
-		if (fence != 0) {
-			(void)sweet_gpu_wait_fence_ns(fence, 50000000ull);
-		}
+		/* relish106: first the flip before this one, then the newest frame there is by now */
+		fbdp_wait_taken();
+		uint32_t fence = 0;
+		uint64_t swapped = 0;
 		IOLockLock(fb->fPresentLock);
 		IOLockLock(fb->fLock);
-		bool still = fb->fDirty && memcmp(fb->fPending, rec, SWEET_FB_SWAP_REC_SIZE) == 0;
-		if (still) {
+		have = fb->fDirty && !fb->fPowerOff && ((sweet_fbdp_on && sweet_fb_dp_at_swap) || fbpan_wants(fb));
+		if (have) {
+			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
+			fence = fb->fPendingFence;
+			swapped = sweet_fbdp_swapped;
+			sweet_fbdp_taken = sweet_fbdp_pend;
 			fb->fDirty = false;
 		}
 		IOLockUnlock(fb->fLock);
-		if (still && !fb->presentComposed(rec)) {
-			fb->present(rec);
+		if (have) {
+			const uint64_t flips = sweet_fbdp.flips;
+			const bool panel = !sweet_fbdp_active();        /* relish107 */
+			const unsigned why = panel && !fbpan_begin(fb) ? (unsigned)FBDPG_OFF : fbdp_gpu_frame(fb, rec);
+			if (why != FBDPG_SHOWN && why != FBDPG_MOVED) {
+				if (fence != 0) {
+					(void)sweet_gpu_wait_fence_ns(fence, 50000000ull);
+				}
+				if (panel) {
+					fbpan_cpu(fb, rec);
+				} else if (!fb->presentComposed(rec)) {
+					fb->present(rec);
+				}
+			}
+			if (panel || sweet_fbdp.flips != flips || why == FBDPG_MOVED) {
+				const unsigned c = why == FBDPG_SHOWN ? 0 : why == FBDPG_MOVED ? 2 : 1;
+				uint64_t ns = 0;
+				absolutetime_to_nanoseconds(mach_absolute_time() - swapped, &ns);
+				sweet_fbdp_frames[panel].frames[why]++;
+				sweet_fbdp_frames[panel].n[c]++;
+				sweet_fbdp_frames[panel].ns[c] += ns;
+				if (ns > sweet_fbdp_frames[panel].max_ns[c]) {
+					sweet_fbdp_frames[panel].max_ns[c] = ns;
+				}
+			}
 		}
 		IOLockUnlock(fb->fPresentLock);
-		if (still) {
+		if (have) {
 			sweet_fb_stats.at_swap++;
 			fb->shown(rec);
 		}
-		/* not still: a newer frame came meanwhile; the loop takes it */
 	}
 }
 #endif
@@ -2562,6 +3155,17 @@ AppleCLCD::swap(const uint8_t *rec_in)
 	 * it. Wait for it briefly (sweetfbsync); count it either way.
 	 */
 	uint32_t fence = redwood_gpu_last();
+#if XNU_TARGET_OS_OSX
+	/* relish106: the same desktop surface again, docked: a frame for the cursor has no drawing to wait for (late drawing: the vsync timer looks) */
+	struct sweet_fbdp_work work = { 0, 0, 0 };
+	bool still = false;
+	if ((sweet_fbdp_on || sweet_fbpan.active) && sweet_fbdp_desk.valid) {
+		const uint32_t low = sweet_fb_high_on_top ? 0 : 1;
+		IOLockLock(fLock);
+		still = get32(rec, 0x54 + 4 * low) != 0 && get32(rec, 0x54 + 4 * low) == get32(fPending, 0x54 + 4 * low);
+		IOLockUnlock(fLock);
+	}
+#endif
 	if (sweet_fb_metal) {
 		int pid = proc_selfpid();
 		uint32_t pidFence = 0;
@@ -2569,7 +3173,11 @@ AppleCLCD::swap(const uint8_t *rec_in)
 		if (submits != 0) {
 			if (submits == fSwapSubmits) {
 				sweet_fb_stats.nowork++;
+#if XNU_TARGET_OS_OSX
+				if (sweet_fb_sync && !still) {
+#else
 				if (sweet_fb_sync) {
+#endif
 					uint64_t deadline = 0;
 					clock_interval_to_deadline(4, NSEC_PER_MSEC, &deadline);
 					while (submits == fSwapSubmits && mach_absolute_time() < deadline) {
@@ -2582,6 +3190,11 @@ AppleCLCD::swap(const uint8_t *rec_in)
 				}
 			}
 			fSwapSubmits = submits;
+#if XNU_TARGET_OS_OSX
+			work.pid = pid;
+			work.submits = submits;
+			work.fence = pidFence;
+#endif
 			if (sweet_fb_sync && pidFence != 0) {
 				fence = pidFence;
 			}
@@ -2601,6 +3214,11 @@ AppleCLCD::swap(const uint8_t *rec_in)
 	}
 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
 	fDirty = true;
+#if XNU_TARGET_OS_OSX
+	sweet_fbdp_swapped = mach_absolute_time();
+	sweet_fbdp_pend = work;
+	sweet_fbdp_desk.late = 0;
+#endif
 	fPendingFence = fence;
 	fFenceTicks = 0;
 	IOLockUnlock(fLock);
@@ -2652,7 +3270,7 @@ AppleCLCD::swap(const uint8_t *rec_in)
 	}
 #if XNU_TARGET_OS_OSX
 	/* DP frames at swap: the present worker (sweet_fbdp_worker above) takes it; this thread goes on at once */
-	if (sweet_fbdp_on && sweet_fb_dp_at_swap && !fPowerOff && fPresentLock != NULL) {
+	if (((sweet_fbdp_on && sweet_fb_dp_at_swap) || fbpan_wants(this)) && !fPowerOff && fPresentLock != NULL) {
 		int zero = 0;
 		if (__atomic_compare_exchange_n(&sweet_fbdp_worker_started, &zero, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
 			thread_t t = THREAD_NULL;
@@ -2995,6 +3613,743 @@ static const uint32_t fbgpu_init[][2] = {
 	{ 0x8e07, 0x10000000 },         /* RB_CCU_CNTL: sysmem, full CCU */
 };
 
+#if XNU_TARGET_OS_OSX
+/*
+ * relish106: a docked frame copied by the GPU. The CPU copied every DP frame twice (into fCompose, then into the hidden DP buffer): 3.4 ms at
+ * 1920x1080, and a frame at 120 Hz has 8.3 ms for more than twice the pixels. One layer that fills the desktop needs neither.
+ * The panel's blit (above, presentGPU) with a window of its own: 3840x1080 is 16.6 MB, which leaves nothing for what a surface has behind its
+ * rows in the panel's 16 MB slots; and the DP buffers come and go with the mode.
+ * 256 MB: +0 the commands (64 KB of the pool), +32 MB the two DP buffers, +96 MB five slots of 32 MB for WindowServer's surfaces.
+ * Everything here runs under the present lock, one blit at a time.
+ */
+#define FBDPG_BUF_OFF           0x2000000ull
+#define FBDPG_SLOT_OFF          0x6000000ull
+#define FBDPG_SLOT_BYTES        0x2000000ull
+#define FBDPG_SLOTS             5
+static struct {
+	bool tried, ok, mapped;
+	uint64_t win;
+	uint32_t *ib;                   /* CPU view (write-combined) */
+	uint64_t *pages;                /* FBDPG_SLOT_BYTES / 4K */
+	uint32_t fence;                 /* the blit that has not been seen to end; 0: none */
+	SweetSurface *held;             /* what it reads */
+	struct { uint32_t id; uint64_t pa0, len; } slot[FBDPG_SLOTS];
+	unsigned victim;
+} sweet_fbdpg;
+
+static bool
+fbdp_gpu_idle(uint64_t ns)
+{
+	if (sweet_fbdpg.fence != 0 && sweet_gpu_wait_fence_ns(sweet_fbdpg.fence, ns) != 0) {
+		return false;
+	}
+	sweet_fbdpg.fence = 0;
+	OSSafeReleaseNULL(sweet_fbdpg.held);
+	return true;
+}
+
+/* before the DP buffers move or go back to the panel: a blit into them ended, their GPU addresses gone (a hung one then has none to write to) */
+static void
+fbdp_gpu_drop(void)
+{
+	(void)fbdp_gpu_idle(200000000ull);
+	if (sweet_fbdpg.mapped) {
+		sweet_fbdpg.mapped = false;
+		sweet_gpu_unmap_at(sweet_fbdpg.win + FBDPG_BUF_OFF, 2 * FBDPG_SLOT_BYTES);
+	}
+}
+
+static bool
+fbdp_gpu_setup(void)
+{
+	if (!sweet_fbdpg.tried) {
+		uint32_t on = 1;
+		(void)PE_parse_boot_argn("sweetfbgpu", &on, sizeof(on));
+		if (on && !redwood_gpu_ready()) {
+			return false;           /* not yet */
+		}
+		sweet_fbdpg.tried = true;
+		uint64_t pa = 0;
+		IOMemoryDescriptor *md = NULL;
+		IOMemoryMap *map = NULL;
+		if (!on || (sweet_fbdpg.pages = IONew(uint64_t, FBDPG_SLOT_BYTES / 4096)) == NULL ||
+		    sweet_gpu_window_alloc(0x10000000ull, &sweet_fbdpg.win) || sweet_gpu_pool_alloc(0x10000, &pa) ||
+		    (md = IOMemoryDescriptor::withPhysicalAddress(pa, 0x10000, kIODirectionInOut)) == NULL ||
+		    (map = md->map(kIOMapWriteCombineCache)) == NULL) {
+			return false;
+		}
+		for (unsigned i = 0; i < 16; i++) {
+			sweet_fbdpg.pages[i] = pa + 4096ull * i;
+		}
+		if (sweet_gpu_map_at(sweet_fbdpg.win, sweet_fbdpg.pages, 16)) {
+			return false;
+		}
+		sweet_fbdpg.ib = (uint32_t *)map->getVirtualAddress();
+		bzero(sweet_fbdpg.ib, 0x10000);
+		sweet_fbdpg.ok = true;          /* md and map stay for good */
+	}
+	if (!sweet_fbdpg.ok) {
+		return false;
+	}
+	if (!sweet_fbdpg.mapped) {
+		const uint64_t len = round_page_64((uint64_t)sweet_fbout.pitch * sweet_fbout.ph);
+		if (len == 0 || len > FBDPG_SLOT_BYTES) {
+			return false;
+		}
+		sweet_fbdpg.mapped = true;      /* one of the two may be there when the other fails: fbdp_gpu_drop takes both */
+		for (unsigned b = 0; b < 2; b++) {
+			for (uint64_t off = 0; off < len; off += 4096) {
+				sweet_fbdpg.pages[off / 4096] = sweet_fbout.pa[b] + off;
+			}
+			if (sweet_gpu_map_at(sweet_fbdpg.win + FBDPG_BUF_OFF + b * FBDPG_SLOT_BYTES, sweet_fbdpg.pages, (uint32_t)(len / 4096))) {
+				fbdp_gpu_drop();
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+/* the GPU address of a surface's byte 0, or 0; no blit of ours runs */
+static uint64_t
+fbdp_gpu_surface(SweetSurface *s)
+{
+	IOByteCount seg = 0;
+	const uint64_t len = round_page_64(s->memory->getLength());
+	const uint64_t pa0 = s->memory->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+	if (pa0 == 0 || len > FBDPG_SLOT_BYTES) {
+		return 0;
+	}
+	for (unsigned i = 0; i < FBDPG_SLOTS; i++) {
+		if (sweet_fbdpg.slot[i].id == s->id && sweet_fbdpg.slot[i].pa0 == pa0 && sweet_fbdpg.slot[i].len == len) {
+			return sweet_fbdpg.win + FBDPG_SLOT_OFF + i * FBDPG_SLOT_BYTES;
+		}
+	}
+	uint32_t n = 0;
+	for (uint64_t off = 0; off < len; off += 4096, n++) {
+		addr64_t pa = s->memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
+		if (pa == 0 || (pa & 4095)) {
+			return 0;
+		}
+		sweet_fbdpg.pages[n] = pa;
+	}
+	const unsigned i = sweet_fbdpg.victim++ % FBDPG_SLOTS;
+	const uint64_t va = sweet_fbdpg.win + FBDPG_SLOT_OFF + i * FBDPG_SLOT_BYTES;
+	sweet_fbdpg.slot[i].id = 0;
+	if (sweet_gpu_map_at(va, sweet_fbdpg.pages, n)) {
+		return 0;
+	}
+	sweet_fbdpg.slot[i].id = s->id;
+	sweet_fbdpg.slot[i].pa0 = pa0;
+	sweet_fbdpg.slot[i].len = len;
+	return va;
+}
+
+/* w x h pixels from (sx, sy) of the source over a whole buffer, turned and enlarged as it wants: the commands, as presentGPU has them; how many */
+static uint32_t
+fbdp_gpu_commands(uint64_t src, uint32_t sw, uint32_t sh, uint32_t spitch, uint32_t sx, uint32_t sy, uint32_t w, uint32_t h, uint64_t dst, uint32_t dpitch)
+{
+	const uint64_t border = sweet_fbdpg.win + 0x8000, ts = border + 0x100;
+	uint32_t *dw = sweet_fbdpg.ib, n = 0;
+#define EV(e)           do { dw[n++] = fbgpu_pkt7(0x46, 1); dw[n++] = (e); } while (0)
+#define EV_TS(e)        do { dw[n++] = fbgpu_pkt7(0x46, 4); dw[n++] = (e); dw[n++] = (uint32_t)ts; \
+	                     dw[n++] = (uint32_t)(ts >> 32); dw[n++] = 0; } while (0)
+#define REG(r, v)       do { dw[n++] = fbgpu_pkt4((r), 1); dw[n++] = (v); } while (0)
+#define REG64(r, v)     do { dw[n++] = fbgpu_pkt4((r), 2); dw[n++] = (uint32_t)(v); dw[n++] = (uint32_t)((v) >> 32); } while (0)
+	EV(0x31);                               /* CACHE_INVALIDATE */
+	REG(0xbb08, 0xfffff);                   /* SP_UPDATE_CNTL */
+	dw[n++] = fbgpu_pkt7(0x26, 0);          /* CP_WAIT_FOR_IDLE */
+	for (unsigned i = 0; i < sizeof(fbgpu_init) / sizeof(fbgpu_init[0]); i++) {
+		REG(fbgpu_init[i][0], fbgpu_init[i][1]);
+	}
+	REG64(0xb302, border);                  /* TPL1_GFX_BORDER_COLOR_BASE */
+	REG64(0xb180, border);                  /* TPL1_CS_BORDER_COLOR_BASE */
+	EV_TS(0x1d);                            /* PC_CCU_FLUSH_COLOR_TS */
+	EV(0x19);                               /* PC_CCU_INVALIDATE_COLOR */
+	EV(0x31);
+	dw[n++] = fbgpu_pkt7(0x26, 0);
+	REG(0x8c01, 0);                         /* RB_A2D_PIXEL_CNTL: no blend */
+	/* ROTATE in bits 2:0 is fRot itself: 1 (90) shows source (y, h - 1 - x), 3 (270) source (w - 1 - y, x) (SweetM2Scaler.cpp) */
+	REG(0x8c00, 0x00f03000 | sweet_fbout.rot);      /* RB_A2D_BLT_CNTL: 8888 UNORM, mask f */
+	REG(0x8400, 0x00f03000 | sweet_fbout.rot);      /* GRAS_A2D_BLT_CNTL */
+	REG(0xacc0, 0xf180);                    /* SP_A2D_OUTPUT_INFO */
+	dw[n++] = fbgpu_pkt4(0x8405, 2);        /* GRAS_A2D_DEST_TL, _BR (inclusive) */
+	dw[n++] = 0;
+	dw[n++] = (sweet_fbout.pw - 1) | ((sweet_fbout.ph - 1) << 16);
+	dw[n++] = fbgpu_pkt4(0x8401, 4);        /* GRAS_A2D_SRC_XMIN..YMAX, 24.8 fixed, inclusive */
+	dw[n++] = sx << 8;
+	dw[n++] = (sx + w - 1) << 8;
+	dw[n++] = sy << 8;
+	dw[n++] = (sy + h - 1) << 8;
+	dw[n++] = fbgpu_pkt4(0xb4c0, 5);        /* TPL1_A2D_SRC_TEXTURE_INFO, SIZE, BASE, PITCH */
+	dw[n++] = 0x00500430;                   /* 8888, linear, WXYZ; nearest */
+	dw[n++] = sw | (sh << 15);
+	dw[n++] = (uint32_t)src;
+	dw[n++] = (uint32_t)(src >> 32);
+	dw[n++] = spitch << 3;
+	dw[n++] = fbgpu_pkt4(0xb4ca, 3);        /* TPL1_A2D_SRC_TEXTURE_FLAG_BASE, _PITCH */
+	dw[n++] = (uint32_t)src;
+	dw[n++] = (uint32_t)(src >> 32);
+	dw[n++] = 0;
+	dw[n++] = fbgpu_pkt4(0x8c17, 4);        /* RB_A2D_DEST_BUFFER_INFO, BASE, PITCH (64 B units) */
+	dw[n++] = 0x430;
+	dw[n++] = (uint32_t)dst;
+	dw[n++] = (uint32_t)(dst >> 32);
+	dw[n++] = dpitch >> 6;
+	dw[n++] = fbgpu_pkt4(0x8c20, 3);        /* RB_A2D_DEST_FLAG_BUFFER_BASE, _PITCH */
+	dw[n++] = (uint32_t)dst;
+	dw[n++] = (uint32_t)(dst >> 32);
+	dw[n++] = 0;
+	dw[n++] = fbgpu_pkt7(0x2c, 1);          /* CP_BLIT */
+	dw[n++] = 3;                            /* BLIT_OP_SCALE */
+	EV_TS(0x1d);                            /* PC_CCU_FLUSH_COLOR_TS */
+	EV_TS(0x1c);                            /* PC_CCU_FLUSH_DEPTH_TS */
+	EV_TS(0x04);                            /* CACHE_FLUSH_TS */
+#undef EV
+#undef EV_TS
+#undef REG
+#undef REG64
+	__asm__ volatile ("dsb sy" ::: "memory");
+	return n;
+}
+
+static inline uint32_t sweet_fb_over(uint32_t src, uint32_t dst);
+
+/* a layer's rectangles, checked: a plain BGRA surface shown one to one. Retained in s, or a reason */
+struct fbdp_layer {
+	SweetSurface *s;
+	uint32_t sx, sy, w, h, pitch;
+	int32_t dx, dy;
+	bool opaque;
+};
+static unsigned
+fbdp_layer_get(AppleCLCD *fb, const uint8_t *rec, uint32_t l, struct fbdp_layer *o)
+{
+	SweetSurface *s = sweet_surface_copy(get32(rec, 0x54 + 4 * l));
+	if (s == NULL || s == fb->fSurface || s->memory == NULL || !sweet_fb_gpu_bgra(s->pixelFormat) || s->bytesPerElement != 4 ||
+	    s->elementWidth != 1 || s->elementHeight != 1 || s->width >= 0x8000 || s->height >= 0x8000) {
+		OSSafeReleaseNULL(s);
+		return FBDPG_SURFACE;
+	}
+	const uint8_t *a = rec + 0x64 + 16 * l, *b = rec + 0xc4 + 16 * l;
+	uint32_t dw = get32(b, 8), dh = get32(b, 12);
+	o->sx = get32(a, 0);
+	o->sy = get32(a, 4);
+	o->w = get32(a, 8);
+	o->h = get32(a, 12);
+	o->dx = (int32_t)get32(b, 0);
+	o->dy = (int32_t)get32(b, 4);
+	o->pitch = sweet_fb_bpr(s);
+	o->opaque = sweet_fb_opaque_flag && rec[0x467 + l] != 0;
+	if (o->w == 0 || o->h == 0) {
+		o->w = s->width;
+		o->h = s->height;
+	}
+	if (dw == 0 || dh == 0) {
+		dw = o->w;
+		dh = o->h;
+	}
+	if (dw != o->w || dh != o->h) {
+		s->release();
+		return FBDPG_RECT;
+	}
+	if (o->sx > s->width || o->w > s->width - o->sx || o->sy > s->height || o->h > s->height - o->sy ||
+	    (uint64_t)s->offset + (uint64_t)(o->sy + o->h - 1) * o->pitch + (uint64_t)(o->sx + o->w) * 4 > s->memory->getLength()) {
+		s->release();
+		return FBDPG_SURFACE;
+	}
+	o->s = s;
+	return FBDPG_SHOWN;
+}
+
+/* the cursor's pixels into a buffer the pipes do not read, unless the one they read has them already; which. A pixel without alpha shows nothing. */
+static unsigned
+fbdpc_pixels(const struct fbdp_layer *c)
+{
+	const uint8_t *base = (const uint8_t *)(c->s->kernelAddress() + c->s->offset);
+	const uint32_t side = sweet_fbdpc.side;
+	uint32_t *px = sweet_fbdpc.next;
+	c->s->memory->performOperation(kIOMemoryIncoherentIOFlush, 0, c->s->memory->getLength());
+	bzero(px, (size_t)side * side * 4);
+	const uint32_t k = sweet_fbout.k, bw = (sweet_fbout.rot ? c->h : c->w) * k, bh = (sweet_fbout.rot ? c->w : c->h) * k;
+	for (uint32_t y = 0; y < bh; y++) {
+		for (uint32_t x = 0; x < bw; x++) {
+			uint32_t lx, ly;
+			fbout_from(c->w, c->h, x, y, &lx, &ly);
+			const uint32_t p = ((const uint32_t *)(base + (uint64_t)(c->sy + ly) * c->pitch))[c->sx + lx];
+			px[y * side + x] = c->opaque ? p | 0xff000000u : (p >> 24) != 0 ? p : 0;
+		}
+	}
+	const unsigned scan = sweet_fbdpc.scan;
+	if (sweet_fbdpc.shadow_w == c->w && sweet_fbdpc.shadow_h == c->h && sweet_fbdpc.shadow_buf == scan &&
+	    memcmp(px, sweet_fbdpc.shadow, (size_t)side * side * 4) == 0) {
+		return scan;
+	}
+	memcpy(sweet_fbdpc.cpu[scan ^ 1u], px, (size_t)side * side * 4);
+	sweet_fbdpc.next = sweet_fbdpc.shadow;
+	sweet_fbdpc.shadow = px;
+	sweet_fbdpc.shadow_w = c->w;
+	sweet_fbdpc.shadow_h = c->h;
+	sweet_fbdpc.shadow_buf = scan ^ 1u;
+	return scan ^ 1u;
+}
+
+/* no pipe: the cursor blended into the hidden buffer, over the desktop's pixels from its surface (the buffers are slow to read) */
+static void
+fbdpc_blend(const struct fbdp_layer *c, const struct fbdp_layer *d, unsigned back)
+{
+	const uint8_t *cbase = (const uint8_t *)(c->s->kernelAddress() + c->s->offset), *dbase = (const uint8_t *)d->s->kernelAddress();
+	int32_t x0 = c->dx < 0 ? 0 : c->dx, y0 = c->dy < 0 ? 0 : c->dy;
+	const int32_t x1 = c->dx + (int32_t)c->w > (int32_t)d->w ? (int32_t)d->w : c->dx + (int32_t)c->w;
+	const int32_t y1 = c->dy + (int32_t)c->h > (int32_t)d->h ? (int32_t)d->h : c->dy + (int32_t)c->h;
+	uint32_t out[FBDPC_MAX];
+	if (x1 <= x0 || y1 <= y0) {
+		return;
+	}
+	const uint32_t w = (uint32_t)(x1 - x0), h = (uint32_t)(y1 - y0);        /* the part on the desktop, from (x0, y0) */
+	const uint64_t at = (uint64_t)d->s->offset + (uint64_t)(d->sy + (uint32_t)y0) * d->pitch + (uint64_t)(d->sx + (uint32_t)x0) * 4;
+	c->s->memory->performOperation(kIOMemoryIncoherentIOFlush, 0, c->s->memory->getLength());
+	for (uint32_t y = 0; y < h; y++) {
+		d->s->memory->performOperation(kIOMemoryIncoherentIOFlush, at + (uint64_t)y * d->pitch, (size_t)w * 4);
+	}
+	cbase += (uint64_t)(c->sy + (uint32_t)(y0 - c->dy)) * c->pitch + (uint64_t)(c->sx + (uint32_t)(x0 - c->dx)) * 4;
+	int32_t bx = x0, by = y0;
+	uint32_t bw = w, bh = h;
+	fbout_rect(&bx, &by, &bw, &bh);
+	for (uint32_t y = 0; y < bh; y++) {
+		uint8_t *to = sweet_fbout.cpu[back] + (uint64_t)((uint32_t)by + y) * sweet_fbout.pitch + (uint64_t)(uint32_t)bx * 4;
+		for (uint32_t x = 0, n = 0; x < bw; x += n, n = 0) {
+			for (; n < FBDPC_MAX && x + n < bw; n++) {
+				uint32_t lx, ly;
+				fbout_from(w, h, x + n, y, &lx, &ly);
+				const uint32_t p = *(const uint32_t *)(cbase + (uint64_t)ly * c->pitch + (uint64_t)lx * 4), alpha = p >> 24;
+				const uint32_t under = *(const uint32_t *)(dbase + at + (uint64_t)ly * d->pitch + (uint64_t)lx * 4);
+				out[n] = c->opaque || alpha == 255u ? p : alpha != 0 ? sweet_fb_over(p, under) : under;
+			}
+			memcpy(to + (uint64_t)x * 4, out, (size_t)n * 4);
+		}
+	}
+}
+
+/*
+ * relish107: is the copy what the surface holds? 256 places of the first copies after a start: turning and enlarging in one blit was never seen on
+ * this GPU, and a wrong picture must not stay on a screen nobody can work at. false: a wrong one.
+ */
+static bool
+fbout_check(const struct fbdp_layer *d, unsigned back)
+{
+	if (sweet_fbout.checks == 0 || d->s->kernelAddress() == 0) {
+		return true;
+	}
+	sweet_fbout.checks--;
+	const uint8_t *base = (const uint8_t *)d->s->kernelAddress();
+	unsigned bad = 0;
+	uint32_t at = sweet_fbout.checks * 7919u + 1;
+	for (unsigned i = 0; i < 256; i++) {
+		at = at * 1664525u + 1013904223u;
+		const uint32_t x = (at >> 8) % sweet_fbout.pw, y = (at >> 12) % sweet_fbout.ph;
+		uint32_t lx, ly, a, b;
+		fbout_from(sweet_fbout.w, sweet_fbout.h, x, y, &lx, &ly);
+		const uint64_t off = (uint64_t)d->s->offset + (uint64_t)(d->sy + ly) * d->pitch + (uint64_t)(d->sx + lx) * 4;
+		d->s->memory->performOperation(kIOMemoryIncoherentIOFlush, off, 4);
+		memcpy(&a, base + off, 4);
+		memcpy(&b, sweet_fbout.cpu[back] + (uint64_t)y * sweet_fbout.pitch + (uint64_t)x * 4, 4);
+		bad += ((a ^ b) & 0x00ffffffu) != 0;
+	}
+	if (bad <= 16) {
+		return true;
+	}
+	sweet_fbout.wrong++;
+	return false;
+}
+
+/* the flip before has been taken: the hidden buffer is off the screen */
+static bool
+fbout_settled(void)
+{
+	if (sweet_fbout.panel) {
+		return (sweet_fbdpc.mdp[(FBPAN_CTL0 + 0x18) / 4] & sweet_fbpan.pending) == 0;
+	}
+	return (sweet_fbdp.mdp[FBDP_CTL1_FLUSH / 4] & (1u << 11)) == 0;
+}
+
+/* flush for the cursor alone */
+static void
+fbout_flush(uint32_t bits)
+{
+	__asm__ volatile ("dsb sy" ::: "memory");
+	if (sweet_fbout.panel) {
+		sweet_fbdpc.mdp[(FBPAN_CTL0 + 0x18) / 4] = bits;
+		sweet_fbpan.pending = bits;
+	} else {
+		sweet_fbdp.mdp[FBDP_CTL1_FLUSH / 4] = bits;
+		sweet_fbdpc.pending = bits;
+	}
+}
+
+static void
+fbout_flip(unsigned back, uint32_t cursor)
+{
+	if (!sweet_fbout.panel) {
+		fbdp_flip(back, cursor);
+		return;
+	}
+	volatile uint32_t *mdp = sweet_fbdpc.mdp;
+	__asm__ volatile ("dsb sy" ::: "memory");
+	mdp[(FBPAN_VIG0 + 0x14) / 4] = (uint32_t)sweet_fbout.pa[back];
+	mdp[(FBPAN_VIG1 + 0x14) / 4] = (uint32_t)sweet_fbout.pa[back];
+	fbout_flush(3u | cursor);
+	sweet_fbdp_desk.valid = sweet_fbdp_desk.moved = false;
+	sweet_fbpan.front = back;
+}
+
+/* the cursor's pixels and place to its pipes; the flush bits */
+static uint32_t
+fbdpc_show(const struct fbdp_layer *c)
+{
+	const unsigned buf = fbdpc_pixels(c);
+	int32_t x = c->dx, y = c->dy;
+	uint32_t w = c->w, h = c->h;
+	fbout_rect(&x, &y, &w, &h);
+	return fbdpc_program(true, x, y, w, h, buf);
+}
+
+/* IOSurface's count of CPU writes (SweetSurface.cpp SWEET_SURFACE_STATE_SEED) */
+static uint32_t
+fbdp_seed(SweetSurface *s)
+{
+	return s->state != NULL ? *(volatile uint32_t *)((uint8_t *)s->state->getBytesNoCopy() + 0xc) : 0;
+}
+
+/*
+ * A frame into the hidden DP buffer and on screen, or why the CPU has to do it (FBDPG_*). The present lock is held. The desktop's blit goes on the
+ * ring behind the frame's drawing (swap() has seen to it that this is there: fPendingFence), so nothing waits for that first.
+ * Two layers: the upper one is the cursor, on its pipes (fbdpc_program) or, without them, blended in once the blit has ended.
+ * The desktop is not copied when it is certain that it is the one on screen: the same surface and place, no CPU write to it, no GPU job of
+ * WindowServer's since that frame's swap, and nothing from the scaler. FBDPG_MOVED then.
+ */
+static unsigned
+fbdp_gpu_frame(AppleCLCD *fb, const uint8_t *rec)
+{
+	const bool panel = sweet_fbout.panel;
+	const uint32_t w = sweet_fbout.w, h = sweet_fbout.h, mask = get32(rec, 0x104);
+	uint32_t at[2] = { 0, 0 }, layers = 0;
+	if (!(panel ? sweet_fbpan.active : sweet_fbdp_gpu_on && sweet_fbdp_on && sweet_fbdp.mdp != NULL) || fb->fLogicalW != w || fb->fLogicalH != h ||
+	    sweet_fbout.wrong >= 3) {
+		return FBDPG_OFF;
+	}
+	for (uint32_t i = 0; i < SWEET_FB_LAYERS; i++) {
+		if ((mask & (1u << i)) && get32(rec, 0x54 + 4 * i) != 0) {
+			if (layers < 2) {
+				at[layers] = i;
+			}
+			layers++;
+		}
+	}
+	if (layers < 1 || layers > 2) {
+		return FBDPG_LAYERS;
+	}
+	const bool two = layers == 2;
+	const uint32_t low = two && !sweet_fb_high_on_top ? at[1] : at[0], high = low == at[0] ? at[1] : at[0];
+	if (sweet_fbout.pitch & 63) {
+		return FBDPG_PITCH;             /* 1366 wide, say */
+	}
+	/* the lowest layer has nothing under it: its alpha means nothing, and the CPU path copies it as it is, too */
+	struct fbdp_layer d = {}, c = {};
+	unsigned why = fbdp_layer_get(fb, rec, low, &d);
+	if (why != FBDPG_SHOWN) {
+		return why;
+	}
+	if (d.dx != 0 || d.dy != 0 || d.w != w || d.h != h) {
+		d.s->release();
+		return FBDPG_RECT;
+	}
+	if (two && (fbdp_layer_get(fb, rec, high, &c) != FBDPG_SHOWN || c.w > FBDPC_MAX || c.h > FBDPC_MAX || c.dx < -0x4000 || c.dx > 0x4000 ||
+	    c.dy < -0x4000 || c.dy > 0x4000 || c.s->kernelAddress() == 0 || d.s->kernelAddress() == 0)) {
+		OSSafeReleaseNULL(c.s);
+		d.s->release();
+		return FBDPG_LAYERS;
+	}
+	if ((d.pitch & 63) || (d.s->offset & 63)) {
+		why = FBDPG_PITCH;
+	} else if (!fbdp_gpu_idle(20000000ull)) {
+		why = FBDPG_BUSY;               /* (FBDPG_LATE before this one) */
+	} else if (!fbout_settled()) {
+		why = FBDPG_FLIP;               /* the hidden buffer is still on screen */
+	}
+	if (why != FBDPG_SHOWN) {
+		sweet_fbpan.bad += why == FBDPG_BUSY;
+		OSSafeReleaseNULL(c.s);
+		d.s->release();
+		return why;
+	}
+	/* a cursor flush not taken yet: its registers and its hidden buffer are not ours to write */
+	const bool settled = panel || (sweet_fbdp.mdp[FBDP_CTL1_FLUSH / 4] & sweet_fbdpc.pending) == 0;
+	const bool pipe = two && settled && fbdpc_ready() && c.w * sweet_fbout.k <= sweet_fbdpc.side && c.h * sweet_fbout.k <= sweet_fbdpc.side;
+	IOByteCount seg = 0;
+	const uint64_t pa0 = d.s->memory->getPhysicalSegment(0, &seg, kIOMemoryMapperNone);
+	const uint32_t seed = fbdp_seed(d.s), scaled = __atomic_load_n(&sweet_fbdp_scaled, __ATOMIC_ACQUIRE);
+	const struct sweet_fbdp_work now = sweet_fbdp_taken;
+	if (sweet_fbdp_desk.valid && (two ? pipe : settled) && now.submits != 0 && now.pid == sweet_fbdp_desk.work.pid &&
+	    now.submits == sweet_fbdp_desk.work.submits && now.fence == sweet_fbdp_desk.work.fence && scaled == sweet_fbdp_desk.scaled &&
+	    seed == sweet_fbdp_desk.seed && d.s->id == sweet_fbdp_desk.id && pa0 == sweet_fbdp_desk.pa0 && d.sx == sweet_fbdp_desk.sx &&
+	    d.sy == sweet_fbdp_desk.sy && d.pitch == sweet_fbdp_desk.pitch && d.s->offset == sweet_fbdp_desk.offset) {
+		uint32_t bits = 0;
+		if (two) {
+			bits = fbdpc_show(&c);
+		} else {
+			bits = fbdpc_program(false, 0, 0, 0, 0, 0);
+		}
+		if (bits != 0) {
+			fbout_flush(bits);
+		}
+		sweet_fbdp_desk.moved = true;
+		OSSafeReleaseNULL(c.s);
+		d.s->release();
+		return FBDPG_MOVED;
+	}
+	uint64_t src = 0;
+	if (!fbdp_gpu_setup() || (src = fbdp_gpu_surface(d.s)) == 0) {
+		OSSafeReleaseNULL(c.s);
+		d.s->release();
+		return FBDPG_MAP;
+	}
+	const unsigned back = (panel ? sweet_fbpan.front : sweet_fbdp.front) ^ 1u;
+	const uint32_t n = fbdp_gpu_commands(src + d.s->offset, d.s->width, d.s->height, d.pitch, d.sx, d.sy, w, h,
+	    sweet_fbdpg.win + FBDPG_BUF_OFF + back * FBDPG_SLOT_BYTES, sweet_fbout.pitch);
+	fb->pauseConsole();
+	bool busy = false;
+	const uint32_t fence = sweet_gpu_submit_v2(&sweet_fbdpg.win, &n, 1, &busy);
+	if (fence == 0) {
+		sweet_fbpan.bad++;
+		OSSafeReleaseNULL(c.s);
+		d.s->release();
+		return FBDPG_BUSY;
+	}
+	sweet_fbdpg.fence = fence;
+	d.s->retain();
+	sweet_fbdpg.held = d.s;                 /* released once the blit has ended */
+	if (!fbdp_gpu_idle(50000000ull)) {
+		sweet_fbpan.bad++;
+		OSSafeReleaseNULL(c.s);
+		d.s->release();
+		return FBDPG_LATE;              /* the CPU writes the same frame into the same buffer: the blit coming after all does no harm */
+	}
+	if (!fbout_check(&d, back)) {
+		OSSafeReleaseNULL(c.s);
+		d.s->release();
+		return FBDPG_WRONG;
+	}
+	if (panel || sweet_fbdp_on) {
+		uint32_t bits = 0;
+		if (pipe) {
+			bits = fbdpc_show(&c);
+		} else {
+			if (two) {
+				fbdpc_blend(&c, &d, back);
+				sweet_fbdp_frames[panel].blended++;
+			}
+			bits = fbdpc_program(false, 0, 0, 0, 0, 0);
+		}
+		fbout_flip(back, bits);
+		sweet_fbpan.bad = 0;
+		if (!two || pipe) {
+			sweet_fbdp_desk.id = d.s->id;
+			sweet_fbdp_desk.pa0 = pa0;
+			sweet_fbdp_desk.sx = d.sx;
+			sweet_fbdp_desk.sy = d.sy;
+			sweet_fbdp_desk.pitch = d.pitch;
+			sweet_fbdp_desk.offset = d.s->offset;
+			sweet_fbdp_desk.seed = seed;
+			sweet_fbdp_desk.scaled = scaled;
+			sweet_fbdp_desk.work = now;
+			sweet_fbdp_desk.valid = true;
+		}
+	}
+	OSSafeReleaseNULL(c.s);
+	d.s->release();
+	return FBDPG_SHOWN;                     /* turned off meanwhile: dpaux has the pipe, and the frame comes again with the next mode */
+}
+/* ------------------------------------------------------------------ relish107: the phone's panel, undocked */
+
+/* should the worker show the panel's frames? No lock needed; fbpan_begin decides for good */
+static bool
+fbpan_wants(AppleCLCD *fb)
+{
+	return sweet_fbpan_on && !sweet_fbpan.broken && !sweet_fbdp_active() && sweet_fb_metal && !fb->fPowerOff && redwood_gpu_ready() &&
+	       fb->fPresentLock != NULL && mach_absolute_time() >= sweet_fbpan.hold;
+}
+
+/* a panic: its text is drawn into the panel's own buffer */
+static void
+fbpan_panic(void)
+{
+	volatile uint32_t *mdp = sweet_fbdpc.mdp;
+	if (sweet_fbpan.active && mdp != NULL) {
+		mdp[(FBPAN_VIG0 + 0x14) / 4] = (uint32_t)sweet_fbout.pa[0];
+		mdp[(FBPAN_VIG1 + 0x14) / 4] = (uint32_t)sweet_fbout.pa[0];
+		mdp[(FBPAN_CTL0 + 0x70) / 4] = 0;
+		mdp[(FBPAN_CTL0 + 0x74) / 4] = 0;
+		__asm__ volatile ("dsb sy" ::: "memory");
+		mdp[(FBPAN_CTL0 + 0x18) / 4] = 1u << 17 | 1u << 7 | 1u << 6 | 3u;
+	}
+}
+
+/* is the panel being refreshed by itself (INTF1 autorefresh)? Not while dpaux has paused it: no flip is taken then, and none is missed */
+static bool
+fbpan_refreshing(void)
+{
+	return sweet_fb_te != NULL && (sweet_fb_te[SWEET_FB_TE_AUTOREFRESH / 4] & 0x80000000u) != 0;
+}
+
+/* back to one buffer, the panel's own, without the cursor: as before relish107. The present lock is held. */
+static void
+fbpan_home(void)
+{
+	if (!sweet_fbpan.active) {
+		return;
+	}
+	volatile uint32_t *ctl = &sweet_fbdpc.mdp[(FBPAN_CTL0 + 0x18) / 4];
+	for (unsigned i = 0; i < 50 && !fbout_settled(); i++) {
+		IOSleep(1);
+	}
+	/* bits of an earlier flush still set stay set: everything goes in together then */
+	const uint32_t left = *ctl & sweet_fbpan.pending;
+	fbout_flip(0, fbdpc_program(false, 0, 0, 0, 0, 0) | left);
+	for (unsigned i = 0; i < 100 && !fbout_settled(); i++) {
+		IOSleep(1);
+	}
+	fbdp_gpu_drop();
+	sweet_fbpan.active = false;
+}
+
+/* the same, taking the lock; the desktop is drawn again, and the GPU path stays off for hold_ms */
+static void
+fbpan_leave(uint64_t hold_ms)
+{
+	AppleCLCD *fb = gSweetCLCD;
+	uint64_t t = 0;
+	nanoseconds_to_absolutetime(hold_ms * NSEC_PER_MSEC, &t);
+	sweet_fbpan.hold = mach_absolute_time() + t;
+	if (fb == NULL || fb->fPresentLock == NULL) {
+		return;
+	}
+	IOLockLock(fb->fPresentLock);
+	const bool was = sweet_fbpan.active;
+	fbpan_home();
+	IOLockUnlock(fb->fPresentLock);
+	if (was) {
+		IOLockLock(fb->fLock);
+		fb->fDirty = fb->fLayerMask != 0;
+		IOLockUnlock(fb->fLock);
+	}
+}
+
+static bool
+fbpan_give_up(const char *why)
+{
+	sweet_fbpan.broken = true;
+	sweet_fbpan.why = why;
+	fbpan_home();
+	return false;
+}
+
+/* Before each frame, the present lock held: the path set up, and the flip before taken. false: the CPU shows this frame, as before relish107. */
+static bool
+fbpan_begin(AppleCLCD *fb)
+{
+	if (sweet_fbpan.active) {
+		if (!fbout_settled()) {
+			if (fbpan_refreshing()) {
+				if (sweet_fbdpc.mdp[(FBPAN_CTL0 + 0x18) / 4] & 3u) {
+					return fbpan_give_up("a flip was not taken");
+				}
+				sweet_fbdpc.broken = true;      /* the desktop's was, only the cursor's pipe hangs: blended from now on */
+				sweet_fbpan.pending = 0;
+				return true;
+			}
+			fbpan_home();           /* paused: later again */
+			sweet_fbpan.why = "the panel is paused";
+		} else if (sweet_fbpan.bad >= 5) {
+			return fbpan_give_up("the GPU's copies do not end");
+		} else if (sweet_fbout.wrong >= 3) {
+			return fbpan_give_up("the GPU's copies are wrong");
+		} else if (fb->fLogicalW == sweet_fbout.w && fb->fLogicalH == sweet_fbout.h) {
+			return true;
+		} else {
+			fbpan_home();
+		}
+	} else if (!fbpan_refreshing()) {
+		sweet_fbpan.why = "the panel is not refreshed by itself";
+	} else {
+		const bool turned = fb->fRot != 0;
+		const uint32_t lw = turned ? fb->fLogicalH : fb->fLogicalW, lh = turned ? fb->fLogicalW : fb->fLogicalH;
+		const uint32_t k = lw ? fb->fWidth / lw : 0;
+		const uint64_t len = round_page_64((uint64_t)fb->fRowBytes * fb->fHeight);
+		if (k < 1 || k > 4 || lw * k != fb->fWidth || lh * k != fb->fHeight || fb->fPixels == 0 || (fb->fPhys >> 32) != 0 ||
+		    len > FBDP_SPLASH_END - FBDP_SPLASH_PA || (fb->fPhys < FBDP_SPLASH_END && fb->fPhys + len > FBDP_SPLASH_PA)) {
+			return fbpan_give_up("a size it cannot make");
+		}
+		if (!fbdp_region() || !fbdpc_map()) {
+			return fbpan_give_up("no memory");
+		}
+		volatile uint32_t *mdp = sweet_fbdpc.mdp;
+		/* as the bootloader left it (fbflip_setup): VIG0 on LM0, VIG1 on LM1, both reading the panel's buffer 1:1 */
+		if (mdp[(FBPAN_CTL0 + 0x00) / 4] != 0x01000005u || mdp[(FBPAN_CTL0 + 0x04) / 4] != 0x01000028u ||
+		    mdp[(FBPAN_VIG0 + 0x14) / 4] != (uint32_t)fb->fPhys || mdp[(FBPAN_VIG1 + 0x14) / 4] != (uint32_t)fb->fPhys ||
+		    mdp[(FBPAN_VIG0 + 0x24) / 4] != fb->fRowBytes || mdp[(FBPAN_VIG1 + 0x24) / 4] != fb->fRowBytes) {
+			return fbpan_give_up("the display is not set up as known");
+		}
+		fbdp_gpu_drop();
+		bzero(&sweet_fbout, sizeof(sweet_fbout));
+		sweet_fbout.panel = true;
+		sweet_fbout.w = fb->fLogicalW;
+		sweet_fbout.h = fb->fLogicalH;
+		sweet_fbout.pw = fb->fWidth;
+		sweet_fbout.ph = fb->fHeight;
+		sweet_fbout.pitch = fb->fRowBytes;
+		sweet_fbout.rot = fb->fRot;
+		sweet_fbout.k = k;
+		sweet_fbout.pa[0] = fb->fPhys;
+		sweet_fbout.cpu[0] = (uint8_t *)fb->fPixels;
+		sweet_fbout.pa[1] = FBDP_SPLASH_PA;
+		sweet_fbout.cpu[1] = sweet_fbdp.regcpu;
+		sweet_fbout.checks = FBPAN_CHECKS;
+		fbdpc_layout(len);
+		fbdpc_reset();
+		fb->pauseConsole();
+		sweet_fbpan.front = 0;
+		sweet_fbpan.pending = 0;
+		sweet_fbpan.bad = 0;
+		sweet_fbpan.why = NULL;
+		sweet_fbpan.active = true;
+		sweet_console_panic_hook = fbpan_panic;
+		return true;
+	}
+	uint64_t t = 0;
+	nanoseconds_to_absolutetime(1000ull * NSEC_PER_MSEC, &t);
+	sweet_fbpan.hold = mach_absolute_time() + t;    /* the timer shows frames meanwhile */
+	return false;
+}
+
+/* a frame the GPU does not take: composed into the hidden buffer and flipped, or, with the path not up, straight onto the panel as before */
+static void
+fbpan_cpu(AppleCLCD *fb, const uint8_t *rec)
+{
+	if (sweet_fbpan.active && fbout_settled()) {
+		const unsigned back = sweet_fbpan.front ^ 1u;
+		if (fb->presentComposed(rec, (uintptr_t)sweet_fbout.cpu[back], true)) {
+			fbout_flip(back, fbdpc_program(false, 0, 0, 0, 0, 0));  /* the cursor is in the frame */
+			return;
+		}
+	}
+	fbpan_home();
+	if (!fb->presentComposed(rec)) {
+		fb->present(rec);
+	}
+}
+#endif
+
 static void
 sweet_fb_number(OSDictionary *d, const char *key, uint64_t value)
 {
@@ -3324,7 +4679,10 @@ AppleCLCD::applyDisplayMode(uint32_t w, uint32_t h)
 		sweet_fb_logical_w = w;
 		sweet_fb_logical_h = h;
 		fDirty = fLayerMask != 0;       /* the screen's layers again, at the new size */
+	} else if (sweet_fbdp_active()) {
+		fDirty = fLayerMask != 0;       /* relish106: another refresh, same size: fbdp_layout blacked both buffers */
 	}
+	sweet_fbdp_swapped = mach_absolute_time();
 	IOLockUnlock(fLock);
 	IOLockUnlock(fPresentLock);
 	IOLog("SWEET FB: desktop %ux%u -> %ux%u (%s)\n", ow, oh, w, h, sweet_fbdp_active() ? "DP" : "panel");
@@ -3346,6 +4704,19 @@ AppleCLCD::notifyHotplug(uint64_t a0, uint64_t a1)
 	}
 	IOLockUnlock(fLock);
 	IOLog("SWEET FB: hotplug notification (%llu, %llu) to %u client(s)\n", a0, a1, sent);
+}
+
+/* relish106: undocked: the frame the worker is at has ended, the cursor's pipes are off, and the GPU no longer reaches the DP buffers (one is the panel's memory) */
+static void
+sweet_fbdp_quiet(void)
+{
+	AppleCLCD *fb = gSweetCLCD;
+	if (fb != NULL && fb->fPresentLock != NULL) {
+		IOLockLock(fb->fPresentLock);
+		fbdpc_off();
+		fbdp_gpu_drop();
+		IOLockUnlock(fb->fPresentLock);
+	}
 }
 
 static void
@@ -3464,7 +4835,7 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_dp_modes, CTLTYPE_STRING | CTLFLAG_RW | CT
     sysctl_sweet_fb_dp_modes, "A", "SweetFramebuffer DP: monitor modes dpaux drives, WxH@mHz (* = preferred)");
 
 /*
- * kern.sweet_fb_dp_mode: "W H mHz", the mode dpaux is about to drive (before kern.sweet_fb_dp_on=1; the DP buffers
+ * kern.sweet_fb_dp_mode: "W H mHz [2 mixers: 1]", the mode dpaux is about to drive (before kern.sweet_fb_dp_on=1; the DP buffers
  * are laid out for it and kern.sweet_fb_dp shows where). Written while the DP desktop is on (a retime): frames are
  * held until dpaux turns it on again with the new timing; the panel stays off and WindowServer is not told.
  */
@@ -3484,8 +4855,8 @@ sysctl_sweet_fb_dp_mode SYSCTL_HANDLER_ARGS
 		return err;
 	}
 	in[len] = 0;
-	uint32_t v[3];
-	if (sweet_fbdp_parse_uints(in, v, 3) != 3 || v[2] < 24000 || v[2] > 240000) {
+	uint32_t v[4] = { 0, 0, 0, 0 };
+	if (sweet_fbdp_parse_uints(in, v, 4) < 3 || v[3] > 1 || (v[3] && v[0] % 4 != 0) || v[2] < 24000 || v[2] > 240000) {
 		return EINVAL;
 	}
 	AppleCLCD *fb = gSweetCLCD;
@@ -3497,10 +4868,13 @@ sysctl_sweet_fb_dp_mode SYSCTL_HANDLER_ARGS
 		sweet_fbdp_retiming = 1;        /* the DP desktop keeps the frames (never the panel) while held */
 		sweet_fbdp_on = 0;
 	}
+	fbpan_leave(60000);             /* relish107: until kern.sweet_fb_dp_on says more */
 	IOLockLock(fb->fPresentLock);
+	fbpan_home();
 	bool ok = fbdp_layout(v[0], v[1]);
 	if (ok) {
 		sweet_fbdp_mhz = v[2];
+		sweet_fbdp_dual = v[3];
 	}
 	IOLockUnlock(fb->fPresentLock);
 	if (!ok) {

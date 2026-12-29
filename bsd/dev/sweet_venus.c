@@ -201,6 +201,14 @@ static int g_stage;                              /* highest step done: 0, 1, 2 *
 static char g_msg[2048] = "not run";
 static LCK_GRP_DECLARE(sv_grp, "sweet_venus");
 static LCK_MTX_DECLARE(sv_lock, &sv_grp);
+/*
+ * relish107: held by the sender of a picture to encode from its input buffer to its end, and by who opens or closes a session: the copy (and the
+ * wait for the GPU before it) runs without sv_lock, so that finished output goes out meanwhile, and the buffer stays. Before sv_lock, never after.
+ */
+static LCK_MTX_DECLARE(sv_fill_lock, &sv_grp);
+static int g_fill_wanted;                       /* someone wants to open or close: a sender waiting for a free buffer gives up */
+static uint32_t g_enc_total, g_enc_refused;
+static int g_uc_owner;                          /* below: the client that has the codec */
 
 static inline uint32_t
 rd(vm_offset_t base, uint32_t off)
@@ -2112,6 +2120,7 @@ enc_pkt(int n)
 					}
 				}
 				ds.enc_out++;
+				g_enc_total++;
 				ds.frames++;
 			}
 			ds.rn++;
@@ -2129,9 +2138,17 @@ enc_pkt(int n)
 	}
 }
 
-/* one ENC_FRAME: the surface into a free input buffer (EAGAIN: none free yet) */
+uint32_t sweet_venus_enc_counts(uint32_t *refused);
+uint32_t
+sweet_venus_enc_counts(uint32_t *refused)
+{
+	*refused = g_enc_refused;
+	return g_enc_total;
+}
+
+/* one ENC_FRAME: the surface into a free input buffer (EAGAIN: none free yet). sv_fill_lock and sv_lock held; sv_lock is let go for the copy. */
 static int
-enc_frame(const struct sweet_venus_msg *m)
+enc_frame(int cid, const struct sweet_venus_msg *m)
 {
 	int k = -1;
 	for (int i = 0; i < ds.nin; i++) {
@@ -2144,15 +2161,31 @@ enc_frame(const struct sweet_venus_msg *m)
 		return EAGAIN;
 	}
 	struct vbuf *b = &ds.in[k];
-	int e = sweet_venus_surf_read(m->surface, (uint8_t *)b->va, ds.ystride, ds.yscan, ds.w, ds.h);
+	const uint32_t fill = enc_insize(), stride = ds.ystride, scan = ds.yscan, w = ds.w, h = ds.h;
+	b->fw = 1;                                      /* taken: the end of the stream looks for a free one, too */
+	lck_mtx_unlock(&sv_lock);
+	int e = sweet_venus_surf_read(m->surface, (uint8_t *)b->va, stride, scan, w, h);
+	if (!e) {
+		CleanPoC_DcacheRegion(b->va, fill);
+		__builtin_arm_dsb(0xf);
+	}
+	lck_mtx_lock(&sv_lock);
+	b->fw = 0;
+	if (cid != g_uc_owner || !ds.open || !ds.enc) {
+		return EPIPE;                           /* (cannot be: they wait for sv_fill_lock) */
+	}
+	if (!e && ds.eos_sent) {
+		e = EINVAL;                             /* the stream ended meanwhile */
+	}
 	struct sweet_venus_msg *r = uc_ctl(SV_MSG_ENC_INDONE, e ? -e : 0, m->seq);
 	r->surface = m->surface;
 	if (e) {
+		g_enc_refused++;
 		return 0;                                       /* the client drops that frame */
 	}
-	uint32_t fill = enc_insize();
-	CleanPoC_DcacheRegion(b->va, fill);
-	__builtin_arm_dsb(0xf);
+	if (ds.err) {
+		return EIO;
+	}
 	uint32_t tag = ds.etag_next++;
 	if (!tag) {
 		tag = ds.etag_next++;
@@ -2597,6 +2630,7 @@ void
 sweet_venus_uc_close(int cid)
 {
 	g_uc_stop = true;
+	lck_mtx_lock(&sv_fill_lock);            /* relish107: no copy into the session's buffers is running */
 	lck_mtx_lock(&sv_lock);
 	if (cid == g_uc_owner) {
 		/*
@@ -2614,6 +2648,7 @@ sweet_venus_uc_close(int cid)
 		g_uc_name[0] = 0;
 	}
 	lck_mtx_unlock(&sv_lock);
+	lck_mtx_unlock(&sv_fill_lock);
 }
 
 static int
@@ -2691,9 +2726,23 @@ sweet_venus_uc_send(int cid, const struct sweet_venus_msg *m, uint64_t uaddr, ui
 	if (m->magic != SV_MAGIC) {
 		return EINVAL;
 	}
+	/* relish107: pictures to encode one after the other; a session begins and ends with none half copied (sv_fill_lock) */
+	const bool turn = m->type == SV_MSG_OPEN || m->type == SV_MSG_ENC_OPEN || m->type == SV_MSG_CLOSE, fills = turn || m->type == SV_MSG_ENC_FRAME;
+	if (turn) {
+		__atomic_add_fetch(&g_fill_wanted, 1, __ATOMIC_ACQ_REL);
+	}
+	if (fills) {
+		lck_mtx_lock(&sv_fill_lock);
+	}
+	if (turn) {
+		__atomic_sub_fetch(&g_fill_wanted, 1, __ATOMIC_ACQ_REL);
+	}
 	lck_mtx_lock(&sv_lock);
 	if (cid != g_uc_owner) {
 		lck_mtx_unlock(&sv_lock);
+		if (fills) {
+			lck_mtx_unlock(&sv_fill_lock);
+		}
 		return EPIPE;
 	}
 	switch (m->type) {
@@ -2769,7 +2818,7 @@ sweet_venus_uc_send(int cid, const struct sweet_venus_msg *m, uint64_t uaddr, ui
 			break;
 		}
 		for (uint32_t t = 0;; t++) {
-			err = enc_frame(m);
+			err = enc_frame(cid, m);
 			if (err != EAGAIN || ds.err) {
 				break;
 			}
@@ -2777,7 +2826,7 @@ sweet_venus_uc_send(int cid, const struct sweet_venus_msg *m, uint64_t uaddr, ui
 				err = EIO;
 				break;
 			}
-			if (t >= timeout_ms || g_uc_stop) {
+			if (t >= timeout_ms || g_uc_stop || __atomic_load_n(&g_fill_wanted, __ATOMIC_ACQUIRE)) {
 				break;
 			}
 			lck_mtx_unlock(&sv_lock);
@@ -2789,7 +2838,7 @@ sweet_venus_uc_send(int cid, const struct sweet_venus_msg *m, uint64_t uaddr, ui
 			}
 		}
 		if (err == EAGAIN) {
-			err = g_uc_stop ? ECANCELED : ETIMEDOUT;
+			err = g_uc_stop || g_fill_wanted ? ECANCELED : ETIMEDOUT;
 		} else if (err && err != EPIPE) {
 			ds.err = ds.err ? ds.err : -EIO;
 			err = 0;
@@ -2931,6 +2980,9 @@ sweet_venus_uc_send(int cid, const struct sweet_venus_msg *m, uint64_t uaddr, ui
 		uc_ctl(SV_MSG_ERROR, -EINVAL, m->seq);
 	}
 	lck_mtx_unlock(&sv_lock);
+	if (fills) {
+		lck_mtx_unlock(&sv_fill_lock);
+	}
 	return err;
 }
 

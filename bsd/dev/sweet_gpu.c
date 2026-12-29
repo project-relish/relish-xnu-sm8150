@@ -1070,6 +1070,15 @@ gpu_stage5(void)
 #define GPU_GOV_DOWN_SAMPLES 3u
 #define GPU_GOV_BOOST_MS   300u
 #define GPU_GOV_IDLE_BOOST_MS 200u
+/*
+ * 2026-12-28: the longest stretch of work of a sample, not only its average. Work comes a frame at a time: a game's 10 ms of
+ * every 16.7 at 257 MHz is "61% busy", under the 80% aimed at, so the clock stayed at its lowest (Minecraft, 2026-12-26: 257 MHz
+ * at 47-61% busy) while each frame waited 10 ms for the GPU instead of 4. The level is now also the one at which that stretch
+ * would take kern.sweet_gpufreq_frame_us; 5500 is half a frame at 90 Hz. 0, the default until it has been measured on a phone: by
+ * the average alone, as before.
+ */
+#define GPU_GOV_FRAME_US   0
+#define GPU_GOV_KICK_MS    10u
 #define GMU_PC_ENABLE      GMU_R(0x5040u)
 #define GMU_PC_SELECT_0    GMU_R(0x5041u)
 #define GMU_PC_XOCLK_0_L   GMU_R(0x5044u)
@@ -1092,6 +1101,12 @@ static bool gpu_gov_use_gmu, gpu_gov_announced;
 static uint64_t gpu_backend_published_at;
 static volatile uint64_t gpu_idle_since;
 static volatile uint64_t gpu_fence_busy_total, gpu_fence_busy_since;
+static volatile uint64_t gpu_burst_longest;       /* of the stretches that ended in this sample (mach units) */
+static volatile int gpu_gov_kicked;
+static volatile uint64_t gpu_gov_kick_after;
+static int sweet_gpufreq_frame_us = GPU_GOV_FRAME_US;
+static uint32_t gpu_gov_burst_us;
+static uint64_t gpu_gov_kicks, gpu_gov_burst_ups;
 
 extern int sweet_lowpower;
 void sweet_gpufreq_boost(void);
@@ -2131,7 +2146,20 @@ gpu_fence_busy_submit(void)
 		if (idle_ns >= (uint64_t)GPU_GOV_IDLE_BOOST_MS * NSEC_PER_MSEC) {
 			sweet_gpufreq_boost();
 		}
+		return;
 	}
+	/* more work for a GPU that has not come to rest for longer than a frame's share: the governor looks now, not at the
+	 * end of its 50 ms (at most every GPU_GOV_KICK_MS; not at the top level, where there is nothing to gain) */
+	const int frame_us = sweet_gpufreq_frame_us;
+	if (frame_us <= 0 || sweet_lowpower || gpu_gov_level >= gpu_top_level || !gpu_gov_running) return;
+	uint64_t longest = 0;
+	clock_interval_to_absolutetime_interval((uint32_t)frame_us, NSEC_PER_USEC, &longest);
+	if (now <= expected || now - expected < longest || now < __atomic_load_n(&gpu_gov_kick_after, __ATOMIC_RELAXED)) return;
+	uint64_t next = 0;
+	clock_interval_to_deadline(GPU_GOV_KICK_MS, NSEC_PER_MSEC, &next);
+	__atomic_store_n(&gpu_gov_kick_after, next, __ATOMIC_RELAXED);
+	__atomic_store_n(&gpu_gov_kicked, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)&gpu_gov_running);
 }
 
 static void
@@ -2143,6 +2171,9 @@ gpu_fence_busy_complete_if_idle(uint32_t done)
 	uint64_t now = mach_absolute_time();
 	if (since != 0 && now > since) {
 		(void)__atomic_add_fetch(&gpu_fence_busy_total, now - since, __ATOMIC_RELEASE);
+		uint64_t longest = __atomic_load_n(&gpu_burst_longest, __ATOMIC_RELAXED);
+		while (now - since > longest && !__atomic_compare_exchange_n(&gpu_burst_longest, &longest, now - since, false,
+		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
 		__atomic_store_n(&gpu_idle_since, now, __ATOMIC_RELEASE);
 	}
 }
@@ -2241,6 +2272,29 @@ gpu_gov_pick_level(uint32_t current, uint32_t busy, uint32_t target)
 	return level;
 }
 
+/* the level at which work that took burst_us at `current` takes frame_us (its clock-bound part; what waits for memory gains less) */
+static uint32_t
+gpu_gov_burst_level(uint32_t current, uint32_t burst_us, uint32_t frame_us)
+{
+	uint64_t need_khz = frame_us ? (uint64_t)gpu_level_khz[current] * burst_us / frame_us : 0;
+	unsigned level = 1;
+	while (level < gpu_top_level && gpu_level_khz[level] < need_khz) ++level;
+	return level;
+}
+
+/* the longest stretch of work since the last sample, the running one included, in us; no more than the GPU was busy at all
+ * (a fence nobody waited for is seen late, and the stretch looks longer than it was) */
+static uint32_t
+gpu_gov_take_burst(uint64_t now, uint64_t elapsed_ns, uint32_t busy)
+{
+	uint64_t burst = __atomic_exchange_n(&gpu_burst_longest, 0, __ATOMIC_ACQ_REL);
+	uint64_t since = __atomic_load_n(&gpu_fence_busy_since, __ATOMIC_ACQUIRE);
+	if (since != 0 && now > since) burst = MAX(burst, now - since);
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(burst, &ns);
+	return (uint32_t)(MIN(ns, elapsed_ns * busy / 100) / NSEC_PER_USEC);
+}
+
 static void
 gpu_gov_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -2302,6 +2356,10 @@ gpu_gov_thread(__unused void *arg, __unused wait_result_t wr)
 			absolutetime_to_nanoseconds(fence_now - fence_last, &busy_ns);
 			busy = elapsed_ns ? (uint32_t)MIN(100ull, busy_ns * 100ull / elapsed_ns) : 0;
 		}
+		const bool kicked = __atomic_exchange_n(&gpu_gov_kicked, 0, __ATOMIC_ACQ_REL) != 0;
+		gpu_gov_kicks += kicked;
+		const uint32_t burst_us = gpu_gov_take_burst(now, elapsed_ns, busy);
+		gpu_gov_burst_us = burst_us;
 		gpu_gov_busy_pct = busy;
 		(void)__atomic_add_fetch(&gpu_gov_level_ticks[sample_level], now - t_last, __ATOMIC_RELAXED);
 		t_last = now;
@@ -2334,10 +2392,17 @@ gpu_gov_thread(__unused void *arg, __unused wait_result_t wr)
 		} else {
 			want = gpu_gov_pick_level(sample_level, busy,
 			    sweet_lowpower ? GPU_GOV_LP_TARGET_PCT : GPU_GOV_TARGET_PCT);
+			if (sweet_gpufreq_frame_us > 0 && !sweet_lowpower) {
+				const unsigned by_burst = gpu_gov_burst_level(sample_level, burst_us, (uint32_t)sweet_gpufreq_frame_us);
+				if (by_burst > want) {
+					gpu_gov_burst_ups += by_burst > sample_level;
+					want = by_burst;
+				}
+			}
 			if (want >= sample_level) {
 				down = 0;
 				immediate = true;
-			} else if (++down >= GPU_GOV_DOWN_SAMPLES) {
+			} else if (!kicked && ++down >= GPU_GOV_DOWN_SAMPLES) { /* (a kicked sample is a short one) */
 				down = 0;
 				immediate = true;
 			}
@@ -2414,8 +2479,14 @@ sysctl_sweet_gpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		n += snprintf(s + n, sizeof(s) - (size_t)n, " | L%u %llums", level,
 		    (unsigned long long)(ns / NSEC_PER_MSEC));
 	}
+	if (n < (int)sizeof(s) - 80) {
+		n += snprintf(s + n, sizeof(s) - (size_t)n, " | longest work %u us (aim %d), raised for it %llu, kicks %llu", gpu_gov_burst_us,
+		    sweet_gpufreq_frame_us, (unsigned long long)gpu_gov_burst_ups, (unsigned long long)gpu_gov_kicks);
+	}
 	return SYSCTL_OUT(req, s, (size_t)n + 1);
 }
+SYSCTL_INT(_kern, OID_AUTO, sweet_gpufreq_frame_us, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpufreq_frame_us, 0,
+	"GPU governor: how long a stretch of GPU work may take, us (5500 to try; 0: by the average load alone)");
 SYSCTL_PROC(_kern, OID_AUTO, sweet_gpufreq_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 	NULL, 0, sysctl_sweet_gpufreq_stats, "A", "GPU governor load, votes, source and time at each level");
 
