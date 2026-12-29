@@ -74,6 +74,11 @@ void sweet_surface_unhold(SweetSurface *s);
 /* relish57: a kernel-only '420v'/'420f' surface (no id, no user ever sees it), and whether anyone holds it */
 SweetSurface *sweet_surface_create_yuv(uint32_t width, uint32_t height, uint32_t pixelFormat);
 bool sweet_surface_in_use(SweetSurface *s);
+/*
+ * relish116: the kernel (video decoder, scaler) has written a new picture into s: its seed goes up, as after a CPU's IOSurfaceUnlock. The GPU
+ * driver makes the RGB picture of a video surface again only when the seed has changed; without this it showed the first one for ever.
+ */
+void sweet_surface_written(SweetSurface *s);
 
 /*
  * relish57 (SweetFramebuffer.cpp): backboardd shows a scaled copy of each decoded picture. The scaler says here which

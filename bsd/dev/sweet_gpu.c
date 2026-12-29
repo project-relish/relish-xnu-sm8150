@@ -1074,10 +1074,12 @@ gpu_stage5(void)
  * 2026-12-28: the longest stretch of work of a sample, not only its average. Work comes a frame at a time: a game's 10 ms of
  * every 16.7 at 257 MHz is "61% busy", under the 80% aimed at, so the clock stayed at its lowest (Minecraft, 2026-12-26: 257 MHz
  * at 47-61% busy) while each frame waited 10 ms for the GPU instead of 4. The level is now also the one at which that stretch
- * would take kern.sweet_gpufreq_frame_us; 5500 is half a frame at 90 Hz. 0, the default until it has been measured on a phone: by
- * the average alone, as before.
+ * would take kern.sweet_gpufreq_frame_us; 5500 is half a frame at 90 Hz, 0: by the average alone.
+ * relish115: on by default, and measured at last. Only redwood_gpu_submit told it about work, and our driver submits through
+ * sweet_gpu_submit_v2: the longest stretch was 0 us always (Minecraft, minecraftpe-1229-0946: 345 MHz at 64-76% busy, while its drawing
+ * thread waited 38% of the time for the frames before).
  */
-#define GPU_GOV_FRAME_US   0
+#define GPU_GOV_FRAME_US   5500
 #define GPU_GOV_KICK_MS    10u
 #define GMU_PC_ENABLE      GMU_R(0x5040u)
 #define GMU_PC_SELECT_0    GMU_R(0x5041u)
@@ -2137,7 +2139,7 @@ gpu_fence_busy_snapshot(void)
 }
 
 static void
-gpu_fence_busy_submit(void)
+gpu_fence_busy_submit(bool wake_boost)
 {
 	uint64_t now = mach_absolute_time();
 	uint64_t expected = 0;
@@ -2148,7 +2150,7 @@ gpu_fence_busy_submit(void)
 		if (idle_since != 0 && now > idle_since) {
 			absolutetime_to_nanoseconds(now - idle_since, &idle_ns);
 		}
-		if (idle_ns >= (uint64_t)GPU_GOV_IDLE_BOOST_MS * NSEC_PER_MSEC) {
+		if (wake_boost && idle_ns >= (uint64_t)GPU_GOV_IDLE_BOOST_MS * NSEC_PER_MSEC) {
 			sweet_gpufreq_boost();
 		}
 		return;
@@ -2180,6 +2182,11 @@ gpu_fence_busy_complete_if_idle(uint32_t done)
 		while (now - since > longest && !__atomic_compare_exchange_n(&gpu_burst_longest, &longest, now - since, false,
 		    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
 		__atomic_store_n(&gpu_idle_since, now, __ATOMIC_RELEASE);
+	}
+	/* relish115: work that came between the look and the exchange starts a stretch of its own */
+	if (__atomic_load_n(&be_seqno, __ATOMIC_ACQUIRE) != last) {
+		uint64_t none = 0;
+		(void)__atomic_compare_exchange_n(&gpu_fence_busy_since, &none, now, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 	}
 }
 
@@ -2491,7 +2498,7 @@ sysctl_sweet_gpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 	return SYSCTL_OUT(req, s, (size_t)n + 1);
 }
 SYSCTL_INT(_kern, OID_AUTO, sweet_gpufreq_frame_us, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_gpufreq_frame_us, 0,
-	"GPU governor: how long a stretch of GPU work may take, us (5500 to try; 0: by the average load alone)");
+	"GPU governor: how long a stretch of GPU work may take, us (5500; 0: by the average load alone)");
 SYSCTL_PROC(_kern, OID_AUTO, sweet_gpufreq_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
 	NULL, 0, sysctl_sweet_gpufreq_stats, "A", "GPU governor load, votes, source and time at each level");
 
@@ -2816,7 +2823,7 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
 	__asm__ volatile ("dsb sy" ::: "memory");
 	(void)be_publish_wptr(be_wptr % RB_DWORDS);
 	lck_mtx_unlock(gpu_be_lock);
-	gpu_fence_busy_submit();
+	gpu_fence_busy_submit(true);
 	return fence;
 }
 
@@ -3621,6 +3628,7 @@ sweet_gpu_submit_v2_common(const uint64_t *iova, const uint32_t *dwords, unsigne
 	uint32_t before_wptr = trace_wptr ? grd((vm_offset_t)be_gpu, 0x807) : 0;
 	bool published = be_publish_wptr(publish_wptr);
 	lck_mtx_unlock(gpu_be_lock);
+	gpu_fence_busy_submit(false);                   /* relish115. No 300 ms at the top clock for work after a pause: touches ask for that */
 	if (trace_wptr) {
 		IOSleep(1);
 		uint32_t after_rptr = grd((vm_offset_t)be_gpu, 0x806);
@@ -3664,6 +3672,7 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_gpu_irq_nap_us, CTLFLAG_RW | CTLFLAG_LOCKED, &
 static uint64_t gpu_irq_count, gpu_irq_wakes, gpu_irq_fallbacks, gpu_irq_deadline_ends;
 static bool gpu_irq_enabled;
 static int gpu_fence_event;
+static uint32_t gpu_done_now(void);
 
 void sweet_gpu_irq(void);
 void
@@ -3675,6 +3684,7 @@ sweet_gpu_irq(void)
 	uint32_t status = grd((vm_offset_t)be_gpu, 0x201);              /* RBBM_INT_0_STATUS */
 	gwr((vm_offset_t)be_gpu, 0x0037, status);                       /* RBBM_INT_CLEAR_CMD */
 	gpu_irq_count++;
+	gpu_fence_busy_complete_if_idle(gpu_done_now());        /* relish115: the end of a stretch when it ends, not when somebody asks */
 	thread_wakeup((event_t)&gpu_fence_event);
 }
 

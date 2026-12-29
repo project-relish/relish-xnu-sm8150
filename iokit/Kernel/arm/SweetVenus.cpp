@@ -69,6 +69,7 @@ sweet_venus_surf_place(uint32_t id, const uint8_t *src, uint32_t stride, uint32_
 		CleanPoC_DcacheRegion((vm_offset_t)dc, (size_t)cbpr * crows);
 		__builtin_arm_dsb(0xf);
 		s->kwritten++;
+		sweet_surface_written(s);       /* relish116 */
 	}
 	s->release();
 	return err;

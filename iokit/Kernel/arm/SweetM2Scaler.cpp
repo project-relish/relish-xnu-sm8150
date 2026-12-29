@@ -1692,6 +1692,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
     SweetSurface *dst = sweet_surface_copy(dstID);
     uint64_t began = mach_absolute_time();
     uint64_t cpuWorkNs = 0;
+    SweetSurface *written = NULL;       /* relish116: where the copy went (src or dst) */
     bool rotated = false, rect = false;
     bool ok = false;
     bool didGPU = false;
@@ -1770,6 +1771,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
         }
         if (to) sweet_video_unlink(to);         /* relish57: what it showed is about to go */
         if (to) to->kwritten++;                 /* relish107: not the GPU's picture */
+        written = to;
         if (turnedReq && bbMdp && sweet_scaler_full_turn(from, to, fr, tr, sweet_scaler_rot,
             sweet_scaler_u32(in + 0x20) & 7u)) {
             rect = true;
@@ -1870,6 +1872,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
         }
         sweet_video_unlink(to);
         to->kwritten++;                         /* relish107 */
+        written = to;
         int rotDir = sweet_scaler_rot;
         if (transposed && (sweet_scaler_u32(in + 0x20) & 7u) == 7u) rotDir = 3 - sweet_scaler_rot;
         if (transposed || sameSizeTransform) {
@@ -1947,6 +1950,7 @@ AppleM2ScalerCSCDriverUserClient::externalMethod(uint32_t selector,
             dr.x, dr.y, dr.w, dr.h);
     }
     if (ok) {
+        sweet_surface_written(written);
         uint64_t ns;
         absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
         sweet_scaler_count_ns += ns;
