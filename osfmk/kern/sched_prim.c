@@ -2420,13 +2420,66 @@ sweet_held_taken(processor_t processor, thread_t new_thread)
 	}
 }
 
+/*
+ * relish110: an A76 with nothing to do takes an interface thread off an A55. One that landed there because all A76s were busy stayed until
+ * its quantum ended, with A76s idle meanwhile: more than 2 ms on the A55s in 100 of 186 late frames of SpringBoard's main thread (hitch
+ * 1229-023648, page swipes at 90 Hz). An A76 on its way into idle asks that A55 to let go of the thread
+ * (sweet_clutch_thread_avoid_processor), which then finds the idle A76. Not in its first 150 us there: moving costs too.
+ */
+int sweet_sched_pull = 1;                       /* kern.sweet_sched_pull */
+uint64_t sweet_pulled;                          /* asked for; kern.sweet_cpufreq_stats */
+uint32_t sweet_ui_pull;                         /* a bit an A55: let go */
+static uint32_t sweet_ui_little;                /* a bit an A55: an interface thread was put on it last */
+static uint64_t sweet_ui_since[4];
+
+static void
+sweet_pull_ui(processor_t processor)
+{
+	static uint64_t us150;
+	uint32_t map = os_atomic_load(&sweet_ui_little, relaxed) & 0xfu;
+	if (map == 0 || processor->cpu_id < 4 || processor->cpu_id > 7 || !sweet_sched_pull) {
+		return;
+	}
+	if (us150 == 0) {
+		clock_interval_to_absolutetime_interval(150, NSEC_PER_USEC, &us150);
+	}
+	const uint64_t now = mach_absolute_time();
+	processor_t best = PROCESSOR_NULL;
+	int best_pri = -1;
+	for (uint32_t cpu = 0; cpu < 4; cpu++) {
+		processor_t p = processor_array[cpu];
+		if (!(map & (1u << cpu)) || p->state != PROCESSOR_RUNNING || p->current_pri >= BASEPRI_RTQUEUES ||
+		    now < os_atomic_load(&sweet_ui_since[cpu], relaxed) + us150) {
+			continue;
+		}
+		if (p->current_pri > best_pri) {
+			best = p;
+			best_pri = p->current_pri;
+		}
+	}
+	if (best != PROCESSOR_NULL && !(os_atomic_or_orig(&sweet_ui_pull, 1u << best->cpu_id, relaxed) & (1u << best->cpu_id))) {
+		os_atomic_inc(&sweet_pulled, relaxed);
+		cause_ast_check(best);
+	}
+}
+
 static void
 sweet_little_quantum(thread_t thread)
 {
 	static uint32_t ms2;
-	if (cpu_number() >= 4 || !sweet_sched_thread_prefers_big(thread)) {
+	const int cpu = cpu_number();
+	if (cpu >= 4) {
 		return;
 	}
+	os_atomic_andnot(&sweet_ui_pull, 1u << cpu, relaxed);
+	if (!sweet_sched_thread_prefers_big(thread)) {
+		if (os_atomic_load(&sweet_ui_little, relaxed) & (1u << cpu)) {
+			os_atomic_andnot(&sweet_ui_little, 1u << cpu, relaxed);
+		}
+		return;
+	}
+	os_atomic_store(&sweet_ui_since[cpu], mach_absolute_time(), relaxed);
+	os_atomic_or(&sweet_ui_little, 1u << cpu, relaxed);
 	if (ms2 == 0) {
 		uint64_t t;
 		clock_interval_to_absolutetime_interval(2, NSEC_PER_MSEC, &t);
@@ -5289,7 +5342,19 @@ sweet_sched_thread_is_ui(thread_t thread)
 	    thread->base_pri > BASEPRI_DEFAULT;
 }
 
-static bool
+/*
+ * relish110: who gets the prime A76 (2.96 GHz, the others 2.42). A main thread: the longest single piece of work of a frame (SpringBoard's:
+ * 15 ms in the median late one, hitch 1229-023648). Core Animation's render thread and the GPU driver's (7 and 5 ms) took it first; they
+ * go to cpu4-6 now, and to the prime when that is the idle one.
+ */
+bool
+sweet_sched_thread_wants_prime(thread_t thread)
+{
+	return sweet_sched_thread_is_ui(thread) && (thread->thread_tag & THREAD_TAG_MAINTHREAD) != 0;
+}
+
+bool sweet_sched_thread_is_initiated(thread_t thread);
+bool
 sweet_sched_thread_is_initiated(thread_t thread)
 {
 	extern int sweet_sched_qos;
@@ -5366,8 +5431,8 @@ choose_processor(
 						 * was idle whenever its first choice was busy, past idle A76s and past the search below.
 						 */
 						if (processor->cpu_id < 4 ||
-						    (sweet_sched_thread_is_ui(thread) && prime && processor->cpu_id != 7) ||
-						    (sweet_sched_thread_is_initiated(thread) && perf && !(processor->cpu_id >= 4 && processor->cpu_id <= 6))) {
+						    (sweet_sched_thread_wants_prime(thread) && prime && processor->cpu_id != 7) ||
+						    (!sweet_sched_thread_wants_prime(thread) && perf && !(processor->cpu_id >= 4 && processor->cpu_id <= 6))) {
 							processor = PROCESSOR_NULL;
 							break;
 						}
@@ -5463,7 +5528,7 @@ choose_processor(
 		if (sweet_sched_qos && (sweet_sched_thread_is_ui(thread) || sweet_sched_thread_is_initiated(thread))) {
 			uint64_t prime_idle = idle_map & (1ull << 7);
 			uint64_t perf_idle = idle_map & 0x70ull;
-			uint64_t tier = sweet_sched_thread_is_ui(thread) ? (prime_idle ? prime_idle : perf_idle) :
+			uint64_t tier = sweet_sched_thread_wants_prime(thread) ? (prime_idle ? prime_idle : perf_idle) :
 			    (perf_idle ? perf_idle : prime_idle);
 			int tier_cpu = lsb_first(tier);
 			if (tier_cpu >= 0) {
@@ -5537,7 +5602,7 @@ choose_processor(
 				integer_t bpri = processor_array[big]->current_pri;
 				if (bpri < sweet_lowest_big_pri ||
 				    (sweet_lowest_big != PROCESSOR_NULL && bpri == sweet_lowest_big_pri && big == 7 &&
-				    sweet_sched_thread_is_ui(thread))) {
+				    sweet_sched_thread_wants_prime(thread))) {
 					sweet_lowest_big = processor_array[big];
 					sweet_lowest_big_pri = bpri;
 				}
@@ -5584,13 +5649,14 @@ choose_processor(
 
 			integer_t cpri = processor->current_pri;
 #if defined(ARM64_BOARD_CONFIG_SWEET)
-			if (sweet_sched_qos && sweet_sched_thread_is_ui(thread) && cpuid == 7 &&
+			if (sweet_sched_qos && sweet_sched_thread_wants_prime(thread) && cpuid == 7 &&
 			    cpri < thread->sched_pri && cpri < sweet_prime_preempt_pri) {
 				sweet_prime_preempt = processor;
 				sweet_prime_preempt_pri = cpri;
 			} else if (sweet_big_qos && bit_test(pset->perfcontrol_cpu_preferred_bitmask, cpuid) &&
 			    (!sweet_sched_thread_is_initiated(thread) || (cpuid >= 4 && cpuid <= 6)) &&
-			    cpri < thread->sched_pri && cpri < sweet_big_preempt_pri) {
+			    cpri < thread->sched_pri && (cpri < sweet_big_preempt_pri ||
+			    (cpri == sweet_big_preempt_pri && sweet_big_preempt != PROCESSOR_NULL && sweet_big_preempt->cpu_id == 7))) {
 				sweet_big_preempt = processor;
 				sweet_big_preempt_pri = cpri;
 			}
@@ -6787,6 +6853,9 @@ processor_idle(
 
 	recount_snapshot(&snap);
 	recount_processor_idle(&processor->pr_recount, &snap);
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	sweet_pull_ui(processor);
+#endif
 
 	while (1) {
 		/*

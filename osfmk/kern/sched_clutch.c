@@ -3223,7 +3223,13 @@ sweet_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_
 	 * landing on cpu0-3 was bounced at once), 444 % CPU in all instead of 246 %, no fps gained.
 	 */
 	if (!(reason & AST_QUANTUM)) {
-		return false;
+		/* relish110: or when an idle A76 asked for the thread (sched_prim.c sweet_pull_ui); forgotten once the A55 gets its next thread */
+		extern uint32_t sweet_ui_pull;
+		extern bool sweet_sched_thread_prefers_big(thread_t thread);
+		return processor->cpu_id < 4 && (os_atomic_load(&sweet_ui_pull, relaxed) & (1u << processor->cpu_id)) != 0 &&
+		       thread->bound_processor == PROCESSOR_NULL && thread->sched_pri < BASEPRI_RTQUEUES &&
+		       (pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask & 0xf0ull) != 0 &&
+		       sweet_sched_thread_prefers_big(thread);
 	}
 	/*
 	 * 2026-11-26 QoS placement (osfmk/kern/processor.c sweet_sched_qos): a utility / background thread is not moved
@@ -3234,9 +3240,10 @@ sweet_clutch_thread_avoid_processor(processor_t processor, thread_t thread, ast_
 	if (sweet_sched_qos && thread->bound_processor == PROCESSOR_NULL && thread->sched_pri < BASEPRI_RTQUEUES) {
 		uint64_t idle = pset->cpu_state_map[PROCESSOR_IDLE] & pset->recommended_bitmask;
 		int qos = thread->effective_policy.thep_qos;
-		bool ui = sweet_sched_thread_is_ui(thread);
-		bool initiated = qos == THREAD_QOS_USER_INITIATED;
-		if (ui && processor->cpu_id >= 4 && processor->cpu_id <= 6 && (idle & (1ull << 7))) {
+		extern bool sweet_sched_thread_wants_prime(thread_t thread);
+		bool prime = sweet_sched_thread_wants_prime(thread);
+		bool initiated = qos == THREAD_QOS_USER_INITIATED || (!prime && sweet_sched_thread_is_ui(thread));
+		if (prime && processor->cpu_id >= 4 && processor->cpu_id <= 6 && (idle & (1ull << 7))) {
 			os_atomic_inc(&sweet_avoid_moves, relaxed);
 			return true;
 		}

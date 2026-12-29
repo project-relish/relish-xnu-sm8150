@@ -1417,7 +1417,7 @@ gpu_smmu_gpu_context(void)
 	wr(smmu, SMMU_CB1 + 0x010, (7u << 15) | (1u << 4) | 1u);
 	wr64(smmu, SMMU_CB1 + 0x020, gpumem_pa);
 	wr64(smmu, SMMU_CB1 + 0x028, 0);
-	wr(smmu, SMMU_CB1 + 0x030, 28u | (2u << 12) | (1u << 23));             /* 0148: T0SZ 28, 64 GB */
+	wr(smmu, SMMU_CB1 + 0x030, 26u | (2u << 12) | (1u << 23));             /* relish108: T0SZ 26, 256 GB */
 	wr(smmu, SMMU_CB1 + 0x034, 0);
 	wr(smmu, SMMU_CB1 + 0x038, 0xf404ff44u);
 	wr(smmu, SMMU_CB1 + 0x03c, 0);
@@ -2069,7 +2069,11 @@ gpu_stage10(void)
  * surfaces into its window; at 512 MB of 2.75 GB it was refused (OutOfMemory(Device), mtl2 run 9:
  * Telegram's layers never composited, backboardd at 100% CPU retrying).
  */
-#define GVA_USER_END      0x1000000000ull
+/*
+ * relish108: 256 GB (T0SZ 26; still one 4 KB L1 page). An app had 1 GB for all its buffers and textures; Dune (Unity) filled it while
+ * loading, and freedreno crashed on the refused buffer (2026-12-29). Every app has 4 GB now (SweetAccelerator.cpp SWEET_V2_WIN_*).
+ */
+#define GVA_USER_END      0x4000000000ull
 #define RB_DWORDS         (RB_SIZE / 4u)
 
 /* Prototypes: RedwoodGPU.cpp calls these (extern "C"). */
@@ -2108,8 +2112,9 @@ static struct { uint64_t start, size; } be_va[1024];
 static unsigned be_va_count;
 
 /* On-demand L2/L3 tables for CB1, carved from contiguous pages. */
-static uint64_t be_l3_pa[GVA_USER_END >> 21];      /* 0 = none; one L3 covers 2 MB */
-static vm_offset_t be_l3_kva[GVA_USER_END >> 21];  /* kernel VA of that L3 page */
+#define BE_L3_SLOTS       (GVA_USER_END >> 21)
+static uint64_t *be_l3_pa;      /* [BE_L3_SLOTS], 0 = none; one L3 covers 2 MB. 1 MB each, allocated with the backend (relish108) */
+static vm_offset_t *be_l3_kva;  /* kernel VA of that L3 page */
 /*
  * 2026-11-27 (Claude): the L3 tables written since the last flush (one bit per 2 MB slot). redwood_gpu_mapped() cleaned
  * every L3 table that exists (a loop over 32768 slots and 4 KB of cache clean per table, after each 1024-page piece of
@@ -2540,6 +2545,9 @@ be_l3_for(uint64_t va, bool create)
 	/* 0108 panicked here on the second page of a slot: the L3 pages are
 	 * separate allocations, not inside gpumem, so "pa - gpumem_pa + gpumem"
 	 * was a wild pointer (data abort, FAR = that + 8 * index). Keep the VA. */
+	if (be_l3_pa == NULL) {
+		return NULL;
+	}
 	if (be_l3_pa[slot]) {
 		return (uint64_t *)be_l3_kva[slot];
 	}
@@ -2699,6 +2707,9 @@ redwood_gpu_unmap(uint64_t address, uint64_t size)
 		if (t != NULL) {
 			t[((address + off) >> 12) & 0x1ffu] = 0;
 			be_l3_mark(address + off);
+		} else {
+			/* relish108: nothing was ever mapped in these 2 MB: on to the next (an app's window is 4 GB) */
+			off += 0x200000ull - ((address + off) & 0x1fffffull) - 0x1000ull;
 		}
 	}
 	be_l3_clean();          /* 2026-11-27: the cleared entries reach memory before the TLB forgets the old ones */
@@ -4356,6 +4367,16 @@ gpu_backend_start(void)
 	 * pointed L2[8] at it: the ring, the fence page and the SQE vanished
 	 * from the GPU's view (fence never landed, RBBM busy 0x800005).
 	 * Register the existing stage-7 L3 table for slot 8 first. */
+	if (be_l3_pa == NULL) {
+		vm_offset_t tables = 0;
+		if (kmem_alloc(kernel_map, &tables, BE_L3_SLOTS * (sizeof(*be_l3_pa) + sizeof(*be_l3_kva)),
+		    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			printf("SWEET GPU: no memory for the page table lists: no GPU\n");
+			return;
+		}
+		be_l3_kva = (vm_offset_t *)(tables + BE_L3_SLOTS * sizeof(*be_l3_pa));
+		be_l3_pa = (uint64_t *)tables;
+	}
 	be_l3_pa[GVA_SQE >> 21] = gpumem_pa + 0x2000u;
 	be_l3_kva[GVA_SQE >> 21] = gpumem + 0x2000u;
 	be_va_count = 0;

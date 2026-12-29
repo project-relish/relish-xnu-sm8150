@@ -14,6 +14,9 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
+#include <kern/kalloc.h>
+#include <kern/locks.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
@@ -775,4 +778,277 @@ sweet_touch_init(void)
 		printf("SWEET TOUCH: kernel_thread_start failed %d\n", kr);
 	}
 }
+
+/*
+ * relish112: the same swipes every time, for measuring stutter (ProjectRelish scripts/ios/swipe-test.sh). Root only.
+ *   sysctl kern.sweet_touch_play="s X0 Y0 X1 Y1 MS; w MS; t X Y; ..."      s: swipe, w: wait, t: tap; panel pixels, 1440x3120
+ *   ... "p; s ..."                         p: the power button, only if the display is off, and wait until it is on (relish113)
+ *   sysctl kern.sweet_touch_play=stop
+ *   sysctl -n kern.sweet_touch_play        what was played, and when the panel got each frame meanwhile (us since boot):
+ *     play STATE DONE OF       STATE: playing, done, stopped (stop, a real finger or the display off)
+ *     g US KIND X0 Y0 X1 Y1 MS     one for each swipe and tap
+ *     f US US ...                  the page flips given to the panel (SweetFramebuffer.cpp)
+ * The fingers go the way of the real ones (sweet_hid_touch and the boosts). A real finger on the glass ends it at once.
+ */
+#define PLAY_MAX        256u
+#define PLAY_FLIPS      16384u          /* 180 s at 90 Hz */
+#define PLAY_TEXT       8192u
+extern int sweet_display_off;           /* sweet_keys.c */
+extern void sweet_hid_key(int key, int down);   /* SweetHID.cpp; 0: power */
+void sweet_play_flip(uint64_t now);
+
+struct play_step {
+	char kind;
+	int v[5];                       /* x0 y0 x1 y1 ms */
+	uint64_t at;
+};
+static struct play_step play_steps[PLAY_MAX];
+static unsigned play_count, play_done;
+static volatile int play_state;         /* 0 nothing yet, 1 playing, 2 done, 3 stopped */
+static volatile int play_stop;
+static uint32_t *play_flips;
+static volatile uint32_t play_nflips;
+static LCK_GRP_DECLARE(play_grp, "sweet_touch_play");
+static LCK_MTX_DECLARE(play_lock, &play_grp);
+
+static uint64_t
+play_us(uint64_t t)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns / 1000u;
+}
+
+/* every page flip (under the display's present lock: one at a time) */
+void
+sweet_play_flip(uint64_t now)
+{
+	const uint32_t n = play_nflips;
+	if (play_state == 1 && play_flips != NULL && n < PLAY_FLIPS) {
+		play_flips[n] = (uint32_t)play_us(now);
+		play_nflips = n + 1;
+	}
+}
+
+static bool
+play_over(void)
+{
+	return play_stop != 0 || st.active != 0 || sweet_display_off != 0;
+}
+
+static void
+play_finger(int down, int x, int y)
+{
+	sweet_hid_touch(0, down, x, y);
+	if (down) {
+		sweet_hitch_touch();
+		sweet_cpufreq_boost();
+		sweet_gpufreq_boost();
+	}
+}
+
+static bool
+play_wait(unsigned ms)
+{
+	while (ms != 0 && !play_over()) {
+		const unsigned n = ms > 50 ? 50 : ms;
+		touch_wait(n);
+		ms -= n;
+	}
+	return !play_over();
+}
+
+static void
+play_thread(__unused void *arg, __unused wait_result_t result)
+{
+	bool ok = play_steps[0].kind == 'p' || !play_over();
+	for (unsigned i = 0; ok && i < play_count; i++) {
+		struct play_step *g = &play_steps[i];
+		if (g->kind == 'p') {
+			if (sweet_display_off != 0 && st.active == 0) {
+				sweet_hid_key(0, 1);
+				touch_wait(100);
+				sweet_hid_key(0, 0);
+				for (unsigned k = 0; k < 40 && sweet_display_off != 0; k++) {
+					touch_wait(100);
+				}
+				ok = play_wait(1000);           /* the lock screen comes up */
+			}
+			ok = ok && !play_over();
+			play_done = i + 1;
+			continue;
+		}
+		if (g->kind == 'w') {
+			ok = play_wait((unsigned)g->v[4]);
+			play_done = i + 1;
+			continue;
+		}
+		const uint64_t from = mach_absolute_time();
+		const int64_t us = (int64_t)g->v[4] * 1000;
+		int x = g->v[0], y = g->v[1];
+		g->at = from;
+		play_finger(1, x, y);
+		for (;;) {
+			touch_wait(4);          /* as often as the real one is read */
+			const int64_t t = (int64_t)play_us(mach_absolute_time() - from);
+			ok = !play_over();
+			if (!ok || t >= us) {
+				break;
+			}
+			x = g->v[0] + (int)((int64_t)(g->v[2] - g->v[0]) * t / us);
+			y = g->v[1] + (int)((int64_t)(g->v[3] - g->v[1]) * t / us);
+			play_finger(1, x, y);
+		}
+		if (st.active == 0 || !(st.active & 1u)) {      /* (a real first finger has taken it over) */
+			play_finger(0, x, y);
+		}
+		play_done = i + 1;
+	}
+	if (ok) {
+		ok = play_wait(1000);           /* the last one's frames */
+	}
+	play_state = ok ? 2 : 3;
+	(void)thread_terminate(current_thread());
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+/* the next number at *p; false: there is none */
+static bool
+play_number(const char **p, int *v)
+{
+	const char *c = *p;
+	while (*c == ' ') {
+		c++;
+	}
+	if (*c < '0' || *c > '9') {
+		return false;
+	}
+	int n = 0;
+	while (*c >= '0' && *c <= '9' && n < 1000000) {
+		n = n * 10 + (*c++ - '0');
+	}
+	*p = c;
+	*v = n;
+	return true;
+}
+
+static int
+play_parse(const char *c)
+{
+	unsigned n = 0;
+	uint64_t total = 0;
+	for (;;) {
+		while (*c == ' ' || *c == ';' || *c == '\n') {
+			c++;
+		}
+		if (*c == 0) {
+			break;
+		}
+		if (n == PLAY_MAX) {
+			return E2BIG;
+		}
+		struct play_step *g = &play_steps[n];
+		bzero(g, sizeof(*g));
+		g->kind = *c++;
+		bool ok = false;
+		if (g->kind == 's') {
+			ok = play_number(&c, &g->v[0]) && play_number(&c, &g->v[1]) && play_number(&c, &g->v[2]) &&
+			    play_number(&c, &g->v[3]) && play_number(&c, &g->v[4]);
+		} else if (g->kind == 't') {
+			ok = play_number(&c, &g->v[0]) && play_number(&c, &g->v[1]);
+			g->v[2] = g->v[0];
+			g->v[3] = g->v[1];
+			g->v[4] = 60;
+		} else if (g->kind == 'w') {
+			ok = play_number(&c, &g->v[4]);
+		} else if (g->kind == 'p') {
+			ok = true;
+		}
+		if (!ok || g->v[0] >= (int)TP_W || g->v[2] >= (int)TP_W || g->v[1] >= (int)TP_H || g->v[3] >= (int)TP_H || g->v[4] > 60000 ||
+		    (g->kind == 's' && g->v[4] < 20)) {
+			return EINVAL;
+		}
+		total += (unsigned)g->v[4];
+		n++;
+	}
+	if (n == 0 || total > 170000) {
+		return EINVAL;
+	}
+	play_count = n;
+	return 0;
+}
+
+static int
+sysctl_sweet_touch_play SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	int err = 0;
+	lck_mtx_lock(&play_lock);
+	if (req->newptr != USER_ADDR_NULL) {
+		if (req->newlen == 0 || req->newlen >= PLAY_TEXT) {
+			err = EINVAL;
+			goto out;
+		}
+		char *t = kalloc_data(PLAY_TEXT, Z_WAITOK | Z_ZERO);
+		if (t == NULL) {
+			err = ENOMEM;
+			goto out;
+		}
+		err = SYSCTL_IN(req, t, req->newlen);
+		if (err == 0 && strncmp(t, "stop", 4) == 0) {
+			play_stop = 1;
+		} else if (err == 0 && play_state == 1) {
+			err = EBUSY;
+		} else if (err == 0 && play_over() && play_stop == 0 && t[0] != 'p') {
+			err = EAGAIN;           /* a finger is on the glass or the display is off */
+		} else if (err == 0) {
+			if (play_flips == NULL) {
+				play_flips = kalloc_data(PLAY_FLIPS * sizeof(uint32_t), Z_WAITOK | Z_ZERO);
+			}
+			play_done = play_count = 0;
+			err = play_flips == NULL ? ENOMEM : play_parse(t);
+			if (err == 0) {
+				thread_t thread;
+				play_stop = 0;
+				play_nflips = 0;
+				play_state = 1;
+				if (kernel_thread_start(play_thread, NULL, &thread) == KERN_SUCCESS) {
+					thread_deallocate(thread);
+				} else {
+					play_state = 3;
+					err = ENOMEM;
+				}
+			}
+		}
+		kfree_data(t, PLAY_TEXT);
+		goto out;
+	}
+	const uint32_t flips = play_nflips;
+	const size_t cap = 256 + (size_t)play_count * 64 + (size_t)flips * 12;
+	char *b = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	if (b == NULL) {
+		err = ENOMEM;
+		goto out;
+	}
+	static const char *const what[] = { "nothing", "playing", "done", "stopped" };
+	size_t n = (size_t)snprintf(b, cap, "play %s %u %u\n", what[play_state & 3], play_done, play_count);
+	for (unsigned i = 0; i < play_done && i < play_count && n < cap - 100; i++) {
+		const struct play_step *g = &play_steps[i];
+		if (g->kind != 'w' && g->kind != 'p') {
+			n += (size_t)snprintf(b + n, cap - n, "g %u %c %d %d %d %d %d\n", (uint32_t)play_us(g->at), g->kind, g->v[0], g->v[1],
+			    g->v[2], g->v[3], g->v[4]);
+		}
+	}
+	n += (size_t)snprintf(b + n, cap - n, "f");
+	for (uint32_t i = 0; i < flips && n < cap - 20; i++) {
+		n += (size_t)snprintf(b + n, cap - n, " %u", play_flips[i]);
+	}
+	err = SYSCTL_OUT(req, b, strlen(b) + 1);
+	kfree_data(b, cap);
+out:
+	lck_mtx_unlock(&play_lock);
+	return err;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_touch_play, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_touch_play, "A",
+    "play swipes and taps for a measurement (relish112; bsd/dev/sweet_touch.c)");
 #endif /* ARM64_BOARD_CONFIG_SWEET */

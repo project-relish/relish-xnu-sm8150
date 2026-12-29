@@ -7349,9 +7349,38 @@ out:
 	return error;
 }
 
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+/*
+ * relish114: a way back when sbkeep (relish-userland ios/jb/sbkeep.m), loaded into SpringBoard, keeps iOS from starting and nothing can be
+ * reached over Wi-Fi. It does nothing if /var/local/sbkeep.off is there; with boot-arg sweetnosbkeep=1 (boot menu) the file seems to be.
+ */
+static bool
+sweet_sbkeep_off(proc_t p, user_addr_t path)
+{
+	static int off = -1;
+	if (off < 0) {
+		int v = 0;
+		(void)PE_parse_boot_argn("sweetnosbkeep", &v, sizeof(v));
+		off = v != 0;
+	}
+	char name[32];
+	size_t n = 0;
+	if (!off || strncmp(p->p_comm, "SpringBoard", sizeof(p->p_comm)) != 0 || copyinstr(path, name, sizeof(name), &n) != 0) {
+		return false;
+	}
+	return strncmp(name, "/var/local/sbkeep.off", sizeof(name)) == 0;
+}
+#endif
+
 int
 access(__unused proc_t p, struct access_args *uap, __unused int32_t *retval)
 {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+	if (uap->flags == F_OK && sweet_sbkeep_off(p, uap->path)) {
+		printf("SWEET: sbkeep is off for this boot (sweetnosbkeep)\n");
+		return 0;
+	}
+#endif
 	return faccessat_internal(vfs_context_current(), AT_FDCWD,
 	           uap->path, uap->flags, 0, UIO_USERSPACE);
 }

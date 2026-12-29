@@ -114,6 +114,38 @@ sweet_mtl_pid_submits(int pid, uint32_t *last_fence)
  * Offered to Turnip (query flags 8 | 16) only with sysctl kern.sweet_gpu_surfgen=1, read when a process opens the GPU.
  */
 enum { SweetMethodSubmitManifest = 19, SweetMethodGetSurfaceGen = 20 };
+/*
+ * relish109: frames promised. The render server's command buffers are put together on a thread of the driver's, and CoreAnimation
+ * waited for that before every swap: up to a third of its render thread's time in short late frames (hitch 1229-023648). Now the driver
+ * promises the frame instead (method 21: the surface it draws; answered with a ticket when that surface is one the display shows, 0:
+ * wait as before; bit 63 set: only asked, 1 or 0, no promise) and says when its work has reached the ring (22). A swap that comes in between is held by the display
+ * (SweetFramebuffer.cpp) until then: shown without that, the screen flickered (relish-gpu 349).
+ */
+enum { SweetMethodFramePromise = 21, SweetMethodFrameKept = 22 };
+extern "C" {
+bool sweet_fb_frame_surface(uint32_t id);       /* SweetFramebuffer.cpp: swapped lately? */
+void sweet_fb_frame_kept(void);
+uint32_t sweet_frame_open(int pid);             /* the newest ticket promised and not kept; 0: none */
+bool sweet_frame_is_kept(uint32_t ticket);
+}
+static int sweet_frame_pid;
+static uint32_t sweet_frame_promised, sweet_frame_kept;
+
+uint32_t
+sweet_frame_open(int pid)
+{
+	if (__atomic_load_n(&sweet_frame_pid, __ATOMIC_ACQUIRE) != pid) {
+		return 0;
+	}
+	const uint32_t p = __atomic_load_n(&sweet_frame_promised, __ATOMIC_ACQUIRE);
+	return (int32_t)(p - __atomic_load_n(&sweet_frame_kept, __ATOMIC_ACQUIRE)) > 0 ? p : 0;
+}
+
+bool
+sweet_frame_is_kept(uint32_t ticket)
+{
+	return (int32_t)(ticket - __atomic_load_n(&sweet_frame_kept, __ATOMIC_ACQUIRE)) <= 0;
+}
 enum { SweetParamsSubmitManifest = 8, SweetParamsSubmitManifestSeed = 16 };
 struct SweetAbiSubmitAccess {
 	uint64_t handle;
@@ -494,10 +526,10 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_gpu_surfgen_stats, CTLTYPE_STRING | CTLFLAG_R
     sysctl_sweet_sg_stats, "A", "surface write generations: manifests, plain submits, writes, epoch moves, queries");
 #define SWEET_V2_MAX_BOS        65536
 #define SWEET_V2_PAGEBUF        1024            /* 4K pages per sweet_gpu_map_at call */
-/* 0148: GPU VA is 64 GB now (sweet_gpu.c GVA_USER_END) */
-#define SWEET_V2_WIN_SYSTEM     0x100000000ull  /* the compositor (backboardd, SpringBoard, WindowServer): 4 GB */
-#define SWEET_V2_WIN_WEBKIT     0x80000000ull   /* WebKit's processes: 2 GB (pool buffers plus every imported page tile) */
-#define SWEET_V2_WIN_CLIENT     0x40000000ull   /* everyone else: 1 GB */
+/* relish108: GPU VA is 256 GB (sweet_gpu.c GVA_USER_END); it was 64, with 4, 2 and 1 GB of it for these */
+#define SWEET_V2_WIN_SYSTEM     0x200000000ull  /* the compositor (backboardd, SpringBoard, WindowServer): 8 GB */
+#define SWEET_V2_WIN_CLIENT     0x100000000ull  /* everyone else: 4 GB */
+#define SWEET_V2_WIN_SMALL      0x40000000ull   /* when there is no such room left: 1 GB */
 
 /* One buffer object (slot + 1 = handle = CPU-map token) */
 struct SweetV2BO {
@@ -603,9 +635,16 @@ SweetAcceleratorUserClient::initWithTask(task_t owningTask, void *securityID, UI
 	 * mtl2 run 3: Safari's GPU process ran out of 256 MB with 130 MB of buffers and ~8 MB tiles
 	 * (OutOfMemory(Device)); run 4: WebContent too, once it draws the pages itself
 	 */
-	fWinSize = fSystem ? SWEET_V2_WIN_SYSTEM : !strncmp(fName, "com.apple.WebKit.", 17) ? SWEET_V2_WIN_WEBKIT :
-	    SWEET_V2_WIN_CLIENT;
-	if (fLock == NULL || fBO == NULL || fPageBuf == NULL || sweet_gpu_window_alloc(fWinSize, &fWinBase)) {
+	fWinSize = fSystem ? SWEET_V2_WIN_SYSTEM : SWEET_V2_WIN_CLIENT;
+	bool window = sweet_gpu_window_alloc(fWinSize, &fWinBase) == 0;
+	if (!window) {
+		fWinSize = SWEET_V2_WIN_SMALL;
+		window = sweet_gpu_window_alloc(fWinSize, &fWinBase) == 0;
+	}
+	if (fLock == NULL || fBO == NULL || fPageBuf == NULL || !window) {
+		if (window) {
+			sweet_gpu_window_free(fWinBase, fWinSize);
+		}
 		IOLog("SWEET MTL: %s: no GPU window\n", fName);
 		fWinSize = 0;
 		return false;
@@ -1263,7 +1302,7 @@ SweetAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t i
 			(void)PE_parse_boot_argn("sweetmtl", &mtl, sizeof(mtl));
 			rp->abi_version = abi ? abi : (mtl == 3 ? 2 : NativeAdrenoAbiVersion);
 		}
-		rp->input_bits = 36;            /* the GPU context's TCR T0SZ = 28 (sweet_gpu.c stage 7, 0148) */
+		rp->input_bits = 38;            /* the GPU context's TCR T0SZ = 26 (sweet_gpu.c stage 7, relish108) */
 		rp->output_bits = 36;
 		rp->flags = NativeAdrenoParamsHostImport |
 		    (sweet_gpu_surfgen ? (SweetParamsSubmitManifest | SweetParamsSubmitManifestSeed) : 0);
@@ -1618,6 +1657,45 @@ SweetAcceleratorUserClient::v2Method(uint32_t method, const void *in, uint32_t i
 		}
 		IOLockUnlock(fLock);
 		*rp = imported && (key[0] | key[1] | key[2]) != 0 ? sweet_sg_query(key, bytes) : 0;
+		return kIOReturnSuccess;
+	}
+	case SweetMethodFramePromise: {
+		V2_IN(uint64_t);
+		V2_OUT(uint64_t);
+#if !XNU_TARGET_OS_OSX
+		uint64_t since = ~0ull;                 /* a screen recording reads the surfaces themselves: only finished work for it */
+		if (sweet_cap_enc.last != 0) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - sweet_cap_enc.last, &since);
+		}
+		if (fSystem && !strcmp(fName, "backboardd") && since > 2000000000ull && sweet_fb_frame_surface((uint32_t)*rq)) {
+			if (*rq >> 63) {
+				*rp = 1;
+				return kIOReturnSuccess;
+			}
+			if (__atomic_load_n(&sweet_frame_pid, __ATOMIC_ACQUIRE) != fPid) {      /* a new render server: what the last one owed is void */
+				__atomic_store_n(&sweet_frame_kept, __atomic_load_n(&sweet_frame_promised, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+				__atomic_store_n(&sweet_frame_pid, fPid, __ATOMIC_RELEASE);
+			}
+			uint32_t t = __atomic_add_fetch(&sweet_frame_promised, 1, __ATOMIC_ACQ_REL);
+			if (t == 0) {
+				t = __atomic_add_fetch(&sweet_frame_promised, 1, __ATOMIC_ACQ_REL);
+			}
+			*rp = t;
+		}
+#endif
+		return kIOReturnSuccess;
+	}
+	case SweetMethodFrameKept: {
+		V2_IN(uint64_t);
+		const uint32_t t = (uint32_t)*rq;
+		uint32_t k = __atomic_load_n(&sweet_frame_kept, __ATOMIC_ACQUIRE);
+		if (t == 0 || fPid != __atomic_load_n(&sweet_frame_pid, __ATOMIC_ACQUIRE) ||
+		    (int32_t)(t - __atomic_load_n(&sweet_frame_promised, __ATOMIC_ACQUIRE)) > 0) {
+			return kIOReturnBadArgument;
+		}
+		while ((int32_t)(t - k) > 0 && !__atomic_compare_exchange_n(&sweet_frame_kept, &k, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		}
+		sweet_fb_frame_kept();
 		return kIOReturnSuccess;
 	}
 	case 17:        /* ABI 2 SetPriority {u32 foreground, u32 background}: one ring here, accepted */

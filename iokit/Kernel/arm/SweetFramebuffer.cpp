@@ -49,6 +49,8 @@ extern "C" int sweet_gpu_map_at(uint64_t iova, const uint64_t *pages, uint32_t n
 extern "C" void sweet_gpu_unmap_at(uint64_t iova, uint64_t bytes);              /* relish106 */
 extern "C" uint32_t sweet_gpu_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n, bool *busy);
 extern "C" int sweet_gpu_pool_alloc(uint64_t bytes, uint64_t *pa);
+extern "C" void sweet_play_flip(uint64_t now);          /* bsd/dev/sweet_touch.c */
+extern "C" int sweet_gpu_pool_alloc_below(uint64_t bytes, uint64_t align, uint64_t limit, uint64_t *pa);
 extern "C" int sweet_gpu_wait_fence_ns(uint32_t fence, uint64_t timeout_ns);   /* 0144 */
 static bool sweet_fb_metal;     /* 0145: sweetmtl=2 */
 static bool sweet_fb_present_at_swap = true; /* 0157: test immediate GPU present vs. vsync-only */
@@ -115,6 +117,11 @@ static bool sweet_fb_yuv = true;       /* sweetfbyuv: draw '420v'/'420f' video l
 extern "C" int proc_selfpid(void);
 extern "C" uint64_t sweet_avoid_moves;  /* osfmk/kern/sched_clutch.c: threads moved off a little core */
 extern "C" uint32_t sweet_mtl_pid_submits(int pid, uint32_t *last_fence);      /* SweetAccelerator.cpp, 0169 */
+/* relish109: frames promised before their drawing is on the GPU's ring (SweetAccelerator.cpp, SweetMethodFramePromise) */
+extern "C" uint32_t sweet_frame_open(int pid);
+extern "C" bool sweet_frame_is_kept(uint32_t ticket);
+extern "C" bool sweet_fb_frame_surface(uint32_t id);
+extern "C" void sweet_fb_frame_kept(void);
 /* 0151: frame statistics, logged every 5 s while frames come (swaps; shown at the swap, at a vsync; GPU busy) */
 static struct {
 	uint64_t window_start, last_swap, max_gap;
@@ -179,6 +186,38 @@ enum {
 #include <kern/kern_types.h>   /* 0169: THREAD_UNINT, THREAD_TIMED_OUT */
 #include <sys/proc.h>
 #include <sys/sysctl.h>    /* 2026-11-19: kern.sweet_fb_swapwait */
+static int sweet_fb_promise = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_fb_promise, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_promise, 0,
+    "CoreAnimation goes on before its frame's GPU work is put together; the display holds the frame until it is (1), or it waits as before (0)");
+static struct {
+	uint64_t asked, granted, held, in_time, forced, ns, max_ns;     /* asked: by the driver; held: swaps that came before their work */
+} sweet_fbp;
+static struct { uint32_t id; uint64_t at; } sweet_fbp_shown[16];        /* surfaces swapped lately */
+static uint32_t sweet_fbp_next;
+
+static uint32_t sweet_fbp_queued(uint32_t *stuck, bool *third);        /* relish111 */
+
+static int
+sysctl_sweet_fb_promise_stats SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char s[448];
+	uint32_t stuck = 0;
+	bool third = false;
+	const uint32_t queued = sweet_fbp_queued(&stuck, &third);
+	const uint64_t n = sweet_fbp.held;
+	snprintf(s, sizeof(s), "promises asked for %llu, given %llu; swaps with their work there %llu, held %llu: average %llu us, longest %llu us, shown without %llu"
+	    " | panel buffers %u: frames copied behind a flip not yet taken %u, looks with no buffer free %u",
+	    sweet_fbp.asked, sweet_fbp.granted, sweet_fbp.in_time, n, n ? sweet_fbp.ns / n / 1000 : 0, sweet_fbp.max_ns / 1000, sweet_fbp.forced,
+	    third ? 3 : 2, queued, stuck);
+	if (req->newptr != USER_ADDR_NULL) {
+		bzero(&sweet_fbp, sizeof(sweet_fbp));
+	}
+	return SYSCTL_OUT(req, s, strlen(s) + 1);
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_fb_promise_stats, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_fb_promise_stats, "A",
+    "frames promised by the GPU driver (kern.sweet_fb_promise); any write starts it again");
+
 /* 2026-11-19: the SwapWait mode above, at run time */
 SYSCTL_INT(_kern, OID_AUTO, sweet_fb_swapwait, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_fb_swapwait_mode, 0,
     "SweetFramebuffer SwapWait: 1 until shown (default), 2 not on the newest swap, 0 never");
@@ -1370,6 +1409,12 @@ public:
 	bool          fPowerOff;      /* RequestPowerChange(0) */
 	void          tickSoon(void) { fVsync->setTimeoutUS(1000); }     /* relish81: out of the slow ticks of a display that is off */
 	uint32_t      fShownSwapID;   /* 0169: the latest swap on the panel (or queued on the GPU behind its drawing) */
+	bool          fHeld;          /* relish109: fPending's drawing is promised, not there yet: nobody shows it (fLock) */
+	uint32_t      fTicket;        /* the promise it waits for */
+	uint64_t      fHeldAt;
+	bool          heldLocked(void);
+	void          frameKept(void);
+	void          presentAtSwap(const uint8_t *rec);
 	uint32_t      fSwapSubmits;   /* 0169: the swapping process's GPU job count at its previous swap */
 	uint8_t       fLayers[SWEET_FB_SWAP_REC_SIZE];  /* 0184: the screen's layers as the swaps so far left them */
 	uint32_t      fLayerMask;     /* 0184: layers in fLayers that are on (a surface set) */
@@ -1851,8 +1896,16 @@ AppleCLCD::start(IOService *provider)
 static struct {
 	bool tried, ok;
 	volatile uint32_t *mdp;
-	uint64_t pa[2];
+	uint64_t pa[3];
 	uintptr_t cpu[2];               /* CPU views: 0 = the panel surface (fPixels), 1 = the second buffer (write-combined) */
+	/*
+	 * relish111: the third buffer. With two, a frame could not be copied before the one ahead of it was on the glass: one that missed a
+	 * refresh held up the next one too, and CoreAnimation's render thread stood in SwapWait for up to 17 ms with its own work and
+	 * SpringBoard's done in time (hitch 1229-052339). Now the copy goes on while a flip waits for the panel. The GPU writes it, never the CPU.
+	 */
+	bool third;
+	unsigned old;                   /* while latching: the buffer the display still reads */
+	uint32_t queued, stuck;         /* since boot: frames copied behind a flip not yet taken, looks that found no buffer free */
 	unsigned front;                 /* the buffer the pipes read (once taken) */
 	unsigned pending;               /* 1 + the buffer to flip to once pending_fence passes; 0: none */
 	uint32_t pending_fence;
@@ -1860,6 +1913,14 @@ static struct {
 	uint32_t mask;                  /* relish56: the FLUSH bits the last flip wrote */
 	uint32_t flips, busy, cpu_back, slow, cpu_flip;
 } sweet_fbflip;
+
+static uint32_t
+sweet_fbp_queued(uint32_t *stuck, bool *third)
+{
+	*stuck = sweet_fbflip.stuck;
+	*third = sweet_fbflip.third;
+	return sweet_fbflip.queued;
+}
 
 /*
  * relish56: video as a hardware layer. iOS hands a decoded picture over as a layer of its own ('420v'/'420f'); until
@@ -2329,10 +2390,12 @@ fbflip_program(unsigned b)
 	if (fbvid_prev.s != NULL && fbvid_cur.s == NULL) {
 		fbvid_off_at = mach_absolute_time();
 	}
+	sweet_fbflip.old = sweet_fbflip.front;
 	sweet_fbflip.front = b;
 	sweet_fbflip.latching = true;
 	sweet_fbflip.flips++;
 	tlag_mark(true);
+	sweet_play_flip(mach_absolute_time());  /* relish112: the frames of played swipes (bsd/dev/sweet_touch.c) */
 }
 
 /* Advance: program a flip whose blit has finished, notice a flip taken. True when nothing is outstanding. */
@@ -2342,13 +2405,7 @@ fbflip_settled(void)
 	if (!sweet_fbflip.ok) {
 		return true;
 	}
-	if (sweet_fbflip.pending != 0) {
-		if (sweet_gpu_wait_fence_ns(sweet_fbflip.pending_fence, 0) != 0) {
-			return false;
-		}
-		fbflip_program(sweet_fbflip.pending - 1);
-		sweet_fbflip.pending = 0;
-	}
+	/* relish111: the flip before first; with a third buffer a copy may be waiting behind it */
 	if (sweet_fbflip.latching) {
 		if (fbflip_rd(FBFLIP_CTL0_FLUSH) & sweet_fbflip.mask) {
 			return false;
@@ -2356,7 +2413,42 @@ fbflip_settled(void)
 		sweet_fbflip.latching = false;
 		fbvid_drop(&fbvid_prev);                /* the display has left it */
 	}
+	if (sweet_fbflip.pending != 0) {
+		if (sweet_gpu_wait_fence_ns(sweet_fbflip.pending_fence, 0) != 0) {
+			return false;
+		}
+		fbflip_program(sweet_fbflip.pending - 1);
+		sweet_fbflip.pending = 0;
+		return false;
+	}
 	return true;
+}
+
+/* relish111: not settled, but a buffer is free: only the flip itself is outstanding. Not with a video layer (its surfaces go flip by flip). */
+static bool
+fbflip_room(void)
+{
+	return sweet_fbflip.third && sweet_fbflip.pending == 0 && fbvid_cur.s == NULL && fbvid_prev.s == NULL && fbvid_next.s == NULL;
+}
+
+/* the buffer for the next frame's copy (settled, or fbflip_room) */
+static unsigned
+fbflip_free(void)
+{
+	const unsigned n = sweet_fbflip.third ? 3 : 2;
+	for (unsigned b = 0; b < n; b++) {
+		if (b != sweet_fbflip.front && !(sweet_fbflip.latching && b == sweet_fbflip.old)) {
+			return b;
+		}
+	}
+	return sweet_fbflip.front == 0 ? 1 : 0;
+}
+
+/* settled only: the one of the first two (those the CPU can write) that is not shown */
+static unsigned
+fbflip_cpu_free(void)
+{
+	return sweet_fbflip.front == 0 ? 1 : 0;
 }
 
 /* relish56: no video layer for 2 s: the display's clock back down, the mapped surfaces let go */
@@ -2409,7 +2501,7 @@ fbflip_cpu_back(unsigned *b, uintptr_t *dst)
 	if (!sweet_fbflip.ok || sweet_fbflip.cpu[0] == 0 || sweet_fbflip.cpu[1] == 0 || !fbflip_wait(20)) {
 		return false;
 	}
-	*b = sweet_fbflip.front ^ 1u;
+	*b = fbflip_cpu_free();
 	*dst = sweet_fbflip.cpu[*b];
 	return true;
 }
@@ -2493,15 +2585,18 @@ AppleCLCD::flipFired(OSObject *owner, IOTimerEventSource *sender)
 		sender->setTimeoutUS(500);
 		return;
 	}
-	bool settled = fbflip_settled();
+	const bool settled = fbflip_settled();
+	const bool room = settled || fbflip_room();
 	IOLockUnlock(fb->fPresentLock);
 	if (!settled) {
 		sender->setTimeoutUS(500);
-		return;
+		if (!room) {
+			return;
+		}
 	}
 	uint8_t *rec = NULL;
 	IOLockLock(fb->fLock);
-	if (fb->fDirty && !fb->fPowerOff && sweet_fb_metal) {
+	if (fb->fDirty && !fb->fPowerOff && sweet_fb_metal && !fb->heldLocked()) {
 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
 		if (rec != NULL) {
 			memcpy(rec, fb->fPending, SWEET_FB_SWAP_REC_SIZE);
@@ -2752,7 +2847,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 		sender->setTimeoutUS(sweet_fb_next_tick_us());   /* 0198 */
 		return;
 	}
-	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
+	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0 && !fb->heldLocked();
 #if XNU_TARGET_OS_OSX
 	/* relish106: the DP present worker shows it (it may be waiting for the last flip: this thread would copy the frame by CPU meanwhile) */
 	if (flush && ((sweet_fbdp_on && sweet_fb_dp_at_swap) || fbpan_wants(fb)) && __atomic_load_n(&sweet_fbdp_worker_running, __ATOMIC_ACQUIRE)) {
@@ -3096,6 +3191,138 @@ sweet_fbdp_worker(void *arg, wait_result_t wr __unused)
 }
 #endif
 
+/* relish109: is the pending frame still waiting for its promised work? 100 ms at most, then it goes on screen anyway. fLock held. */
+bool
+AppleCLCD::heldLocked(void)
+{
+	if (!fHeld) {
+		return false;
+	}
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - fHeldAt, &ns);
+	if (ns < 100000000ull) {
+		return true;
+	}
+	fHeld = false;
+	sweet_fbp.forced++;
+	return false;
+}
+
+/* The driver has put promised work on the ring: the frame held for it, if there is one, is shown now, on this thread (the driver's). */
+void
+AppleCLCD::frameKept(void)
+{
+	uint8_t rec[SWEET_FB_SWAP_REC_SIZE];
+	uint32_t fence = 0;
+	IOLockLock(fLock);
+	if (!fHeld || !fDirty || !sweet_frame_is_kept(fTicket)) {
+		IOLockUnlock(fLock);
+		return;
+	}
+	fHeld = false;
+	const uint32_t submits = sweet_mtl_pid_submits(proc_selfpid(), &fence);
+	if (submits != 0) {
+		fSwapSubmits = submits;
+	}
+	if (fence != 0) {
+		fPendingFence = fence;
+	}
+	fFenceTicks = 0;
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - fHeldAt, &ns);
+	sweet_fbp.ns += ns;
+	if (ns > sweet_fbp.max_ns) {
+		sweet_fbp.max_ns = ns;
+	}
+	memcpy(rec, fPending, sizeof(rec));
+	IOLockUnlock(fLock);
+	presentAtSwap(rec);
+}
+
+void
+sweet_fb_frame_kept(void)
+{
+	AppleCLCD *fb = gSweetCLCD;
+	if (fb != NULL) {
+		fb->frameKept();
+	}
+}
+
+/* One of the surfaces swapped in the last second: what is drawn into it is seen through a swap only. */
+bool
+sweet_fb_frame_surface(uint32_t id)
+{
+	sweet_fbp.asked++;
+	if (!sweet_fb_promise || !sweet_fb_metal || !sweet_fb_sync || id == 0) {
+		return false;
+	}
+	const uint64_t now = mach_absolute_time();
+	for (unsigned i = 0; i < 16; i++) {
+		if (sweet_fbp_shown[i].id == id) {
+			uint64_t ns = 0;
+			absolutetime_to_nanoseconds(now - sweet_fbp_shown[i].at, &ns);
+			if (ns < 1000000000ull) {
+				sweet_fbp.granted++;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static void
+fbp_note_shown(const uint8_t *rec)
+{
+	const uint32_t mask = get32(rec, 0x104);
+	const uint64_t now = mach_absolute_time();
+	for (uint32_t l = 0; l < SWEET_FB_LAYERS; l++) {
+		const uint32_t id = get32(rec, 0x54 + 4 * l);
+		if (!(mask & (1u << l)) || id == 0) {
+			continue;
+		}
+		unsigned i = 0;
+		while (i < 16 && sweet_fbp_shown[i].id != id) {
+			i++;
+		}
+		if (i == 16) {
+			i = sweet_fbp_next++ % 16;
+			sweet_fbp_shown[i].id = 0;
+		}
+		sweet_fbp_shown[i].at = now;
+		sweet_fbp_shown[i].id = id;
+	}
+}
+
+/*
+ * 0150: the GPU present right away. The blit goes on the ring behind the frame's own drawing, which
+ * CoreAnimation submitted before this swap, so the GPU orders them and nothing waits here; the vsync
+ * timer waited for the next tick and then for the fence (0145), and a frame whose GPU work missed a
+ * tick waited a whole one more: 30 fps with backboardd and SpringBoard both idle 2/3 of the time
+ * (mtl2 run 12, tsample). The panel refreshes on its own clock anyway. A busy blit slot (or another
+ * present under way) leaves the frame to the vsync timer, as before.
+ */
+void
+AppleCLCD::presentAtSwap(const uint8_t *rec)
+{
+	if (sweet_fb_metal && sweet_fb_present_at_swap && !fPowerOff && fPresentLock != NULL && IOLockTryLock(fPresentLock)) {
+		/* relish109: two threads come here (the swapping one, the driver's): never an older frame after a newer one */
+		IOLockLock(fLock);
+		const bool newest = fDirty && !fHeld && memcmp(fPending, rec, SWEET_FB_SWAP_REC_SIZE) == 0;
+		IOLockUnlock(fLock);
+		int shown = newest ? presentGPU(rec) : 0;
+		IOLockUnlock(fPresentLock);
+		if (shown > 0) {
+			sweet_fb_stats.at_swap++;
+			IOLockLock(fLock);
+			if (memcmp(fPending, rec, SWEET_FB_SWAP_REC_SIZE) == 0) {
+				fDirty = false;
+			}
+			IOLockUnlock(fLock);
+			this->shown(rec);               /* 0169 */
+		}
+	}
+}
+
 void
 AppleCLCD::swap(const uint8_t *rec_in)
 {
@@ -3166,7 +3393,11 @@ AppleCLCD::swap(const uint8_t *rec_in)
 		IOLockUnlock(fLock);
 	}
 #endif
-	if (sweet_fb_metal) {
+	const uint32_t ticket = sweet_fb_metal ? sweet_frame_open(proc_selfpid()) : 0;
+	if (ticket == 0) {
+		sweet_fbp.in_time++;
+	}
+	if (sweet_fb_metal && ticket == 0) {    /* (with one: frameKept looks for the frame's last job once it is there) */
 		int pid = proc_selfpid();
 		uint32_t pidFence = 0;
 		uint32_t submits = sweet_mtl_pid_submits(pid, &pidFence);
@@ -3221,6 +3452,13 @@ AppleCLCD::swap(const uint8_t *rec_in)
 #endif
 	fPendingFence = fence;
 	fFenceTicks = 0;
+	fHeld = ticket != 0;
+	fTicket = ticket;
+	fHeldAt = mach_absolute_time();
+	if (ticket != 0) {
+		sweet_fbp.held++;
+	}
+	fbp_note_shown(rec);
 	IOLockUnlock(fLock);
 	if ((++sweet_fb_swap_count % 1000) == 0) {
 		IOLog("SWEET FB: %llu swaps\n", sweet_fb_swap_count);
@@ -3247,26 +3485,10 @@ AppleCLCD::swap(const uint8_t *rec_in)
 	tlag_mark(false);
 	sweet_hitch_swap(now);          /* relish58: was this frame late, and why (bsd/dev/sweet_hitch.c) */
 	sweet_cpufreq_frame();          /* 2026-12-07: keep the touch boost while touch-driven frames come (sweet_cpufreq.c) */
-	/*
-	 * 0150: the GPU present right away. The blit goes on the ring behind the frame's own drawing, which
-	 * CoreAnimation submitted before this swap, so the GPU orders them and nothing waits here; the vsync
-	 * timer waited for the next tick and then for the fence (0145), and a frame whose GPU work missed a
-	 * tick waited a whole one more: 30 fps with backboardd and SpringBoard both idle 2/3 of the time
-	 * (mtl2 run 12, tsample). The panel refreshes on its own clock anyway. A busy blit slot (or another
-	 * present under way) leaves the frame to the vsync timer, as before.
-	 */
-	if (sweet_fb_metal && sweet_fb_present_at_swap && !fPowerOff && fPresentLock != NULL && IOLockTryLock(fPresentLock)) {
-		int shown = presentGPU(rec);
-		IOLockUnlock(fPresentLock);
-		if (shown > 0) {
-			sweet_fb_stats.at_swap++;
-			IOLockLock(fLock);
-			if (memcmp(fPending, rec, SWEET_FB_SWAP_REC_SIZE) == 0) {
-				fDirty = false;
-			}
-			IOLockUnlock(fLock);
-			this->shown(rec);               /* 0169 */
-		}
+	if (ticket == 0) {
+		presentAtSwap(rec);
+	} else {
+		frameKept();            /* it may have been kept since we looked */
 	}
 #if XNU_TARGET_OS_OSX
 	/* DP frames at swap: the present worker (sweet_fbdp_worker above) takes it; this thread goes on at once */
@@ -3367,6 +3589,7 @@ AppleCLCD::presentScaled(SweetSurface *s, int32_t sx, int32_t sy, int32_t dx, in
 #define FBGPU_IB_BYTES          0x4000u
 #define FBGPU_PANEL_OFF         0x1000000ull
 #define FBGPU_SLOT_OFF          0x4000000ull
+#define FBGPU_THIRD_OFF         0xc000000ull    /* relish111: the third panel buffer, behind the slots */
 #define FBGPU_SLOT_BYTES        0x1000000ull
 #define FBGPU_SLOTS             8       /* 0172: was 4; two layers of three surfaces each rotate */
 
@@ -3506,9 +3729,24 @@ fbflip_setup(uint64_t panel_pa, uint32_t row_bytes, uint64_t panel_bytes, uintpt
 	sweet_fbflip.cpu[0] = panel_cpu;
 	sweet_fbflip.cpu[1] = smap->getVirtualAddress();
 	sweet_fbflip.front = 0;
+	/* relish111: 18 MB of the GPU's own memory below 4 GB: the display's addresses are 32 bits, and it reaches all of that */
+	uint64_t third = 0;
+	const uint64_t bytes = round_page_64(panel_bytes);
+	if (sweet_gpu_pool_alloc_below(bytes, 0x100000, 0x100000000ull, &third) == 0) {
+		IOMemoryDescriptor *tmd = IOMemoryDescriptor::withPhysicalAddress(third, bytes, kIODirectionInOut);
+		IOMemoryMap *tmap = tmd != NULL ? tmd->map(kIOMapWriteCombineCache) : NULL;
+		if (third >= 0x80000000ull && tmap != NULL && fbgpu_map_contig(sweet_fbgpu.win + FBGPU_THIRD_OFF, third, bytes)) {
+			bzero((void *)tmap->getVirtualAddress(), (size_t)bytes);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			sweet_fbflip.pa[2] = third;
+			sweet_fbflip.third = true;
+		}
+		OSSafeReleaseNULL(tmap);
+		OSSafeReleaseNULL(tmd);         /* (not mapped: the memory stays taken, it happens once a boot) */
+	}
 	sweet_fbflip.ok = true;
-	IOLog("SWEET FB: page flip on: buffers %#llx and %#llx (%llu KB), pipes VIG0/VIG1, CTL0 flush %#x\n",
-	    panel_pa, second, panel_bytes >> 10, FBFLIP_FLUSH_BITS);
+	IOLog("SWEET FB: page flip on: buffers %#llx, %#llx and %#llx (%llu KB; the last 0: none), pipes VIG0/VIG1, CTL0 flush %#x\n",
+	    panel_pa, second, sweet_fbflip.pa[2], panel_bytes >> 10, FBFLIP_FLUSH_BITS);
 
 	/* hardware scaling (fbscale_program_pipes): only on the layout scanprobe saw */
 	uint32_t hw = 1;
@@ -4594,7 +4832,7 @@ AppleCLCD::setLogicalSize(uint32_t w, uint32_t h, uint32_t scale)
 		fColMap[x] = (uint16_t)(((uint64_t)x * w) / fWidth);
 	}
 	/* the buffer that is not shown: black, at the new pitch; the pipes go over to the new size with the flip to it */
-	const unsigned back = sweet_fbflip.front ^ 1u;
+	const unsigned back = fbflip_cpu_free();
 	bzero((void *)sweet_fbflip.cpu[back], (size_t)pitch * h);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	sweet_fbscale.lw = w;
@@ -5418,8 +5656,10 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	 * CoreAnimation's render thread, mostly waiting for the panel's next frame start, while the GPU sat idle: 55-63%
 	 * busy at 22-29 fps). The frame stays pending (fDirty) and flipFired presents it the moment the flip is taken.
 	 */
-	if (!fbflip_settled()) {
+	const bool settled = fbflip_settled();
+	if (!settled && !fbflip_room()) {
 		sweet_fbflip.busy++;
+		sweet_fbflip.stuck++;
 		if (fFlipTimer != NULL) {
 			fFlipTimer->setTimeoutUS(500);
 			return -1;
@@ -5449,6 +5689,12 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 		OSSafeReleaseNULL(s);
 		if (!yuv) {
 			continue;
+		}
+		if (!settled && !fbflip_settled()) {    /* relish111: a video layer waits for the flip before, as with two buffers */
+			if (fFlipTimer != NULL) {
+				fFlipTimer->setTimeoutUS(500);
+			}
+			return -1;
 		}
 		if (!fbvid_prepare(this, rec, order[i])) {
 			sweet_fb_stats.gpu_skip[1]++;
@@ -5695,7 +5941,8 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 		sweet_fb_stats.gpu_skip[4]++;
 		return 0;
 	}
-	uint64_t dst = sweet_fbgpu.win + FBGPU_PANEL_OFF + (sweet_fbflip.ok ? (uint64_t)(sweet_fbflip.front ^ 1u) * FBFLIP_SECOND : 0);
+	const unsigned target = sweet_fbflip.ok ? fbflip_free() : 0;
+	uint64_t dst = sweet_fbgpu.win + FBGPU_PANEL_OFF + (target < 2 ? target * FBFLIP_SECOND : FBGPU_THIRD_OFF - FBGPU_PANEL_OFF);
 	uint64_t border = sweet_fbgpu.win + 2 * FBGPU_IB_BYTES, ts = border + 0x100;
 	uint32_t *dw = sweet_fbgpu.ib[k], n = 0;
 #define EV(e)           do { dw[n++] = fbgpu_pkt7(0x46, 1); dw[n++] = (e); } while (0)
@@ -5770,7 +6017,10 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 	sweet_fbgpu.fence[k] = fence;
 	sweet_fbgpu.next = k ^ 1;
 	if (sweet_fbflip.ok) {
-		sweet_fbflip.pending = 1u + (sweet_fbflip.front ^ 1u);  /* shown once the blit is done (fbflip_settled) */
+		if (sweet_fbflip.latching) {
+			sweet_fbflip.queued++;
+		}
+		sweet_fbflip.pending = 1u + target;     /* shown once the blit is done (fbflip_settled) */
 		sweet_fbflip.pending_fence = fence;
 		fbvid_drop(&fbvid_next);
 		if (video) {

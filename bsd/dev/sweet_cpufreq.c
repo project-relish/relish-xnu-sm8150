@@ -286,6 +286,9 @@ SYSCTL_INT(_kern, OID_AUTO, sweet_cpufreq_gov, CTLFLAG_RW | CTLFLAG_LOCKED, &swe
     "CPU frequency governor: 1 = load based (default), 0 = every domain on its top row");
 SYSCTL_INT(_kern, OID_AUTO, sweet_lowpower, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_lowpower, 0,
     "Low Power Mode (sweet-displayd mirrors iOS's): UI at ~30 fps, no touch boost, 90 % busy target");
+extern int sweet_sched_pull;            /* osfmk/kern/sched_prim.c, relish110 */
+SYSCTL_INT(_kern, OID_AUTO, sweet_sched_pull, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_sched_pull, 0,
+    "an idle A76 takes an interface thread off an A55 (1), or the thread stays there until its quantum ends (0)");
 SYSCTL_INT(_kern, OID_AUTO, sweet_sched_qos, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_sched_qos, 0,
     "utility/background threads on the little cores first: 1 (default), 0 = off");
 
@@ -369,6 +372,7 @@ sysctl_sweet_cpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
     struct sysctl_req *req)
 {
 	char s[600];
+	extern uint64_t sweet_pulled;
 	extern uint64_t sweet_held_kept, sweet_held_lost;       /* osfmk/kern/sched_prim.c, relish76 */
 	int n = snprintf(s, sizeof(s), "gov %d qos %d lowpower %d%s", sweet_cpufreq_gov, sweet_sched_qos, sweet_lowpower,
 	    gov_running ? "" : " (governor not running)");
@@ -379,8 +383,8 @@ sysctl_sweet_cpufreq_stats(__unused struct sysctl_oid *oidp, __unused void *arg1
 		}
 	}
 	snprintf(s + n, sizeof(s) - (size_t)n, " | touch boosts %llu, frame boosts %llu (frame boost %s), row changes %llu"
-	    " | interface threads kept for a big core %llu, lost %llu", gov_boosts,
-	    gov_frame_boosts, sweet_frame_boost ? "on" : "off", gov_changes, sweet_held_kept, sweet_held_lost);
+	    " | interface threads kept for a big core %llu, lost %llu, taken off a small one %llu", gov_boosts,
+	    gov_frame_boosts, sweet_frame_boost ? "on" : "off", gov_changes, sweet_held_kept, sweet_held_lost, sweet_pulled);
 	return SYSCTL_OUT(req, s, strlen(s) + 1);
 }
 SYSCTL_PROC(_kern, OID_AUTO, sweet_cpufreq_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
