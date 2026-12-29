@@ -4153,6 +4153,10 @@ proc_footprint_entitlement_hacks(proc_t p, task_t task)
 }
 #endif /* __arm64__ */
 
+#if defined(ARM64_BOARD_CONFIG_SWEET) && !XNU_TARGET_OS_OSX
+extern bool sweet_jit_wanted(proc_t p, task_t task);
+#endif
+
 /*
  * Processes with certain entitlements are granted a jumbo-size VM map.
  */
@@ -8845,6 +8849,13 @@ done:
 	}
 
 	if (0 == error) {
+#if defined(ARM64_BOARD_CONFIG_SWEET) && !XNU_TARGET_OS_OSX
+		/* the Relish app's JIT switch, and tweaks: as if a debugger had attached (sweet_amfi.c). Here, after the flags were set at the top: a
+		 * posix_spawn does this after proc_apply_jit_and_vm_policies, and undid the mark made there */
+		if (sweet_jit_wanted(p, proc_task(p))) {
+			(void)cs_allow_invalid(p);
+		}
+#endif /* ARM64_BOARD_CONFIG_SWEET && !XNU_TARGET_OS_OSX */
 		/* The process's code signature related properties are
 		 * fully set up, so this is an opportune moment to log
 		 * platform binary execution, if desired. */

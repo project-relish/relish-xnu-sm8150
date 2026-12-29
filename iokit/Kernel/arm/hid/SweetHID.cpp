@@ -40,6 +40,9 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
+#if XNU_TARGET_OS_OSX
+#include "SweetPad.h"
+#endif
 
 /* IOHIDFamily IOHIDUsageTables.h; the trimmed copy here has no Telephony page. */
 #ifndef kHIDPage_Telephony
@@ -409,13 +412,20 @@ protected:
 	virtual UInt32 getProductID() APPLE_KEXT_OVERRIDE { return 5; }
 private:
 	bool fPixels;
-	/* trackpad state (pad()) */
-	int fCount, fMaxCount;          /* fingers now, most fingers in this gesture */
-	int64_t fLastX, fLastY;         /* screen pixels << 8 of the tracked point */
-	int64_t fMoved;                 /* distance travelled in this gesture, pixels << 8 */
-	int64_t fRemX, fRemY;           /* sub-pixel remainders of the pointer, << 8 */
-	uint64_t fStart, fLastTapEnd;   /* gesture start, end of the last one-finger tap */
-	bool fScrolled, fDragging, fDrag3;      /* fDrag3: three-finger drag holds the button */
+	/* trackpad: SweetPad.h says what the fingers mean, the pad*() below send it */
+	struct sweet_pad fGesture;
+	IOLock *fGestureLock;           /* the touch thread, the coasting timer, dock and mode changes */
+	IOTimerEventSource *fCoastTimer;
+	void padStop(void);
+	void padUnits(void);
+	static void coastFired(OSObject *owner, IOTimerEventSource *sender);
+	static void padMove(void *c, int dx, int dy);
+	static void padButtons(void *c, uint32_t mask);
+	static void padScroll(void *c, int32_t x, int32_t y, int phase, int coast);
+	static void padZoom(void *c, int32_t by, int phase);
+	static void padSwipe(void *c, int motion, int32_t progress, int32_t speed, int phase);
+	static void padTick(void *c);
+	static const struct pad_out sPadOut;
 	uint32_t fButtons;
 	int fScreenW, fScreenH;
 	int fPanelW, fPanelH;           /* the panel's pointer bounds (restored when the external display goes) */
@@ -865,7 +875,7 @@ SweetHIDPointer::start(IOService *provider)
 	 * The panel is an absolute pointer while undocked. Docking switches this service to trackpad mode: one finger
 	 * moves the pointer by how far it slides; a tap clicks; tap, then touch again
 	 * and slide, drags; two fingers slide to scroll; a two-finger tap is a right click; three fingers down hold the
-	 * button and slide to drag (move windows by the title bar).
+	 * button and slide to drag (move windows by the title bar); two fingers zoom, four swipe (SweetPad.h).
 	 * The screen size follows SweetFramebuffer's sweetfb_rot / sweetfb_div (1560x720 by default).
 	 */
 	uint32_t rot = 1, div = 2;
@@ -885,6 +895,14 @@ SweetHIDPointer::start(IOService *provider)
 	fScreenH = (int)((rot == 0 ? 3120u : 1440u) / div);
 	fPanelW = fScreenW;
 	fPanelH = fScreenH;
+	fGesture.out = &sPadOut;
+	fGesture.c = this;
+	fGestureLock = IOLockAlloc();
+	fCoastTimer = IOTimerEventSource::timerEventSource(this, &SweetHIDPointer::coastFired);
+	if (!fGestureLock || !fCoastTimer || _hidWorkLoop->addEventSource(fCoastTimer) != kIOReturnSuccess) {
+		return false;
+	}
+	padUnits();
 	setProperty(kIOHIDProductKey, "Sweet touch pointer");
 	setProperty("HIDPointerAccelerationType", "HIDMouseAcceleration");
 	gSweetPointer = this;
@@ -1082,119 +1100,219 @@ SweetHIDPointer::tick(void)
 	}
 }
 
+/*
+ * 2026-12-28: the gestures of a Mac's trackpad (SweetPad.h). Scrolling has phases and coasts, two fingers zoom, four swipe between spaces, to Mission Control
+ * and to the app's windows. Apple's own way is a multitouch device whose raw frames MultitouchSupport turns into these events; ours come ready-made, as
+ * IOHIDFamily defines them (IOHIDEventTypes.h): WindowServer gets the same event types either way.
+ * kern.sweet_pad_gestures: 1 zoom, 2 four-finger swipes, 4 scroll phases and coasting (7: all; 0: as before). kern.sweet_pad_flip turns a swipe's direction
+ * round: 1 sideways, 2 up and down, 4 apart and together.
+ */
+static unsigned int gPadGestures = 7, gPadFlip = 0;
+SYSCTL_UINT(_kern, OID_AUTO, sweet_pad_gestures, CTLFLAG_RW | CTLFLAG_LOCKED, &gPadGestures, 0,
+    "trackpad: 1 zoom, 2 four-finger swipes, 4 scroll phases and coasting");
+SYSCTL_UINT(_kern, OID_AUTO, sweet_pad_flip, CTLFLAG_RW | CTLFLAG_LOCKED, &gPadFlip, 0,
+    "trackpad swipes the other way: 1 sideways, 2 up and down, 4 apart and together");
+
+static uint64_t
+sweet_pad_now(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns;
+}
+
+void
+SweetHIDPointer::padMove(void *c, int dx, int dy)
+{
+	SweetHIDPointer *self = (SweetHIDPointer *)c;
+	IOHIDEvent *event = IOHIDEvent::relativePointerEvent(mach_absolute_time(), dx, dy, 0, self->fButtons, self->fButtons);
+	if (event) {
+		self->dispatchEvent(event);
+		event->release();
+	}
+}
+
+void
+SweetHIDPointer::padButtons(void *c, uint32_t mask)
+{
+	((SweetHIDPointer *)c)->buttons(mask);
+}
+
+void
+SweetHIDPointer::padScroll(void *c, int32_t x, int32_t y, int phase, int coast)
+{
+	SweetHIDPointer *self = (SweetHIDPointer *)c;
+	IOOptionBits options = 0;
+	if (gPadGestures & 4) {
+		static const IOOptionBits momentum[] = {
+			[PAD_COAST_NONE] = 0,
+			[PAD_COAST_START] = (IOOptionBits)kIOHIDEventScrollMomentumStart << kIOHIDEventScrollMomentumShift,
+			[PAD_COAST_GO] = (IOOptionBits)kIOHIDEventScrollMomentumContinue << kIOHIDEventScrollMomentumShift,
+			[PAD_COAST_END] = (IOOptionBits)kIOHIDEventScrollMomentumEnd << kIOHIDEventScrollMomentumShift,
+			[PAD_COAST_CUT] = ((IOOptionBits)kIOHIDEventScrollMomentumEnd << kIOHIDEventScrollMomentumShift) |
+			    ((IOOptionBits)kIOHIDEventScrollMomentumInterrupted << kIOHIDEventScrollMomentumLowerShift),
+			[PAD_COAST_WILL] = (IOOptionBits)kIOHIDEventScrollMomentumWillBegin << kIOHIDEventScrollMomentumLowerShift,
+		};
+		options = ((IOOptionBits)phase << kIOHIDEventEventOptionPhaseShift) | momentum[coast];
+	} else if (coast != PAD_COAST_NONE || (x == 0 && y == 0)) {
+		return;
+	}
+	IOHIDEvent *event = IOHIDEvent::scrollEventWithFixed(mach_absolute_time(), (IOFixed)x, (IOFixed)y, 0, options);
+	if (event) {
+		self->dispatchEvent(event);
+		event->release();
+	}
+	static unsigned said;
+	if ((phase == PAD_BEGAN || phase == PAD_ENDED) && said < 12) {
+		said++;
+		IOLog("SWEET PAD: scroll %s\n", phase == PAD_BEGAN ? "begins" : coast == PAD_COAST_WILL ? "ends, coasting" : "ends");
+	}
+}
+
+void
+SweetHIDPointer::padZoom(void *c, int32_t by, int phase)
+{
+	SweetHIDPointer *self = (SweetHIDPointer *)c;
+	if (!(gPadGestures & 1)) {
+		return;
+	}
+	/* the same on every axis: which one WindowServer reads is not written down anywhere */
+	IOHIDEvent *event = IOHIDEvent::zoomEvent(mach_absolute_time(), (IOFixed)by, (IOFixed)by, (IOFixed)by,
+	    (IOOptionBits)phase << kIOHIDEventEventOptionPhaseShift);
+	if (event) {
+		self->dispatchEvent(event);
+		event->release();
+	}
+	static unsigned said;
+	if (phase != PAD_CHANGED && said < 12) {
+		said++;
+		IOLog("SWEET PAD: zoom %s\n", phase == PAD_BEGAN ? "begins" : "ends");
+	}
+}
+
+void
+SweetHIDPointer::padSwipe(void *c, int motion, int32_t progress, int32_t speed, int phase)
+{
+	SweetHIDPointer *self = (SweetHIDPointer *)c;
+	if (!(gPadGestures & 2)) {
+		return;
+	}
+	if (gPadFlip & (motion == PAD_HORIZONTAL ? 1u : motion == PAD_VERTICAL ? 2u : 4u)) {
+		progress = -progress;
+		speed = -speed;
+	}
+	const uint64_t now = mach_absolute_time();
+	const IOOptionBits options = (IOOptionBits)phase << kIOHIDEventEventOptionPhaseShift;
+	IOHIDEvent *event = IOHIDEvent::withType(kIOHIDEventTypeDockSwipe, options);
+	if (!event) {
+		return;
+	}
+	event->setTimeStamp(now);
+	event->setPhase((IOHIDEventPhaseBits)phase);
+	event->setIntegerValue(kIOHIDEventFieldDockSwipeMotion, motion);
+	event->setIntegerValue(kIOHIDEventFieldDockSwipeFlavor, kIOHIDGestureFlavorDockPrimary);
+	event->setFixedValue(kIOHIDEventFieldDockSwipeProgress, (IOFixed)progress);
+	event->setFixedValue(motion == PAD_VERTICAL ? kIOHIDEventFieldDockSwipePositionY : kIOHIDEventFieldDockSwipePositionX, (IOFixed)progress);
+	if (phase == PAD_ENDED) {
+		/* which way, and how fast: decides whether the next space is taken */
+		const uint32_t mask = motion == PAD_HORIZONTAL ? (progress > 0 ? kIOHIDSwipeRight : kIOHIDSwipeLeft) :
+		    motion == PAD_VERTICAL ? (progress > 0 ? kIOHIDSwipeDown : kIOHIDSwipeUp) : (progress > 0 ? kIOHIDScaleExpand : kIOHIDScaleContract);
+		event->setIntegerValue(kIOHIDEventFieldDockSwipeMask, mask);
+		IOHIDEvent *velocity = IOHIDEvent::withType(kIOHIDEventTypeVelocity);
+		if (velocity) {
+			velocity->setTimeStamp(now);
+			velocity->setFixedValue(motion == PAD_VERTICAL ? kIOHIDEventFieldVelocityY : motion == PAD_SCALE ? kIOHIDEventFieldVelocityZ :
+			    kIOHIDEventFieldVelocityX, (IOFixed)speed);
+			event->appendChild(velocity);
+			velocity->release();
+		}
+	}
+	self->dispatchEvent(event);
+	event->release();
+	static unsigned said;
+	if (phase != PAD_CHANGED && said < 24) {
+		said++;
+		IOLog("SWEET PAD: %s swipe %s at %d%%\n", motion == PAD_HORIZONTAL ? "sideways" : motion == PAD_VERTICAL ? "up/down" : "pinch",
+		    phase == PAD_BEGAN ? "begins" : phase == PAD_ENDED ? "ends" : "is cancelled", (int)((int64_t)progress * 100 / PAD_ONE));
+	}
+}
+
+void
+SweetHIDPointer::padTick(void *c)
+{
+	((SweetHIDPointer *)c)->tick();
+}
+
+const struct pad_out SweetHIDPointer::sPadOut = {
+	.move = SweetHIDPointer::padMove,
+	.buttons = SweetHIDPointer::padButtons,
+	.scroll = SweetHIDPointer::padScroll,
+	.zoom = SweetHIDPointer::padZoom,
+	.swipe = SweetHIDPointer::padSwipe,
+	.tick = SweetHIDPointer::padTick,
+};
+
+/* a swipe's whole way (the next space) is 35 mm of the glass (71 x 154 mm), whatever the screen's size in pixels */
+void
+SweetHIDPointer::padUnits(void)
+{
+	uint32_t rot = 1;
+	(void)PE_parse_boot_argn("sweetfb_rot", &rot, sizeof(rot));
+	fGesture.unit_x = PAD_PX(fScreenW) * 35 / (rot == 0 ? 71 : 154);
+	fGesture.unit_y = PAD_PX(fScreenH) * 35 / (rot == 0 ? 154 : 71);
+}
+
+void
+SweetHIDPointer::coastFired(OSObject *owner, IOTimerEventSource *sender)
+{
+	SweetHIDPointer *self = OSDynamicCast(SweetHIDPointer, owner);
+	if (!self) {
+		return;
+	}
+	/* never wait here: this runs inside the work loop's gate, and the touch thread, with the lock, sends events that need the gate */
+	if (!IOLockTryLock(self->fGestureLock)) {
+		sender->setTimeoutMS(2);
+		return;
+	}
+	pad_coast(&self->fGesture, sweet_pad_now());
+	const bool more = self->fGesture.coasting;
+	IOLockUnlock(self->fGestureLock);
+	if (more) {
+		sender->setTimeoutMS(8);
+	}
+}
+
 void
 SweetHIDPointer::pad(int count, const IOFixed *nx, const IOFixed *ny)
 {
-	const uint64_t now = mach_absolute_time();
-	uint64_t ns;
-	int64_t sx = 0, sy = 0;
-	if (count >= 2) {
-		int n = count >= 3 ? 3 : 2;
-		for (int i = 0; i < n; i++) {
-			int64_t ax, ay;
-			toScreen(nx[i], ny[i], &ax, &ay);
-			sx += ax;
-			sy += ay;
-		}
-		sx /= n;
-		sy /= n;
-	} else if (count == 1) {
-		toScreen(nx[0], ny[0], &sx, &sy);
+	int64_t x[PAD_FINGERS], y[PAD_FINGERS];
+	for (int i = 0; i < count && i < PAD_FINGERS; i++) {
+		toScreen(nx[i], ny[i], &x[i], &y[i]);
 	}
-
-	if (fCount == 0 && count > 0) {
-		/* a gesture starts; a touch soon after a one-finger tap holds the button: tap-and-drag */
-		fStart = now;
-		fMaxCount = count;
-		fMoved = 0;
-		fScrolled = false;
-		fDrag3 = false;
-		absolutetime_to_nanoseconds(now - fLastTapEnd, &ns);
-		if (count == 1 && fLastTapEnd != 0 && ns < 300 * NSEC_PER_MSEC) {
-			fDragging = true;
-			buttons(1);
-			tick();
-		} else if (count >= 3) {
-			fDrag3 = true;          /* three fingers landed together */
-			buttons(1);
-			tick();
-		}
-		fLastX = sx;
-		fLastY = sy;
-	} else if (count > 0 && count != fCount) {
-		/* fingers added or lifted: restart the deltas from here, no jump */
-		fMaxCount = count > fMaxCount ? count : fMaxCount;
-		fLastX = sx;
-		fLastY = sy;
-		/* three fingers down: press and hold, so sliding drags (windows by the title bar, selections) */
-		if (count >= 3 && !fDrag3 && !fDragging) {
-			fDrag3 = true;
-			buttons(1);
-			tick();
-		} else if (count < 3 && fDrag3) {
-			fDrag3 = false;
-			fScrolled = true;       /* no tap when these fingers lift */
-			buttons(0);
-		}
-	} else if (count > 0) {
-		int64_t dx = sx - fLastX, dy = sy - fLastY;
-		fLastX = sx;
-		fLastY = sy;
-		fMoved += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
-		if (count == 1 || fDrag3) {
-			/* 1.5x the finger's travel; macOS adds its own acceleration */
-			fRemX += dx * 3 / 2;
-			fRemY += dy * 3 / 2;
-			SInt32 mx = (SInt32)(fRemX / 256), my = (SInt32)(fRemY / 256);
-			fRemX -= (int64_t)mx * 256;
-			fRemY -= (int64_t)my * 256;
-			if (mx || my) {
-				IOHIDEvent *event = IOHIDEvent::relativePointerEvent(now, mx, my, 0, fButtons, fButtons);
-				if (event) {
-					dispatchEvent(event);
-					event->release();
-				}
-			}
-		} else if (count == 2 && (dx || dy) && fMoved > (8 << 8)) {
-			/* content follows the fingers: one line per 10 pixels, in fixed point for smoothness */
-			fScrolled = true;
-			IOHIDEvent *event = IOHIDEvent::scrollEventWithFixed(now, (IOFixed)(dx * 256 / 10),
-			    (IOFixed)(dy * 256 / 10), 0);
-			if (event) {
-				dispatchEvent(event);
-				event->release();
-			}
-		}
-	}
-
-	if (fCount > 0 && count == 0) {
-		/* the gesture ends: a short one without travel is a tap */
-		absolutetime_to_nanoseconds(now - fStart, &ns);
-		bool tap = ns < 250 * NSEC_PER_MSEC && fMoved < (12 << 8) && !fScrolled;
-		if (fDrag3) {
-			buttons(0);
-			fDrag3 = false;
-			fLastTapEnd = 0;
-		} else if (fDragging) {
-			buttons(0);
-			fDragging = false;
-			fLastTapEnd = 0;
-		} else if (tap && fMaxCount == 1) {
-			buttons(1);
-			buttons(0);
-			tick();
-			fLastTapEnd = now;
-		} else if (tap && fMaxCount == 2) {
-			buttons(2);
-			buttons(0);
-			tick();
-			fLastTapEnd = 0;
+	IOLockLock(fGestureLock);
+	const bool was = fGesture.coasting;
+	pad_frame(&fGesture, sweet_pad_now(), count, x, y);
+	const bool now = fGesture.coasting;
+	IOLockUnlock(fGestureLock);
+	if (now && !was) {
+		if (gPadGestures & 4) {
+			fCoastTimer->setTimeoutMS(8);
 		} else {
-			fLastTapEnd = 0;
+			padStop();
 		}
-		fRemX = fRemY = 0;
 	}
-	fCount = count;
+}
+
+/* nothing held, nothing half done: the screen or the mode changes */
+void
+SweetHIDPointer::padStop(void)
+{
+	IOLockLock(fGestureLock);
+	pad_reset(&fGesture, sweet_pad_now());
+	IOLockUnlock(fGestureLock);
+	if (fButtons != 0) {
+		buttons(0);
+	}
 }
 
 void
@@ -1205,17 +1323,12 @@ SweetHIDPointer::setClamshell(bool active, uint32_t width, uint32_t height)
 		return;
 	}
 	/* Do not carry a held click or a partial gesture across display removal. */
-	if (fButtons != 0) {
-		buttons(0);
-	}
-	fCount = fMaxCount = 0;
-	fMoved = fRemX = fRemY = 0;
-	fScrolled = fDragging = fDrag3 = false;
-	fLastTapEnd = 0;
+	padStop();
 	/* 2026-12-10: the external display only changes the pointer's bounds; the mode (trackpad / touchscreen) is the
 	 * user's, switched with five fingers (toggleMode). */
 	fScreenW = active ? (int)width : fPanelW;
 	fScreenH = active ? (int)height : fPanelH;
+	padUnits();
 	IOLog("SWEET HID: touch bounds %dx%d (%s), mode %s\n", fScreenW, fScreenH, active ? "external display" : "panel",
 	    fPad ? "trackpad" : "touchscreen");
 }
@@ -1224,13 +1337,7 @@ void
 SweetHIDPointer::toggleMode(void)
 {
 	/* end whatever the current mode was doing: no held button or half gesture carries over */
-	if (fButtons != 0) {
-		buttons(0);
-	}
-	fCount = fMaxCount = 0;
-	fMoved = fRemX = fRemY = 0;
-	fScrolled = fDragging = fDrag3 = false;
-	fLastTapEnd = 0;
+	padStop();
 	fPad = !fPad;
 	fModeLatch = true;
 	tick();
@@ -1385,12 +1492,12 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 		fY[finger] = ny;
 	}
 #if XNU_TARGET_OS_OSX
-	/* trackpad: the fingers down after this event (fDown is updated below), the first two positions */
+	/* trackpad: the fingers down after this event (fDown is updated below) and the first five positions */
 	int padCount = 0;
-	IOFixed padX[3] = {0, 0, 0}, padY[3] = {0, 0, 0};
+	IOFixed padX[PAD_FINGERS] = {}, padY[PAD_FINGERS] = {};
 	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
 		if ((i == finger) ? down : fDown[i]) {
-			if (padCount < 3) {
+			if (padCount < PAD_FINGERS) {
 				padX[padCount] = fX[i];
 				padY[padCount] = fY[i];
 			}

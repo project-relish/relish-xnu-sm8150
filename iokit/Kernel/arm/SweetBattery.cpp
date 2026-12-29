@@ -52,6 +52,7 @@ extern "C" void sweet_typec_note(const char *fmt, ...) __printflike(1, 2);
 /* bsd/dev/sweet_pd.c: USB Power Delivery (2026-12-09) */
 extern "C" int sweet_pd_start(void);
 extern "C" int sweet_pd_owns_port(void);
+extern "C" unsigned sweet_pd_contract_ma(void);
 #endif
 /* USB-C messages: the kernel log and sysctl kern.sweet_typec */
 #define TC_LOG(...) do { IOLog(__VA_ARGS__); sweet_typec_note(__VA_ARGS__); } while (0)
@@ -93,6 +94,7 @@ private:
 	unsigned fTemperature;          /* centidegrees C */
 	int fLastUsbIn;                 /* 2026-11-26: USBIN present at the last 1 s check (-1 not read yet) */
 	unsigned fTicks;                /* 1 s checks since the last full poll */
+	unsigned fContract;             /* 2026-12-28 macOS: the PD contract's mA last acted on */
 	unsigned fGaugeFcc, fGaugeDesign, fCycles;  /* 2026-11-26: BQ27541 learned capacity, its design, cycles */
 	bool fGaugeOK;
 	bool fGaugeSocOK;               /* macOS 2026-12-09: the BQ27541's own state of charge is the percentage */
@@ -168,6 +170,7 @@ SweetBattery::init(OSDictionary *dictionary)
 	fPolls = 0;
 	fTemperature = 2500;
 	fLastUsbIn = -1;
+	fContract = 0;
 	fTicks = 0;
 	fGaugeFcc = fGaugeDesign = fCycles = 0;
 	fGaugeOK = false;
@@ -795,6 +798,16 @@ SweetBattery::configureCharging(void)
 	} else {
 		ma = 1000;
 	}
+#if XNU_TARGET_OS_OSX
+	/*
+	 * 2026-12-28: a USB-PD contract decides, not Rp: after the dock's power role swap Rp can stay at "default" (nothing was set then), and with PD 3.0 it
+	 * says who may speak. At most 3 A (sweet_pd.c asks for no more); the battery's own limit (FCC) stays at 2 A, the rest runs the phone. The charger's
+	 * AICL still backs off when the cable's voltage sags.
+	 */
+	if (unsigned contract = sweet_pd_contract_ma()) {
+		ma = contract > 3000 ? 3000 : contract;
+	}
+#endif
 	bool changed = false;
 	if (ma && (icl != ma / 50u || !(options & 1u) || (override & 1u) || !(load & 0x10u))) {
 		changed = !sweet_spmi_write(2, 0x1370, (uint8_t)(ma / 50u)) &&
@@ -885,8 +898,17 @@ SweetBattery::timerFired(OSObject *owner, IOTimerEventSource *sender)
 		    ((usb & 0x10u) != 0 && !self->fOtgOn);
 		if (in != self->fLastUsbIn) {
 			self->fLastUsbIn = in;
+#if XNU_TARGET_OS_OSX
+			self->fContract = 0;            /* the next contract is a new one, whatever its current */
+#endif
 			self->fTicks = 27;              /* the follow-up full poll in 3 s */
 			self->poll();
+#if XNU_TARGET_OS_OSX
+		} else if (in == 1 && sweet_pd_contract_ma() != self->fContract) {
+			self->fContract = sweet_pd_contract_ma();       /* a new contract: its current within a second */
+			self->fTicks = 27;
+			self->poll();
+#endif
 		} else if (++self->fTicks >= 30) {
 			self->fTicks = 0;
 			self->poll();

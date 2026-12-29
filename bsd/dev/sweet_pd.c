@@ -28,6 +28,22 @@
  *   Hard reset received: start over (3 in a row: PD off until detach). Detach: PHY off, the port back to dual role.
  * SweetBattery's 1 s Type-C check (SweetBattery.cpp checkTypec) leaves VBUS alone while sweet_pd_owns_port().
  *
+ * 2026-12-28, charging from the dock (it had stayed at 5 V 500 mA; One UI gets 3 A from the same dock, half a second after the swap):
+ * we now do the two things One UI's driver does and this one did not. (1) PD 3.0: we begin with revision 3.0 and go down to the
+ * partner's (USB PD 3.0 6.2.1.1.5). The dock's Rp steps in the One UI log, default, 1.5 A, 3.0 A, are PD 3.0's SinkTxNG / SinkTxOK, so that
+ * contract was a 3.0 one; ours were 2.0. As the sink we begin a message sequence only at Rp 3.0 A (SinkTxOK), as the source we show 3.0 A
+ * so that the dock may ask for its PR_Swap. (2) An offer under 900 mA is accepted with Capability Mismatch and 900 mA as the
+ * maximum: the dock then knows that we want more. Then its capabilities are asked for again after 3 s, and every 10 s, 6 times.
+ * SweetBattery takes the contract's current as the charger's input limit (sweet_pd_contract_ma): it went by Rp alone before, which says
+ * nothing about a PD contract. 5 V only, at most 3 A, as One UI.
+ * A brick plugged into the dock later was not noticed at all: the power role swap depended on the way round the plug was. While VBUS is off the Type-C
+ * machine is detached and the PD PHY's CC line goes back to CC1; One UI's driver pins it to the plug's side for the swap (TYPE_C_CCOUT_CONTROL 0x1548,
+ * smblib_set_prop_pr_swap_in_progress). Ours did not: v47 (CC1) swapped, v48 and v49 (CC2) could not send PS_RDY, the dock reset the link, and PD stayed
+ * off until the dock was unplugged. Now the line is pinned until the port is attached again as a sink, and a failed swap or three hard resets end in a
+ * Type-C error recovery (attach anew) instead. And if the dock does not ask for the swap itself: as the source we ask it now and then for its
+ * own capabilities; when it says it has power from outside (unconstrained power), we ask for the swap.
+ * Two hard resets while speaking 3.0 within a minute: 2.0 until they stop. sysctl kern.sweet_pd_rev 2 or 3 (from the next plug-in on).
+ *
  * Boot-arg sweetpd: 1 (default) on, 0 off, 2 listen only (never transmit). sysctl kern.sweet_pd (read): live PD PHY
  * and Type-C registers, the state, and the log (every message in and out decoded, every state change and register
  * write, milliseconds since attach); the same lines go to the kernel log as "SWEET PD:".
@@ -53,6 +69,7 @@ extern unsigned sweet_quiet_ms(unsigned ms, unsigned off_ms);  /* sweet_sleep.c 
 
 int sweet_pd_start(void);
 int sweet_pd_owns_port(void);
+unsigned sweet_pd_contract_ma(void);
 
 #define SID             2u
 #define PDPHY           0x1700u
@@ -82,11 +99,14 @@ int sweet_pd_owns_port(void);
 #define IRQ_TX_DISCARD  (1u << 5)
 #define IRQ_RX_DISCARD  (1u << 6)
 
+#define TC_SNK_STATUS   0x1506u         /* the partner's Rp: bit 3 default, 2 1.5 A, 1 3.0 A */
 #define TC_SRC_STATUS   0x1508u
 #define TC_SM_STATUS    0x1509u
 #define TC_MISC_STATUS  0x150bu
 #define TC_MODE_CFG     0x1544u
+#define TC_CCOUT        0x1548u         /* bit 2 buffer on, bit 1 side (1: CC2), bit 0 by software */
 #define TC_EXIT_STATE   0x1550u
+#define TC_CURRSRC_CFG  0x1552u         /* bits 1:0, our Rp: 0 default, 1 1.5 A, 2 3.0 A */
 #define TC_DEBOUNCE     0x1562u
 #define DCDC_CMD_OTG    0x1140u
 #define MODE_TRY_SNK    0x10u
@@ -95,6 +115,7 @@ int sweet_pd_owns_port(void);
 /* message types */
 enum { C_GOODCRC = 1, C_GOTOMIN, C_ACCEPT, C_REJECT, C_PING, C_PS_RDY, C_GET_SRC_CAP, C_GET_SNK_CAP, C_DR_SWAP,
        C_PR_SWAP, C_VCONN_SWAP, C_WAIT, C_SOFT_RESET, C_NOT_SUPPORTED = 16 };
+enum { REV_20 = 1, REV_30 = 2 };        /* the header's revision field */
 enum { D_SRC_CAP = 1, D_REQUEST, D_BIST, D_SNK_CAP, D_VDM = 15 };
 
 enum pd_state {
@@ -114,7 +135,25 @@ static struct {
 	unsigned txid;
 	int rx_last_id, rx_last_type;
 	unsigned caps_sent, hard_resets, tx_fail_streak;
-	unsigned contract_ma;           /* sink: the current of our accepted request */
+	unsigned contract_ma;           /* sink: the current of our last request */
+	volatile unsigned active_ma;    /* sink: what the contract in force lets us draw (0: none); SweetBattery reads it */
+	unsigned rev;                   /* REV_20 / REV_30: ours, or the partner's when that is lower */
+	unsigned rev3_resets;           /* hard resets and error recoveries while speaking 3.0 ... */
+	uint64_t rev3_reset_at;         /* ... and when the last one was */
+	uint64_t ready_at;              /* sink: this contract's PS_RDY */
+	uint64_t tx_ng_since;           /* 3.0 sink: waiting for SinkTxOK since (0: not) */
+	bool rp_changed;                /* we show Rp 3.0 A: put back at detach */
+	uint8_t rp_boot;
+	bool cc_pinned;                 /* the swap's flags are set; dropped once attached as a sink, or at ... */
+	uint64_t cc_pinned_until;
+	uint32_t dock_pdo;              /* source: the dock's own first capability, 0 not known */
+	bool dock_power_asked, dock_power_mute;         /* Get_Source_Cap is out; the dock does not answer it */
+	bool swap_asked;                /* our PR_Swap is out (answer until deadline2) */
+	unsigned swap_tries;
+	unsigned swap_fails;            /* two within 2 minutes: no swaps until then, rather lose the charge than the display again and again */
+	uint64_t swap_failed_at;
+	bool hush;                      /* do not log this message */
+	bool dp_refresh;                /* a power role swap: ask for the DP status again at the next contract */
 	unsigned get_caps_asked;        /* sink: Get_Source_Cap sent while the contract is under 1.5 A */
 	bool snk_hard_reset_sent;       /* sink: one hard reset when no capabilities come ... */
 	bool snk_phy_cycled;            /* sink: PHY restarted once first (per attach) */
@@ -350,7 +389,7 @@ log_pdos(const char *who, const uint32_t *p, unsigned n)
 static int
 send(unsigned type, const uint32_t *obj, unsigned n)
 {
-	uint16_t hdr = (uint16_t)((type & 0x1f) | (pd.dr ? 0x20u : 0) | (1u << 6) | (pd.pr ? 0x100u : 0) |
+	uint16_t hdr = (uint16_t)((type & 0x1f) | (pd.dr ? 0x20u : 0) | (pd.rev << 6) | (pd.pr ? 0x100u : 0) |
 	    ((pd.txid & 7u) << 9) | ((n & 7u) << 12));
 	if (pd.mode == 2) {
 		log_msg("tx (listen only, NOT sent)", hdr, obj, n, NULL);
@@ -408,7 +447,9 @@ send(unsigned type, const uint32_t *obj, unsigned n)
 		}
 		return r;                                /* v51: the rest of a streak is not logged one by one */
 	}
-	log_msg("tx", hdr, obj, n, res);
+	if (!pd.hush) {
+		log_msg("tx", hdr, obj, n, res);
+	}
 	return r;
 }
 
@@ -437,6 +478,7 @@ send_hard_reset(void)
 struct msg {
 	uint16_t hdr;
 	unsigned type, n, id;
+	bool ext;                       /* PD 3.0 extended message */
 	uint32_t obj[7];
 };
 
@@ -488,6 +530,12 @@ receive(struct msg *m)
 	m->type = m->hdr & 0x1f;
 	m->n = (m->hdr >> 12) & 7;
 	m->id = (m->hdr >> 9) & 7;
+	m->ext = (m->hdr & 0x8000u) != 0;
+	unsigned their = (m->hdr >> 6) & 3;
+	if (their < pd.rev) {
+		pd.rev = their >= REV_20 ? their : REV_20;
+		pd_log("the partner speaks PD %u.0: so do we", pd.rev + 1);
+	}
 	if (2 + 4 * m->n > len) {
 		pd_log("rx: header %04x says %u objects, only %u bytes", m->hdr, m->n, len);
 		return 0;
@@ -503,9 +551,11 @@ receive(struct msg *m)
 	}
 	pd.rx_last_id = (int)m->id;
 	pd.rx_last_type = (int)(m->type | (m->n ? 0x20 : 0));
-	rx_total++;
+	rx_total++;                              /* (no extended message is ever type 13, count 0) */
 	pd.last_activity = now_ms();
-	log_msg("rx", m->hdr, m->obj, m->n, NULL);
+	if (!(pd.pr && m->n == 1 && !m->ext && m->type == D_SRC_CAP && m->obj[0] == pd.dock_pdo)) {   /* the same answer every 10 s */
+		log_msg("rx", m->hdr, m->obj, m->n, NULL);
+	}
 	return 1;
 }
 
@@ -557,13 +607,21 @@ vbus(bool on)
 static void
 swap_flags(bool on)
 {
-	uint8_t v = 0;
+	uint8_t v = 0, misc = 0;
+	if (on && !sweet_spmi_read(SID, TC_MISC_STATUS, &misc) && !sweet_spmi_read(SID, TC_CCOUT, &v)) {
+		(void)wr_logged(TC_CCOUT, (uint8_t)((v & ~7u) | 5u | (misc & 2u)), (misc & 2u) ? "CC pinned to CC2" : "CC pinned to CC1");
+	}
 	if (!sweet_spmi_read(SID, TC_EXIT_STATE, &v)) {
 		(void)wr_logged(TC_EXIT_STATE, (uint8_t)(on ? (v | 8u) : (v & ~8u)), on ? "bypass vSafe0V on" : "bypass vSafe0V off");
 	}
 	if (!sweet_spmi_read(SID, TC_DEBOUNCE, &v)) {
 		(void)wr_logged(TC_DEBOUNCE, (uint8_t)(on ? (v | 4u) : (v & ~4u)), on ? "2 ms CC debounce on" : "2 ms CC debounce off");
 	}
+	if (!on && !sweet_spmi_read(SID, TC_CCOUT, &v)) {
+		(void)wr_logged(TC_CCOUT, (uint8_t)(v & ~1u), "CC by the plug again");
+	}
+	pd.cc_pinned = on;
+	pd.cc_pinned_until = 0;
 }
 
 static void
@@ -571,7 +629,9 @@ restore_port(const char *why)
 {
 	if (pd.swapped) {
 		pd_log("restoring the port (%s)", why);
-		swap_flags(false);
+		if (pd.cc_pinned) {
+			swap_flags(false);
+		}
 		uint8_t mode = 0;
 		if (!sweet_spmi_read(SID, TC_MODE_CFG, &mode)) {
 			(void)wr_logged(TC_MODE_CFG, (uint8_t)((mode & ~0x1fu) | (pd.mode_cfg_boot & 0x1fu)), "Type-C mode back to dual role");
@@ -587,6 +647,82 @@ reset_protocol(void)
 	pd.txid = 0;
 	pd.rx_last_id = -1;
 	pd.rx_last_type = -1;
+}
+
+/* ---- the revision, and who may speak (PD 3.0) ---- */
+
+static uint32_t pd_rev_wanted = 3;
+SYSCTL_UINT(_kern, OID_AUTO, sweet_pd_rev, CTLFLAG_RW | CTLFLAG_LOCKED, &pd_rev_wanted, 0,
+    "USB-PD: the revision we begin with, 3 or 2 (from the next plug-in on)");
+
+static void
+begin_revision(void)
+{
+	const bool bad = pd.rev3_resets >= 2 && now_ms() - pd.rev3_reset_at < 60000;
+	pd.rev = pd_rev_wanted == 2 || bad ? REV_20 : REV_30;
+	pd.tx_ng_since = 0;
+	pd_log("beginning with PD %u.0%s", pd.rev + 1, bad ? " (3.0 ended in hard resets)" : "");
+}
+
+/* before what drops the link: remember it when 3.0 was spoken */
+static void
+count_reset(void)
+{
+	if (pd.rev != REV_30) {
+		return;
+	}
+	if (now_ms() - pd.rev3_reset_at > 60000) {
+		pd.rev3_resets = 0;
+	}
+	pd.rev3_resets++;
+	pd.rev3_reset_at = now_ms();
+}
+
+/*
+ * May we begin a message sequence? 2.0: always. 3.0 as the sink: at Rp 3.0 A (SinkTxOK). After 2 s of SinkTxNG we speak anyway: a source that never
+ * changes its Rp is not using it.
+ */
+static bool
+may_speak(void)
+{
+	uint8_t rp = 0;
+	if (pd.rev < REV_30 || pd.pr) {
+		return true;
+	}
+	if (!sweet_spmi_read(SID, TC_SNK_STATUS, &rp) && (rp & 2u)) {
+		pd.tx_ng_since = 0;
+		return true;
+	}
+	if (pd.tx_ng_since == 0) {
+		pd.tx_ng_since = now_ms();
+		pd_log("waiting for the dock to let us speak (Rp %#x, not 3.0 A)", rp);
+	} else if (now_ms() - pd.tx_ng_since > 2000) {
+		pd_log("Rp still %#x after 2 s: speaking anyway", rp);
+		return true;
+	}
+	return false;
+}
+
+/* 3.0 as the source: Rp 3.0 A tells the dock that it may speak (its PR_Swap). The current it may draw is the contract's, not Rp's */
+static void
+show_sink_tx_ok(void)
+{
+	uint8_t v = 0;
+	if (pd.rev < REV_30 || pd.rp_changed || sweet_spmi_read(SID, TC_CURRSRC_CFG, &v)) {
+		return;
+	}
+	pd.rp_boot = v;
+	pd.rp_changed = true;
+	(void)wr_logged(TC_CURRSRC_CFG, (uint8_t)((v & ~3u) | 2u), "our Rp 3.0 A (SinkTxOK)");
+}
+
+static void
+restore_rp(void)
+{
+	if (pd.rp_changed) {
+		pd.rp_changed = false;
+		(void)wr_logged(TC_CURRSRC_CFG, pd.rp_boot, "our Rp as before");
+	}
 }
 
 /* ---- policy ---- */
@@ -612,9 +748,14 @@ src_accept_request(const struct msg *m)
 	IOSleep(25);                                     /* tSrcTransition: 5 V stays 5 V */
 	if (send(C_PS_RDY, NULL, 0) == 0) {
 		set_state(PD_SRC_READY, "contract: we supply 5 V");
+		pd.deadline = now_ms() + 5000;           /* then: has the dock power of its own? */
+		pd.dock_power_asked = pd.swap_asked = false;
+		pd.deadline2 = 0;
+		pd.swap_tries = 0;
 		pd.hard_resets = 0;
 		pd.recoveries = 0;
 		pd.caps_unanswered = 0;
+		show_sink_tx_ok();
 		dp_kick("contract as source");
 	} else {
 		set_state(PD_SRC_SEND_CAPS, "PS_RDY not delivered");
@@ -623,12 +764,29 @@ src_accept_request(const struct msg *m)
 }
 
 static void
-pr_swap_to_sink(void)
+swap_failed(void)
 {
+	pd.swap_fails = pd.swap_failed_at && now_ms() - pd.swap_failed_at < 120000 ? pd.swap_fails + 1 : 1;
+	pd.swap_failed_at = now_ms();
+}
+
+static bool
+may_swap(void)
+{
+	return pd.swap_fails < 2 || now_ms() - pd.swap_failed_at > 120000;
+}
+
+/* OURS: we asked and the dock accepted; else it asked and we accept here */
+static void
+pr_swap_to_sink(bool ours)
+{
+	pd.swap_asked = false;
+	pd.deadline2 = 0;
 	pd_log("PR_Swap: we become the sink (data role stays %s)", pd.dr ? "DFP / USB host" : "UFP");
 	pd.owns = true;
 	pd.swapped = true;
-	if (send(C_ACCEPT, NULL, 0) != 0) {
+	pd.active_ma = 0;
+	if (!ours && send(C_ACCEPT, NULL, 0) != 0) {
 		pd_log("PR_Swap: Accept not delivered, staying source");
 		pd.owns = false;
 		pd.swapped = false;
@@ -642,6 +800,8 @@ pr_swap_to_sink(void)
 		(void)wr_logged(TC_MODE_CFG, (uint8_t)((mode & ~0x1fu) | MODE_SNK_ONLY), "Type-C mode sink only (Rd)");
 	}
 	pd.pr = 0;
+	pd.dp_refresh = true;
+	pd.get_caps_asked = 0;
 	(void)phy_roles();
 	IOSleep(450);                                    /* VBUS discharge, < tSrcSwapStdby 650 ms */
 	struct tc t;
@@ -680,9 +840,14 @@ snk_request(const struct msg *m)
 	if (cur > 300) {
 		cur = 300;
 	}
-	uint32_t rdo = (1u << 28) | (1u << 25) | (1u << 24) | (cur << 10) | cur;
-	pd_log("  requesting PDO 1 at %u mA", cur * 10);
+	/* under 900 mA: take it, and say that it is not enough (Capability Mismatch, bit 26; the maximum is then what we want) */
+	const bool little = cur < 90;
+	uint32_t rdo = (1u << 28) | (little ? 1u << 26 : 0) | (1u << 25) | (1u << 24) | (cur << 10) | (little ? 90u : cur);
+	pd_log("  requesting PDO 1 at %u mA%s", cur * 10, little ? ", mismatch: we want 900 mA or more" : "");
 	pd.contract_ma = cur * 10;
+	if (pd.active_ma > pd.contract_ma) {
+		pd.active_ma = pd.contract_ma;           /* less than before: at once. More only with PS_RDY */
+	}
 	int r = send(D_REQUEST, &rdo, 1);
 	if (r == 0 || r == 3) {
 		set_state(PD_SNK_WAIT_ACCEPT, "request sent");
@@ -703,6 +868,7 @@ static const char *const dp_names[] = { "none", "discover-identity", "discover-s
 	"dp-status", "dp-configure", "configured", "failed", "no DP mode" };
 #define SVID_PD 0xff00u
 #define SVID_DP 0xff01u
+#define VDM_VERSION (pd.rev >= REV_30 ? 1u << 13 : 0u)  /* structured VDM 2.0 with PD 3.0, 1.0 with 2.0 */
 
 static void
 dp_set(int step, const char *why)
@@ -756,25 +922,25 @@ dp_send(void)
 	unsigned n = 1;
 	switch (pd.dp_step) {
 	case DP_IDENTITY:
-		v[0] = (SVID_PD << 16) | 0x8000u | 1u;
+		v[0] = (SVID_PD << 16) | 0x8000u | VDM_VERSION | 1u;
 		break;
 	case DP_SVIDS:
-		v[0] = (SVID_PD << 16) | 0x8000u | 2u;
+		v[0] = (SVID_PD << 16) | 0x8000u | VDM_VERSION | 2u;
 		break;
 	case DP_MODES:
-		v[0] = (SVID_DP << 16) | 0x8000u | 3u;
+		v[0] = (SVID_DP << 16) | 0x8000u | VDM_VERSION | 3u;
 		break;
 	case DP_ENTER:
-		v[0] = (SVID_DP << 16) | 0x8000u | (pd.dp_pos << 8) | 4u;
+		v[0] = (SVID_DP << 16) | 0x8000u | VDM_VERSION | (pd.dp_pos << 8) | 4u;
 		break;
 	case DP_STATUS:
-		v[0] = (SVID_DP << 16) | 0x8000u | (pd.dp_pos << 8) | 16u;
+		v[0] = (SVID_DP << 16) | 0x8000u | VDM_VERSION | (pd.dp_pos << 8) | 16u;
 		v[1] = 1u;                              /* we: DFP_D connected */
 		n = 2;
 		break;
 	case DP_CONFIGURE:
 		/* UFP_U as UFP_D (2), DP v1.3 signalling (1 << 2), the pin assignment */
-		v[0] = (SVID_DP << 16) | 0x8000u | (pd.dp_pos << 8) | 17u;
+		v[0] = (SVID_DP << 16) | 0x8000u | VDM_VERSION | (pd.dp_pos << 8) | 17u;
 		v[1] = ((1u << pd.dp_pin) << 8) | (1u << 2) | 2u;
 		n = 2;
 		break;
@@ -801,6 +967,9 @@ dp_poll(void)
 	}
 	if (pd.dp_waiting && pd.dp_tries >= 3) {
 		dp_set(DP_FAILED, "no answer to 3 requests");
+		return;
+	}
+	if (!may_speak()) {
 		return;
 	}
 	if (pd.dp_waiting) {
@@ -845,7 +1014,7 @@ dp_rx(const struct msg *m)
 			}
 		} else if ((cmd >= 1 && cmd <= 5) || cmd == 16 || cmd == 17) {
 			/* v50: not a mode we offer: NAK (v49 stayed silent and the dock asked again) */
-			uint32_t nak = (svid << 16) | 0x8000u | (pos << 8) | (2u << 6) | cmd;
+			uint32_t nak = (svid << 16) | 0x8000u | VDM_VERSION | (pos << 8) | (2u << 6) | cmd;
 			pd_log("  (a VDM request from the dock: NAK)");
 			(void)send(D_VDM, &nak, 1);
 		} else {
@@ -943,8 +1112,19 @@ dp_rx(const struct msg *m)
 }
 
 static void
+not_supported(void)
+{
+	(void)send(pd.rev >= REV_30 ? C_NOT_SUPPORTED : C_REJECT, NULL, 0);
+}
+
+static void
 handle_common(const struct msg *m)
 {
+	if (m->ext) {
+		pd_log("  extended message %u: not supported", m->type);
+		not_supported();
+		return;
+	}
 	if (m->n == 0) {
 		switch (m->type) {
 		case C_GET_SNK_CAP: {
@@ -962,12 +1142,27 @@ handle_common(const struct msg *m)
 			return;
 		}
 		case C_DR_SWAP:
+			/*
+			 * The dock with its charger plugged in first is the USB host, and asks within half a second whether we want to be that: yes. (It
+			 * used to be refused, and our own question 0.1 s later accepted.)
+			 */
+			if (!pd.pr && !pd.dr && pd.state == PD_SNK_READY && send(C_ACCEPT, NULL, 0) == 0) {
+				pd.dr = 1;
+				pd.dr_swap_asked = true;
+				pd.deadline2 = 0;
+				(void)phy_roles();
+				pd_log("DR_Swap from the dock accepted: we are the DFP / USB host now");
+				dp_kick("after DR_Swap");
+			} else if (pd.dr || pd.pr || pd.state != PD_SNK_READY) {
+				(void)send(C_REJECT, NULL, 0);
+			}
+			return;
 		case C_VCONN_SWAP:
-			(void)send(C_REJECT, NULL, 0);
+			not_supported();
 			return;
 		case C_PR_SWAP:
-			if (pd.pr && pd.state == PD_SRC_READY) {
-				pr_swap_to_sink();
+			if (pd.pr && pd.state == PD_SRC_READY && may_swap()) {
+				pr_swap_to_sink(false);
 			} else {
 				(void)send(C_REJECT, NULL, 0);
 			}
@@ -990,10 +1185,11 @@ handle_common(const struct msg *m)
 		case C_REJECT:
 		case C_WAIT:
 		case C_PS_RDY:
+		case C_NOT_SUPPORTED:
 			pd_log("  (%s ignored in %s)", type_name(false, m->type), state_names[pd.state]);
 			return;
 		default:
-			(void)send(C_REJECT, NULL, 0);
+			not_supported();
 			return;
 		}
 	}
@@ -1002,7 +1198,14 @@ handle_common(const struct msg *m)
 		if (!pd.pr) {
 			snk_request(m);
 		} else {
-			pd_log("  Source_Capabilities while we are the source: ignored");
+			const bool powered = (m->obj[0] & (1u << 27)) != 0;
+			pd.dock_power_asked = false;
+			if (m->obj[0] != pd.dock_pdo) {
+				log_pdos("the dock as a source would give:", m->obj, m->n);
+				pd_log("the dock %s", powered ? "has power from outside" : "has no power of its own");
+				pd.dock_pdo = m->obj[0];
+				pd.swap_tries = 0;
+			}
 		}
 		return;
 	case D_REQUEST:
@@ -1017,7 +1220,12 @@ handle_common(const struct msg *m)
 		dp_rx(m);
 		return;
 	default:
-		pd_log("  data message %u ignored", m->type);
+		if (pd.rev >= REV_30 && m->type != D_BIST) {
+			pd_log("  data message %u: not supported", m->type);
+			not_supported();
+		} else {
+			pd_log("  data message %u ignored", m->type);
+		}
 		return;
 	}
 }
@@ -1028,6 +1236,12 @@ attach(const struct tc *t)
 	pd.t_attach = now_ms();
 	reset_protocol();
 	pd.caps_sent = pd.hard_resets = pd.tx_fail_streak = 0;
+	pd.active_ma = 0;
+	pd.dp_refresh = true;
+	pd.dock_pdo = 0;
+	pd.dock_power_asked = pd.dock_power_mute = pd.swap_asked = false;
+	pd.swap_tries = 0;
+	begin_revision();
 	pd.partner_npdo = 0;
 	pd.get_caps_asked = 0;
 	if (now_ms() - pd.snk_hard_reset_at > 60000) {
@@ -1064,7 +1278,9 @@ detach(const char *why)
 	pd.recoveries = 0;                       /* a real unplug: fresh tries (error recovery restores its count) */
 	pd.caps_unanswered = 0;
 	pd.caps_fail_run = 0;
+	pd.active_ma = 0;
 	phy_off();
+	restore_rp();
 	restore_port(why);
 	set_state(PD_IDLE, why);
 	pd.t_attach = 0;
@@ -1086,6 +1302,7 @@ static void
 typec_error_recovery(const char *why)
 {
 	pd.recoveries++;
+	count_reset();
 	pd_log("Type-C error recovery %u (%s)", pd.recoveries, why);
 	phy_diag(why);
 	if (pd.recoveries > 2) {
@@ -1120,12 +1337,14 @@ src_hard_reset(const char *why)
 	phy_diag(why);
 	dp_reset("hard reset");
 	if (pd.hard_resets > 3) {
-		set_state(PD_OFF, "3 hard resets: PD off until detach");
-		phy_off();
+		typec_error_recovery("3 hard resets of ours");
 		return;
 	}
 	(void)send_hard_reset();
 	reset_protocol();
+	restore_rp();
+	count_reset();
+	begin_revision();
 	bool owned = pd.owns;
 	pd.owns = true;
 	IOSleep(30);                                     /* tPSHardReset */
@@ -1145,14 +1364,23 @@ hard_reset_received(void)
 {
 	pd.pending &= ~IRQ_SIG_RX;
 	pd.hard_resets++;
+	if (pd.state == PD_SWAP_WAIT_SRC_ON) {
+		swap_failed();
+	}
 	pd_log("hard reset RECEIVED (%u in a row) in %s", pd.hard_resets, state_names[pd.state]);
 	dp_reset("hard reset");
 	reset_protocol();
+	restore_rp();                            /* no contract: Rp says again what we can give */
+	pd.active_ma = 0;
+	count_reset();
+	begin_revision();
 	if (pd.hard_resets >= 3) {
-		set_state(PD_OFF, "3 hard resets: PD off until detach");
-		phy_off();
 		restore_port("hard resets");
+		typec_error_recovery("3 hard resets from the dock");
 		return;
+	}
+	if (pd.cc_pinned) {
+		swap_flags(false);                       /* in the middle of a swap: it is over */
 	}
 	if (pd.pr) {
 		/* source: VBUS to vSafe0V and back (tSrcRecover), then capabilities again; SweetBattery keeps off meanwhile */
@@ -1234,9 +1462,16 @@ step(void)
 		}
 		return;
 	}
+	if (pd.cc_pinned && !pd.cc_pinned_until && pd.state != PD_SWAP_WAIT_SRC_ON) {
+		pd.cc_pinned_until = now_ms() + 1000;    /* the wait ended without the dock's PS_RDY (its capabilities, a Soft_Reset) */
+	}
+	if (pd.cc_pinned && pd.cc_pinned_until && ((t.attached && !t.source) || now_ms() > pd.cc_pinned_until)) {
+		pd_log("after the swap: Type-C state %#x misc %#x", t.sm, t.misc);
+		swap_flags(false);
+	}
 	/* detach: not attached for 60 ms; ignored during a swap (the Type-C machine re-attaches on the other side) */
 	static uint64_t gone;
-	if (t.attached || pd.state == PD_SWAP_WAIT_SRC_ON) {
+	if (t.attached || pd.state == PD_SWAP_WAIT_SRC_ON || pd.cc_pinned) {
 		if (gone) {
 			/* v47: a few ms "detached" a couple of times a second (PMIC Type-C state machine): counted, summarised */
 			pd.blips++;
@@ -1248,7 +1483,7 @@ step(void)
 			pd.blips_since = now_ms();
 		}
 	}
-	if (!t.attached && pd.state != PD_SWAP_WAIT_SRC_ON) {
+	if (!t.attached && pd.state != PD_SWAP_WAIT_SRC_ON && !pd.cc_pinned) {
 		if (!gone) {
 			gone = now_ms();
 		}
@@ -1327,10 +1562,46 @@ step(void)
 		}
 		break;
 	case PD_SRC_READY:
-		if (got) {
+		if (got && pd.swap_asked && m.n == 0 && !m.ext && (m.type == C_ACCEPT || m.type == C_REJECT || m.type == C_WAIT ||
+		    m.type == C_NOT_SUPPORTED)) {
+			if (m.type == C_ACCEPT) {
+				pr_swap_to_sink(true);
+			} else {
+				pd_log("the dock %s our PR_Swap", m.type == C_WAIT ? "puts off" : "refuses");
+				pd.swap_asked = false;
+				pd.deadline2 = 0;
+			}
+		} else if (got && pd.dock_power_asked && m.n == 0 && !m.ext && (m.type == C_REJECT || m.type == C_NOT_SUPPORTED)) {
+			pd_log("the dock does not say whether it has power: not asking again");
+			pd.dock_power_asked = false;
+			pd.dock_power_mute = true;
+			pd.deadline = 0;
+		} else if (got) {
 			handle_common(&m);
-		} else {
+		} else if (pd.swap_asked && now > pd.deadline2) {
+			pd_log("no answer to our PR_Swap");
+			pd.swap_asked = false;
+			pd.deadline2 = 0;
+		} else if (pd.dp_step >= DP_IDENTITY && pd.dp_step <= DP_CONFIGURE) {
 			dp_poll();
+		} else if (!pd.swap_asked && !pd.dock_power_mute && now > pd.deadline) {
+			/*
+			 * A dock with a brick plugged in asks for the swap itself, usually after some seconds. This is for when it does not: 10 s
+			 * after it said it has power, three times.
+			 */
+			pd.deadline = now + 10000;
+			if ((pd.dock_pdo & (1u << 27)) && pd.swap_tries < 3 && may_swap()) {
+				pd.swap_tries++;
+				pd_log("the dock has power and did not ask: asking for a PR_Swap (%u/3)", pd.swap_tries);
+				if (send(C_PR_SWAP, NULL, 0) == 0) {
+					pd.swap_asked = true;
+					pd.deadline2 = now_ms() + 100;
+				}
+			} else {
+				pd.hush = pd.dock_pdo != 0;
+				pd.dock_power_asked = send(C_GET_SRC_CAP, NULL, 0) == 0;
+				pd.hush = false;
+			}
 		}
 		break;
 	case PD_SNK_READY:
@@ -1340,7 +1611,7 @@ step(void)
 		 * data); accepted: we are the DFP / USB host, and DP alt mode starts.
 		 */
 		if (got && pd.dr_swap_asked && pd.deadline2 && m.n == 0 && (m.type == C_ACCEPT || m.type == C_REJECT ||
-		    m.type == C_WAIT)) {
+		    m.type == C_WAIT || m.type == C_NOT_SUPPORTED)) {
 			pd.deadline2 = 0;
 			if (m.type == C_ACCEPT) {
 				pd.dr = 1;
@@ -1348,12 +1619,12 @@ step(void)
 				pd_log("DR_Swap accepted: we are the DFP / USB host now (the dock's hub should appear)");
 				dp_kick("after DR_Swap");
 			} else {
-				pd_log("DR_Swap %s by the dock: we stay the UFP", m.type == C_REJECT ? "rejected" : "answered Wait");
+				pd_log("DR_Swap %s by the dock: we stay the UFP", m.type == C_WAIT ? "answered Wait" : "rejected");
 			}
 		} else if (got) {
 			handle_common(&m);
 		} else if (!pd.dr && !pd.dr_swap_asked && pd.partner_npdo && (pd.partner_pdo[0] & (1u << 25)) &&
-		    now_ms() > pd.deadline - 9500) {
+		    now_ms() > pd.ready_at + 500 && may_speak()) {
 			pd.dr_swap_asked = true;
 			pd_log("we are the UFP and the dock has dual-role data: asking for DR_Swap");
 			if (send(C_DR_SWAP, NULL, 0) == 0) {
@@ -1364,7 +1635,7 @@ step(void)
 			pd_log("DR_Swap: no answer in 100 ms");
 		} else if (pd.dp_step >= DP_IDENTITY && pd.dp_step <= DP_CONFIGURE) {
 			dp_poll();
-		} else if (pd.contract_ma < 1500 && pd.get_caps_asked < 6 && now > pd.deadline) {
+		} else if (pd.contract_ma < 1500 && pd.get_caps_asked < 6 && now > pd.deadline && may_speak()) {
 			/*
 			 * v47: after the swap the dock offered 5 V 500 mA (One UI ended at 3 A): its own charger was probably
 			 * still negotiating. Ask again every 10 s, 6 times, while the contract is under 1.5 A.
@@ -1374,6 +1645,8 @@ step(void)
 			    pd.get_caps_asked);
 			(void)send(C_GET_SRC_CAP, NULL, 0);
 			pd.deadline = now_ms() + 10000;
+		} else if (pd.deadline && now > pd.deadline && (pd.contract_ma >= 1500 || pd.get_caps_asked >= 6)) {
+			pd.deadline = 0;                         /* nothing left to ask: quiet passes (it was 1 ms from here on) */
 		}
 		break;
 	case PD_SWAP_WAIT_SRC_ON:
@@ -1381,9 +1654,7 @@ step(void)
 			pd_log("PR_Swap done: the dock supplies VBUS; we are the sink");
 			set_state(PD_SNK_WAIT_CAPS, "swap complete");
 			pd.deadline = now_ms() + 2500;
-			/* Linux clears its swap-in-progress flags once the sink starts up */
-			IOSleep(20);
-			swap_flags(false);
+			pd.cc_pinned_until = now_ms() + 1000;    /* step() drops the swap's flags when the port is a sink */
 		} else if (got) {
 			handle_common(&m);
 		} else if (now > pd.deadline) {
@@ -1393,7 +1664,8 @@ step(void)
 			    t2.misc, t2.src);
 			(void)send_hard_reset();
 			restore_port("swap failed");
-			set_state(PD_OFF, "swap failed");
+			swap_failed();
+			typec_error_recovery("the power role swap failed");
 		}
 		break;
 	case PD_SNK_WAIT_CAPS:
@@ -1429,8 +1701,14 @@ step(void)
 			set_state(PD_SNK_WAIT_PS_RDY, "accepted");
 			pd.deadline = now_ms() + 600;            /* tPSTransition 550 ms */
 		} else if (got && m.n == 0 && (m.type == C_REJECT || m.type == C_WAIT)) {
-			set_state(PD_SNK_WAIT_CAPS, "request rejected / wait");
-			pd.deadline = now_ms() + 2500;
+			if (pd.active_ma) {                      /* the contract in force stays */
+				pd.contract_ma = pd.active_ma;
+				set_state(PD_SNK_READY, "request rejected / wait: the old contract stays");
+				pd.deadline = now_ms() + 10000;
+			} else {
+				set_state(PD_SNK_WAIT_CAPS, "request rejected / wait");
+				pd.deadline = now_ms() + 2500;
+			}
 		} else if (got) {
 			handle_common(&m);
 		} else if (now > pd.deadline) {
@@ -1442,8 +1720,17 @@ step(void)
 		if (got && m.n == 0 && m.type == C_PS_RDY) {
 			pd.hard_resets = 0;
 			set_state(PD_SNK_READY, "contract: we take 5 V");
-			pd.deadline = now_ms() + 10000;
-			dp_kick("contract as sink");
+			pd.ready_at = now_ms();
+			pd.deadline = pd.ready_at + (pd.get_caps_asked ? 10000 : 3000);
+			if (pd.active_ma != pd.contract_ma) {
+				pd_log("we may draw %u mA (was %u)", pd.contract_ma, pd.active_ma);
+			}
+			pd.active_ma = pd.contract_ma;
+			/* a new current alone leaves DisplayPort as it is: relish-dockd takes a step out of "configured" for an unplug */
+			if (pd.dp_step != DP_DONE || pd.dp_refresh) {
+				dp_kick("contract as sink");
+			}
+			pd.dp_refresh = false;
 		} else if (got) {
 			handle_common(&m);
 		} else if (now > pd.deadline) {
@@ -1493,6 +1780,7 @@ sweet_pd_start(void)
 	}
 	pd.log_lock = IOLockAlloc();
 	pd.state = PD_IDLE;
+	pd.rev = REV_30;
 	(void)sweet_spmi_read(SID, TC_MODE_CFG, &pd.mode_cfg_boot);
 	if ((pd.mode_cfg_boot & 0x1fu) != MODE_TRY_SNK) {
 		pd_log("Type-C mode cfg %#x at start (expected try.SNK %#x)", pd.mode_cfg_boot, MODE_TRY_SNK);
@@ -1513,14 +1801,21 @@ sweet_pd_owns_port(void)
 	return pd.owns ? 1 : 0;
 }
 
+/* what the contract lets us draw from the charger or dock at 5 V; 0 without one (then Rp and the charger type decide) */
+unsigned
+sweet_pd_contract_ma(void)
+{
+	return pd.active_ma;
+}
+
 static int
 sysctl_sweet_pd SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	static const uint16_t regs[] = { 0x1704, 0x1705, 0x1710, 0x1711, 0x1712, 0x1713, 0x1715, 0x1718, 0x1719, 0x1740,
-		0x1742, 0x1744, 0x1746, 0x1748, 0x174a, 0x174b, 0x174c, 0x1508, 0x1509, 0x150b, 0x1544, 0x1550, 0x1562, 0x1140,
-		0x1310 };
-	size_t cap = sizeof(pd.log) + 1024;
+		0x1742, 0x1744, 0x1746, 0x1748, 0x174a, 0x174b, 0x174c, 0x1508, 0x1509, 0x150b, 0x1544, 0x1548, 0x1550, 0x1562, 0x1140,
+		0x1310, 0x1506, 0x1552, 0x1370, 0x1106, 0x1107, 0x1108, 0x110a, 0x110b, 0x1006, 0x1007, 0x1061 };
+	size_t cap = sizeof(pd.log) + 2048;
 	char *buf = kalloc_data(cap, Z_WAITOK | Z_ZERO);
 	if (!buf) {
 		return ENOMEM;
@@ -1536,7 +1831,11 @@ sysctl_sweet_pd SYSCTL_HANDLER_ARGS
 		n += (size_t)snprintf(buf + n, cap - n, e ? "%#x=err%d%s" : "%#x=%#04x%s", regs[i], e ? e : v,
 		    (i % 8 == 7) ? "\n" : " ");
 	}
-	n += (size_t)snprintf(buf + n, cap - n, "\n");
+	uint8_t limit = 0, inforce = 0;
+	(void)sweet_spmi_read(SID, 0x1370, &limit);
+	(void)sweet_spmi_read(SID, 0x1107, &inforce);
+	n += (size_t)snprintf(buf + n, cap - n, "\nPD %u.0, contract %u mA; charger input limit set %u mA, in force %u mA\n", pd.rev + 1,
+	    pd.active_ma, limit * 50u, inforce * 50u);
 	if (pd.log_lock) {
 		IOLockLock(pd.log_lock);
 		size_t l = strlcpy(buf + n, pd.log, cap - n);

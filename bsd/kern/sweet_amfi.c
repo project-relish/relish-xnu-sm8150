@@ -33,9 +33,7 @@
 #include <sys/priv.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
-#if XNU_TARGET_OS_OSX
 #include <sys/sysctl.h>
-#endif
 #include <sys/ubc_internal.h>
 #include <sys/vnode.h>
 #include <security/mac_policy.h>
@@ -44,6 +42,7 @@
 #include <sys/kauth.h>
 #include <kern/task.h>
 #include <bsm/audit.h>
+#include <IOKit/IOBSD.h>
 
 /* iokit/Kernel/arm/SweetEntitlements.cpp */
 void *sweet_entitlements_create(const CS_GenericBlob *blob, size_t blob_len);
@@ -281,6 +280,39 @@ sweet_amfi_vnode_check_signature(struct vnode *vp, __unused struct label *label,
 	}
 	return 0;
 }
+
+#if !XNU_TARGET_OS_OSX
+/*
+ * JIT for chosen apps (2026-12-28). MAP_JIT with read, write and execute works for every process here (nobody implements the
+ * map_anon check), but emulators first ask csops() for CS_DEBUGGED, the mark a debugger leaves (StikDebug and the like attach one
+ * only for that). An app signed with org.relish.jit gets the mark when it starts: relish-ipa adds the entitlement when "Allow JIT" is on in the
+ * Relish app. cs_allow_invalid() also lifts CS_HARD and CS_KILL, so code the process changed itself keeps running.
+ *
+ * kern.sweet_jit: 1, this kernel does that (the app asks). kern.sweet_tweaks: 0; with 1 (root sets it) every process started afterwards
+ * gets the mark, as function hooks (ElleKit) change code already loaded. relish-settingsd does while tweaks are on (Relish app, Sileo and tweaks).
+ */
+static int sweet_jit = 1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_jit, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_jit, 0, "apps with org.relish.jit start as debugged");
+static int sweet_tweaks;
+SYSCTL_INT(_kern, OID_AUTO, sweet_tweaks, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_tweaks, 0, "every process starts as debugged");
+
+bool sweet_jit_wanted(proc_t p, task_t task);
+bool
+sweet_jit_wanted(proc_t p, task_t task)
+{
+	static unsigned said;
+	if (!IOTaskHasEntitlement(task, "org.relish.jit")) {
+		return sweet_tweaks == 1 && proc_pid(p) > 1;
+	}
+	if (said < 32) {
+		char name[32];
+		said++;
+		proc_name(proc_pid(p), name, sizeof(name));
+		printf("SWEET JIT: %s (pid %d) may change its code\n", name, proc_pid(p));
+	}
+	return true;
+}
+#endif /* !XNU_TARGET_OS_OSX */
 
 #if XNU_TARGET_OS_OSX
 /* libsystem_sandbox's _amkrtemp requires this MIB when Security creates
