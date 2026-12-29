@@ -53,6 +53,8 @@ bool redwood_net_attach(const struct redwood_net_link *link);
 void redwood_net_input(const uint8_t *frame, size_t length);
 /* Frames can pass now / can no longer pass. */
 void redwood_net_link_state(bool up);
+/* the interface's address from now on (iOS's private address of a network; before the link is said to be up) */
+void redwood_net_set_address(const uint8_t *address);
 
 void redwood_net_init(void);            /* the links there are: each looks for its hardware (or its boot-arg) */
 /* an Apple80211 request (SIOCGA80211, SIOCSA80211) for the interface of a radio: redwood_apple80211.c */

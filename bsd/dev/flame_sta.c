@@ -33,6 +33,7 @@ extern void flame_wlan_address(uint8_t address[6]);
 extern int flame_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len);
 extern int flame_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32]);
 extern int flame_wlan_leave(void);
+extern void flame_wlan_join_address(const uint8_t *address);
 extern bool flame_wlan_joined(void);
 extern bool flame_wlan_transmit(const uint8_t *frame, size_t length);
 extern void (*flame_wlan_rx_hook)(const uint8_t *frame, size_t length);
@@ -110,6 +111,7 @@ sta_join(const struct redwood_sta_join *what)
 		any |= what->bssid[i] != 0;
 	}
 	sta_quiet = true;
+	flame_wlan_join_address(what->private_address ? what->address : NULL);
 	if (what->security == REDWOOD_STA_WPA2_PSK && what->passphrase_length == 0) {
 		error = flame_wlan_join_pmk(what->ssid, what->ssid_length, any ? what->bssid : NULL, what->pmk);
 	} else error = flame_wlan_join(what->ssid, what->ssid_length, any ? what->bssid : NULL,

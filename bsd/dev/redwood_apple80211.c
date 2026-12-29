@@ -76,7 +76,7 @@ type_name(int32_t type)
 		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 238, "PRIVATE_MAC" }, { 368, "SET_MAC_ADDRESS" }, { 378, "RANDOMISATION_STATUS" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
 		{ 564, "FILTER_MONITOR_EVENTS" },
 	};
 
@@ -481,6 +481,18 @@ get(struct apple80211req *request)
 		}
 		break;
 	}
+	case 14: {                              /* the 802.11 modes: those the radio has here, and the one in use (Settings: "Wi-Fi 2 (802.11a)") */
+		/* 11a 0x2, 11b 0x4, 11g 0x8, 11n 0x10, 11ac 0x80 (WiFiSettingsKit reads the bits so) */
+		extern unsigned flame_wlan_phy(void);
+		const unsigned phy = flame_wlan_phy();
+		struct {
+			uint32_t version, modes, active;
+		} answer = { .version = 1, .modes = 0x2 | 0x4 | 0x8 | 0x10 | 0x80,
+			.active = phy == 2 ? 0x80 : phy == 1 ? 0x10 : state->bss.frequency > 4000 ? 0x2 : 0x8 };
+
+		error = state->phase != REDWOOD_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
 	case 16: {                              /* how strongly it is heard: dBm, per radio and all together, twice over */
 		struct {
 			uint32_t version, radios, unit;
@@ -598,7 +610,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		 * length +0x10, name +0x14, access point +0x34, key version/length/cipher +0x3c/+0x40/+0x44, key +0x4c.
 		 * Read as 16.5's layout it gave "a name of 8 bytes ... a key of 1 bytes of kind 32" and EINVAL.
 		 */
-		uint8_t raw[0x4c + 64];
+		uint8_t raw[0x202];
 		if ((error = copyin(request->req_data, raw, sizeof(raw))) != 0) {
 			goto out;
 		}
@@ -613,14 +625,24 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		 * by the kernel's checked memcpy ("string operation caused an overflow", 2026-11-14) */
 		memcpy((uint8_t *)asked + offsetof(struct apple80211_assoc, ssid_length), raw + 0x10,
 		    offsetof(struct apple80211_assoc, rest) - offsetof(struct apple80211_assoc, ssid_length));
+		/*
+		 * 2026-12-28: iOS's private address for this network (24B119 _performAssociation at 0x28c9c98ac: the address to +0x1fc,
+		 * bit 3 of the flags at +0x1d4 when it is one address and a private one). It was dropped: Settings showed a private
+		 * address and the network saw the phone's own.
+		 */
+		if ((raw[0x1d4] & 8) != 0 && (raw[0x1fc] & 3) == 2) {
+			what->private_address = true;
+			memcpy(what->address, raw + 0x1fc, sizeof(what->address));
+		}
 		memset_s(raw, sizeof(raw), 0, sizeof(raw));
 	} else if ((error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest))) != 0) {
 		goto out;
 	}
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
-	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
+	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u, %s address)",
 	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
+	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher,
+	    what->private_address ? "a private" : "the phone's own");
 	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;

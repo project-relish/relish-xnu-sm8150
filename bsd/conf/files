@@ -134,6 +134,8 @@ bsd/dev/redwood_net.c		standard
 bsd/dev/redwood_apple80211.c	standard
 bsd/dev/flame_sta.c		standard
 bsd/dev/flame_wlan.c		standard
+bsd/dev/sweet_wifimac.c		standard
+bsd/dev/sweet_bootb.c		standard
 bsd/dev/mem.c				standard
 bsd/dev/munge.c 			optional config_requires_u32_munging
 bsd/dev/unix_startup.c			standard

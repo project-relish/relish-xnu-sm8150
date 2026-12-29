@@ -62,6 +62,7 @@ extern void sweet_sample_start(void);
 extern void sweet_keys_init(void);
 extern void sweet_touch_init(void);
 extern void sweet_haptic_init(void);	/* 0248 */
+extern void sweet_bootb_init(void);	/* /dev/sweetbootb (bsd/dev/sweet_bootb.c) */
 extern void sweet_camhw_init(void);	/* IMX586 bring-up, boot-arg sweetcamhw */
 extern void sweet_cpufreq_init(void);
 extern void sweet_usb_probe(void);
@@ -175,6 +176,8 @@ static struct {
 
 static LCK_GRP_DECLARE(sweet_ufs_grp, "sweet_ufs");
 static LCK_MTX_DECLARE(sweet_ufs_lock, &sweet_ufs_grp);
+/* the LUN of slot 0's commands: su.lun, but for boot_b's (LUN 4) while sweet_ufs_lock is held. The fast path has its own use of su.lun: never change that */
+static uint8_t ufs_slot0_lun;
 
 static uint64_t
 rootfile_checksum(const uint8_t *bytes, size_t length)
@@ -336,7 +339,7 @@ ufs_scsi(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 
 	ucd->cmd[0] = 0x01;                     /* COMMAND UPIU */
 	ucd->cmd[1] = len ? (write ? 0x20 : 0x40) : 0x00;      /* W: data out, R: data in */
-	ucd->cmd[2] = su.lun;
+	ucd->cmd[2] = ufs_slot0_lun;
 	ucd->cmd[3] = 0;                        /* 2026-12-21: tag 0 = slot 0 (the fast path tags its slot number) */
 	ucd->cmd[12] = (uint8_t)(len >> 24);
 	ucd->cmd[13] = (uint8_t)(len >> 16);
@@ -675,7 +678,7 @@ sweet_ufs_strategy(buf_t bp)
 	caddr_t vaddr = NULL;
 	uint64_t off = (uint64_t)buf_blkno(bp) * su.secsize;
 	uint32_t count = buf_count(bp);
-	uint64_t part_bytes = su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK;
+	uint64_t part_bytes = su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK;
 
 	bool rd = buf_flags(bp) & B_READ;
 
@@ -799,7 +802,7 @@ sweet_ufs_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag,
 		*f = UFS_BLOCK;
 		return 0;
 	case DKIOCGETBLOCKCOUNT:
-		*o = (su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK) / su.secsize;
+		*o = (su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK) / su.secsize;
 		return 0;
 	case DKIOCISWRITABLE:
 		*f = su.writable;
@@ -844,7 +847,7 @@ sweet_ufs_cioctl(dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
 static int
 sweet_ufs_psize(__unused dev_t dev)
 {
-	uint64_t bytes = su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK;
+	uint64_t bytes = su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK;
 	return su.ready ? (int)MIN(bytes / su.secsize, INT_MAX) : -1;
 }
 
@@ -1876,10 +1879,10 @@ sweet_ufs_init(void)
 	devfs_make_node(su.bdev, DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "disk0");
 	devfs_make_node(makedev(su.cmajor, 0), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "rdisk0");
 	sweet_media_publish("disk0", su.bmajor, 0,
-	    su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK, su.secsize, su.writable);
+	    su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK, su.secsize, su.writable);
 #else
 	sweet_media_publish("ufsroot0", su.bmajor, 0,
-	    su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK, su.secsize, su.writable);
+	    su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK, su.secsize, su.writable);
 	sweet_apfs_test_start();
 #endif
 #if XNU_TARGET_OS_OSX
@@ -1890,7 +1893,7 @@ sweet_ufs_init(void)
 	sweet_venus_start();
 
 	printf("SWEET UFS: \"%s\" on LUN %u: first block 0x%llx, %llu MiB%s, %s, DMA at 0x%llx\n",
-	    want, su.lun, su.first_block, (su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK) >> 20,
+	    want, su.lun, su.first_block, (su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK) >> 20,
 	    su.rootfile ? " HFS+ file" : "",
 	    su.writable ? "read-write" : "read-only", su.dma_pa);
 	/* The legacy logger writes to the last 64 KiB of the selected GPT
@@ -1907,6 +1910,7 @@ sweet_ufs_init(void)
 	sweet_keys_init();
 	sweet_touch_init();
 	sweet_haptic_init();	/* 0248: AW8697 vibration motor, boot-arg sweethaptic */
+	sweet_bootb_init();	/* /dev/sweetbootb: the Relish app writes boot images through it */
 	sweet_camhw_init();	/* IMX586 power + CCI chip ID (bsd/dev/sweet_camhw.c), boot-arg sweetcamhw=1 */
 	sweet_cpufreq_init();                   /* 0156 */
 	sweet_usb_probe();
@@ -2083,6 +2087,63 @@ sweet_ufs_sync(void)
 {
 	lck_mtx_lock(&sweet_ufs_lock);
 	int err = ufs_sync_cache();
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return err;
+}
+
+/*
+ * boot_b for /dev/sweetbootb. It is not on LUN 0 like the rest here but on LUN 4 (relish-shim/shim/ufs.c looks through all six). su's bounds and log_base
+ * describe LUN 0: they are put back before the lock is dropped, or the log would go to LUN 4's block numbers on LUN 0. OP: 0 size, 1 read, 2 write, 3 sync.
+ */
+int sweet_ufs_bootb(int op, uint64_t offset, uint32_t size, void *buf, uint64_t *bytes_out);
+
+int
+sweet_ufs_bootb(int op, uint64_t offset, uint32_t size, void *buf, uint64_t *bytes_out)
+{
+	static const uint8_t tur[6] = { 0x00 };
+	static uint8_t at_lun = 0xff;           /* where it was found (under the lock) */
+	if (!su.ready || offset % UFS_BLOCK || size % UFS_BLOCK || size > BOUNCE_SIZE || ((op == 1 || op == 2) && (size == 0 || !buf))) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	const uint64_t first = su.first_block, n = su.nblocks, log = su.log_base;
+	int err = ENOENT;
+	for (uint8_t lun = at_lun != 0xff ? at_lun : 0; lun < 6 && err; lun++) {
+		ufs_slot0_lun = lun;
+		for (int i = 0; i < 3 && (err = ufs_scsi(tur, sizeof(tur), 0, false)); i++) {
+		}
+		if (!err) {
+			err = ufs_find_partition("boot_b");
+		}
+		if (!err) {
+			at_lun = lun;
+		} else if (at_lun != 0xff) {
+			break;
+		}
+	}
+	su.log_base = 0;                        /* no exception in ufs_write_blocks */
+	void *bounce = (void *)(su.dma + DMA_BOUNCE);
+	const uint64_t at = offset / UFS_BLOCK;
+	const uint32_t count = size / UFS_BLOCK;
+	if (!err && (op == 1 || op == 2) && (at >= su.nblocks || count > su.nblocks - at)) {
+		err = EIO;
+	} else if (!err && op == 0) {
+		*bytes_out = su.nblocks * UFS_BLOCK;
+	} else if (!err && op == 1) {
+		err = ufs_read_blocks(su.first_block + at, count);
+		if (!err) {
+			memcpy(buf, bounce, size);
+		}
+	} else if (!err && op == 2) {
+		memcpy(bounce, buf, size);
+		err = ufs_write_blocks(su.first_block + at, count);
+	} else if (!err && op == 3) {
+		err = ufs_sync_cache();
+	}
+	ufs_slot0_lun = su.lun;
+	su.first_block = first;
+	su.nblocks = n;
+	su.log_base = log;
 	lck_mtx_unlock(&sweet_ufs_lock);
 	return err;
 }
@@ -2382,7 +2443,7 @@ uint64_t sweet_ufs_size_bytes(void);
 uint64_t
 sweet_ufs_size_bytes(void)
 {
-	return su.ready ? (su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK) : 0;
+	return su.ready ? (su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK) : 0;
 }
 
 /*
@@ -2394,7 +2455,7 @@ int sweet_ufs_root_io(uint64_t off, uint32_t count, void *kbuf, int write);
 int
 sweet_ufs_root_io(uint64_t off, uint32_t count, void *kbuf, int write)
 {
-	uint64_t part_bytes = su.rootfile ? su.rootfile_bytes : su.nblocks * UFS_BLOCK;
+	uint64_t part_bytes = su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK;
 	int error = 0;
 	if (!su.ready || kbuf == NULL) {
 		return ENXIO;

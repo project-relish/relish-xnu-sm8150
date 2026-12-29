@@ -47,13 +47,20 @@ struct fw_join {
 	uint8_t bssid[6], any_bssid;	/* any_bssid: the access point of that name heard best */
 	uint8_t key_kind, key_len;	/* FW_KEY_*: the passphrase (8-63 bytes) or the 32-byte PMK */
 	uint8_t key[64];
+	/* since 2026-12-28 (a shorter message has none): iOS's private address for this network; 0: the phone's own */
+	uint8_t private_address, address[6];
 };
+#define FW_JOIN_OLD	__builtin_offsetof(struct fw_join, private_address)
 
 struct fw_link {
 	uint8_t up;
 	uint8_t ssid[32], ssid_len;	/* the network joined (also when wland joined it by itself: wlan.conf) */
 	uint8_t bssid[6];
+	/* since 2026-12-28 (a shorter message has none): the address the radio joined with; en0 takes it */
+	uint8_t address[6];
+	uint8_t phy, mhz;		/* 0 802.11a/g, 1 n, 2 ac; the channel's width: 20, 40, 80 */
 };
+#define FW_LINK_OLD	__builtin_offsetof(struct fw_link, address)
 
 struct fw_bss {
 	uint8_t bssid[6];

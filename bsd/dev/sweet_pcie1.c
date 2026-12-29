@@ -381,6 +381,10 @@ static LCK_MTX_DECLARE(sweet_pcie1_lock, &sweet_pcie1_grp);
 #define PCIE1_MHI_ULBUF_OFF     0x00010000u
 #define PCIE1_MHI_DLBUF_OFF     0x00210000u
 #define PCIE1_MHI_POOL_MAP_SIZE PCIE1_STAGE2B_POOL_SIZE
+#define PCIE1_MHI_NER   15u
+#define PCIE1_MHI_NHWER 10u
+#define PCIE1_MHI_EVX_OFF 0x00320000u           /* rings 2 to 14, 4 KiB apart */
+#define PCIE1_MHI_MSI_OFF 0x0000f000u           /* where its interrupts go: memory nobody reads (we poll) */
 
 struct pcie1_mhi_tre { uint64_t ptr; uint32_t dword0, dword1; } __attribute__((packed));
 struct pcie1_mhi_chan_ctx {
@@ -402,7 +406,7 @@ static vm_offset_t pcie1_stage2b_kva;
 static struct pcie1_mhi_chan_ctx *pcie1_chan_ctx;
 static struct pcie1_mhi_event_ctx *pcie1_event_ctx;
 static struct pcie1_mhi_cmd_ctx *pcie1_cmd_ctx;
-static struct pcie1_mhi_ring_state pcie1_event_ring[PCIE1_MHI_EVENT_RINGS];
+static struct pcie1_mhi_ring_state pcie1_event_ring[PCIE1_MHI_EVENT_RINGS + 1u];   /* and ring 2: the message channel's */
 static struct pcie1_mhi_ring_state pcie1_cmd_ring, pcie1_ul_ring, pcie1_dl_ring;
 static bool pcie1_said_gone;
 static int pcie1_keep_modem;
@@ -410,11 +414,31 @@ static unsigned pcie1_sahara_lines;     /* thousands of packets: only the first 
 static bool pcie1_mhi_ready, pcie1_mhi_cmd_done, pcie1_ul_inflight;
 static bool pcie1_sbl_ee_event;
 static uint32_t pcie1_mhi_cmd_code, pcie1_ul_done_len;
+static uint64_t pcie1_mhi_cmd_at;
 static bool pcie1_dl_ready[PCIE1_MHI_RING_ENTRIES];
 static uint32_t pcie1_dl_len[PCIE1_MHI_RING_ENTRIES];
 static uint32_t pcie1_dl_bufslot[PCIE1_MHI_RING_ENTRIES];
 static uint32_t pcie1_mhi_last_state = UINT32_MAX, pcie1_mhi_last_ee = UINT32_MAX;
 static uint32_t pcie1_mhi_state_value, pcie1_mhi_ee_value;
+
+/*
+ * 2026-12-28: IPCR, the channel over which everything on the SDX55 that speaks QMI is reached (GPS, IMEI, mobile data): MHI channels 20
+ * (to it) and 21 (from it), events in ring 2, one QRTR packet a transfer. /dev/sweetmhi_ipcr: one packet a read or write, for wland's gps5g.
+ */
+#define PCIE1_IPC_UL            20u
+#define PCIE1_IPC_DL            21u
+#define PCIE1_IPC_ER            2u
+#define PCIE1_IPC_ULRING_OFF    0x00340000u
+#define PCIE1_IPC_DLRING_OFF    0x00341000u
+#define PCIE1_IPC_ULBUF_OFF     0x00350000u     /* 32 x 8 KiB */
+#define PCIE1_IPC_DLBUF_OFF     0x003a0000u     /* 32 x 32 KiB */
+#define PCIE1_IPC_UL_MAX        0x2000u
+static struct pcie1_mhi_ring_state pcie1_ipc_ul, pcie1_ipc_dl;
+static bool pcie1_ipc_started, pcie1_ipc_opened;
+static bool pcie1_ipc_full[PCIE1_MHI_RING_ENTRIES], pcie1_ipc_more[PCIE1_MHI_RING_ENTRIES];
+static uint32_t pcie1_ipc_len[PCIE1_MHI_RING_ENTRIES];
+static unsigned pcie1_ipc_busy;         /* packets on their way to it */
+static unsigned pcie1_ipc_next;         /* the slot that is read next */
 static int pcie1_close(dev_t, int, int, struct proc *);
 
 static void
@@ -1453,7 +1477,7 @@ pcie1_mhi_event_poll(void)
         pcie1_mhi_last_ee = ee;
     }
     pcie1_sfr_service(state, ee);
-    for (unsigned er = 0; er < PCIE1_MHI_EVENT_RINGS; ++er) {
+    for (unsigned er = 0; er <= PCIE1_IPC_ER; ++er) {
         struct pcie1_mhi_ring_state *ring = &pcie1_event_ring[er];
         volatile struct pcie1_mhi_event_ctx *ctx = &pcie1_event_ctx[er];
         pcie1_dma_clean_invalidate(pcie1_stage2b_kva + ring->off,
@@ -1483,8 +1507,10 @@ pcie1_mhi_event_poll(void)
                 printf("SWEET PCIE1: MHI EE event EE=%u\n", code);
                 if (code == PCIE1_MHI_EE_SBL) pcie1_sbl_ee_event = true;
             } else if (type == PCIE1_MHI_EVT_CMD) {
-                pcie1_mhi_cmd_code = code;
-                pcie1_mhi_cmd_done = true;
+                if (ptr == pcie1_mhi_cmd_at) {          /* not the answer to pcie1_sfr_service's command */
+                    pcie1_mhi_cmd_code = code;
+                    pcie1_mhi_cmd_done = true;
+                }
                 printf("SWEET PCIE1: MHI command completion code=%u ptr=%#llx\n", code, ptr);
             } else if (type == PCIE1_MHI_EVT_XFER && (chid == 2 || chid == 3)) {
                 struct pcie1_mhi_ring_state *tr = chid == 2 ? &pcie1_ul_ring : &pcie1_dl_ring;
@@ -1512,6 +1538,30 @@ pcie1_mhi_event_poll(void)
                     printf("SWEET PCIE1: MHI transfer event ch=%u code=%u len=%u invalid TRE=%#llx\n",
                         chid, code, length, ptr);
                 }
+            } else if (type == PCIE1_MHI_EVT_XFER && (chid == PCIE1_IPC_UL || chid == PCIE1_IPC_DL)) {
+                const struct pcie1_mhi_ring_state *tr = chid == PCIE1_IPC_UL ? &pcie1_ipc_ul : &pcie1_ipc_dl;
+                const uint64_t at = ptr - (PCIE1_STAGE2B_POOL_PA + tr->off);
+                const unsigned slot = (unsigned)(at / sizeof(struct pcie1_mhi_tre));
+                if (at >= PCIE1_MHI_RING_ENTRIES * sizeof(struct pcie1_mhi_tre) || at % sizeof(struct pcie1_mhi_tre) || code >= 0x10u ||
+                    length > PCIE1_MHI_PACKET_MAX) {
+                    printf("SWEET PCIE1: IPCR ch=%u code=%u len=%u ptr=%#llx\n", chid, code, length, ptr);
+                    if (at < PCIE1_MHI_RING_ENTRIES * sizeof(struct pcie1_mhi_tre) && at % sizeof(struct pcie1_mhi_tre) == 0) {
+                        /* this buffer is done with all the same: an empty packet, or the reader would wait at it for good */
+                        if (chid == PCIE1_IPC_UL) {
+                            if (pcie1_ipc_busy) pcie1_ipc_busy--;
+                        } else {
+                            pcie1_ipc_len[slot] = 0;
+                            pcie1_ipc_more[slot] = false;
+                            pcie1_ipc_full[slot] = true;
+                        }
+                    }
+                } else if (chid == PCIE1_IPC_UL) {
+                    if (pcie1_ipc_busy) pcie1_ipc_busy--;
+                } else {
+                    pcie1_ipc_len[slot] = length;
+                    pcie1_ipc_more[slot] = code == 3u;          /* overflow: the packet goes on in the next buffer */
+                    pcie1_ipc_full[slot] = true;
+                }
             } else {
                 printf("SWEET PCIE1: MHI event ring=%u type=%u ch=%u code=%u len=%u ptr=%#llx\n",
                     er, type, chid, code, length, ptr);
@@ -1533,6 +1583,7 @@ pcie1_mhi_command(uint32_t chid, uint32_t command)
     struct pcie1_mhi_tre *tre;
     uint64_t base = PCIE1_STAGE2B_POOL_PA + pcie1_cmd_ring.off;
     pcie1_mhi_cmd_done = false;
+    pcie1_mhi_cmd_at = base + (uint64_t)pcie1_cmd_ring.write_index * sizeof(*tre);
     tre = (struct pcie1_mhi_tre *)(pcie1_stage2b_kva + pcie1_cmd_ring.off +
         pcie1_cmd_ring.write_index * sizeof(*tre));
     tre->ptr = 0;
@@ -1612,10 +1663,6 @@ pcie1_sbl_relink(void)
  * sm8150-mhi.dtsi and sm8150-sdxprairie.dtsi). Its loader only needed two event rings; its firmware takes the rings of its data hardware
  * to be NER - NHWER up to NER - 1, which with our 2 and 0 was 2 up to 1, and crashed 0.2 s after its start.
  */
-#define PCIE1_MHI_NER   15u
-#define PCIE1_MHI_NHWER 10u
-#define PCIE1_MHI_EVX_OFF 0x00320000u           /* rings 2 to 14, 4 KiB apart */
-#define PCIE1_MHI_MSI_OFF 0x0000f000u           /* where its interrupts go: memory nobody reads (we poll) */
 /* rings the phone keeps itself; the others (7, 9 to 12) belong to parts of Android and stay empty */
 static const struct { uint8_t er, intmod; } pcie1_more_rings[] = {
     { 2, 0 }, { 3, 0 }, { 4, 0 }, { 5, 5 }, { 6, 5 }, { 8, 5 }, { 13, 1 }, { 14, 0 } };
@@ -1717,6 +1764,9 @@ pcie1_mhi_start_sahara(void)
     pcie1_cmd_ring = (struct pcie1_mhi_ring_state){ PCIE1_MHI_CMDRING_OFF, PCIE1_MHI_RING_ENTRIES, 0, 0 };
     pcie1_event_ring[0] = (struct pcie1_mhi_ring_state){ PCIE1_MHI_EV0_OFF, PCIE1_MHI_EVENT_ENTRIES, 0, 0 };
     pcie1_event_ring[1] = (struct pcie1_mhi_ring_state){ PCIE1_MHI_EV1_OFF, PCIE1_MHI_EVENT_ENTRIES, 0, 0 };
+    pcie1_event_ring[PCIE1_IPC_ER] = (struct pcie1_mhi_ring_state){ PCIE1_MHI_EVX_OFF + PCIE1_IPC_ER * 0x1000u, PCIE1_MHI_EVENT_ENTRIES, 0,
+        PCIE1_MHI_EVENT_ENTRIES - 1u };
+    pcie1_ipc_started = false;
     pcie1_ul_ring = (struct pcie1_mhi_ring_state){ PCIE1_MHI_ULRING_OFF, PCIE1_MHI_RING_ENTRIES, 0, 0 };
     pcie1_dl_ring = (struct pcie1_mhi_ring_state){ PCIE1_MHI_DLRING_OFF, PCIE1_MHI_RING_ENTRIES, 0, 0 };
     bzero(pcie1_dl_ready, sizeof(pcie1_dl_ready));
@@ -2151,6 +2201,214 @@ sysctl_sweet_pcie1_keep SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, sweet_pcie1_keep, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_pcie1_keep, "I",
     "SWEET: the 5G modem's link after a crash, without a reset");
 
+/* ---- IPCR, and the way back from rest ---- */
+
+/*
+ * The way back from pcie1_rest_locked(), as Linux's mhi_pm_resume() after a link in L2/L3: train the link, the endpoint's BAR and command
+ * register again (it forgot them), MHI M0, then every doorbell, because the SDX55 asks for them after M3. The contexts and rings are still ours.
+ */
+static int
+pcie1_resume_locked(void)
+{
+    uint32_t state = 0;
+    if (pcie1_rested != 1 && pcie1_rested != 2) return ENXIO;
+    if (pcie1_gpio_level(PCIE1_MDM2AP_STATUS) != 1 || pcie1_gpio_level(PCIE1_MDM2AP_ERRFATAL) == 1) {
+        printf("SWEET PCIE1: the SDX55 does not run (status %d errfatal %d): left alone\n", pcie1_gpio_level(PCIE1_MDM2AP_STATUS),
+            pcie1_gpio_level(PCIE1_MDM2AP_ERRFATAL));
+        return EIO;
+    }
+    if (!pcie1_sbl_relink()) return EIO;
+    (void)pcie1_ep_power(0u);
+    pcie1_msi_on();
+    pcie1_wr(pcie1_conf, PCIE1_CFG_COMMAND, (pcie1_rd(pcie1_conf, PCIE1_CFG_COMMAND) & 0xffffu) | PCIE1_CMD_MEMORY | PCIE1_CMD_MASTER);
+    const uint32_t ee = pcie1_rd(pcie1_mhi, pcie1_bhi_off + PCIE1_BHI_EXECENV);
+    if (ee != 2) {
+        printf("SWEET PCIE1: back, but it runs %u, not its firmware (2)\n", ee);
+        return EIO;
+    }
+    pcie1_wr(pcie1_mhi, PCIE1_MHI_CTRL, (pcie1_rd(pcie1_mhi, PCIE1_MHI_CTRL) & ~(PCIE1_MHI_STATE_MASK | PCIE1_MHI_CTRL_RESET)) |
+        (PCIE1_MHI_STATE_M0 << PCIE1_MHI_STATE_SHIFT));
+    for (unsigned ms = 0; ms < 3000 && state != PCIE1_MHI_STATE_M0; ++ms) {
+        state = (pcie1_rd(pcie1_mhi, PCIE1_MHI_STATUS) >> PCIE1_MHI_STATE_SHIFT) & 0xffu;
+        if (state != PCIE1_MHI_STATE_M0) delay(1000);
+    }
+    printf("SWEET PCIE1: back from rest: MHI state %u (2: awake)\n", state);
+    if (state != PCIE1_MHI_STATE_M0) return EIO;
+    (void)pcie1_mhi_ring_doorbell(PCIE1_MHI_CHDBOFF, 127u, 1u, "wake");         /* stay awake */
+    for (unsigned er = 0; er <= PCIE1_IPC_ER; ++er)
+        (void)pcie1_mhi_ring_doorbell(PCIE1_MHI_ERDBOFF, er, pcie1_ctx_rd((vm_offset_t)&pcie1_event_ctx[er].wp), "event-ring");
+    for (unsigned i = 0; i < sizeof(pcie1_more_rings) / sizeof(pcie1_more_rings[0]); ++i)
+        if (pcie1_more_rings[i].er > PCIE1_IPC_ER)
+            (void)pcie1_mhi_ring_doorbell(PCIE1_MHI_ERDBOFF, pcie1_more_rings[i].er, (uint32_t)pcie1_event_ctx[pcie1_more_rings[i].er].wp,
+                "event-ring");
+    if (pcie1_ipc_started)
+        (void)pcie1_mhi_ring_doorbell(PCIE1_MHI_CHDBOFF, PCIE1_IPC_DL, pcie1_ctx_rd((vm_offset_t)&pcie1_chan_ctx[PCIE1_IPC_DL].wp), "channel");
+    pcie1_rested = 0;
+    pcie1_mhi_ready = true;
+    return 0;
+}
+
+/* wland turns this end off by itself (mdm_link_off); without M3 before, pcie1_mhi_ready is still set, and a register read then never ends */
+static bool
+pcie1_powered(void)
+{
+    return (pcie1_rd(pcie1_gcc, PCIE1_GDSCR) & (1u << 31)) != 0;
+}
+
+static void
+pcie1_ctx_w32(vm_offset_t field, uint32_t v)
+{
+    *(volatile uint32_t *)(pcie1_ctx_unc + (field - pcie1_stage2b_kva)) = v;
+}
+
+/* a buffer of ours for it to fill */
+static void
+pcie1_ipc_post(unsigned slot)
+{
+    struct pcie1_mhi_tre *tre = (struct pcie1_mhi_tre *)(pcie1_stage2b_kva + pcie1_ipc_dl.off + slot * sizeof(*tre));
+    pcie1_dma_clean_invalidate(pcie1_stage2b_kva + PCIE1_IPC_DLBUF_OFF + (vm_offset_t)slot * PCIE1_MHI_PACKET_MAX, PCIE1_MHI_PACKET_MAX);
+    tre->ptr = PCIE1_STAGE2B_POOL_PA + PCIE1_IPC_DLBUF_OFF + (uint64_t)slot * PCIE1_MHI_PACKET_MAX;
+    tre->dword0 = PCIE1_MHI_PACKET_MAX;
+    tre->dword1 = (PCIE1_MHI_XFER_TYPE << 16) | (1u << 9) | (1u << 8);
+    pcie1_dma_clean_invalidate((vm_offset_t)tre, sizeof(*tre));
+}
+
+static uint32_t
+pcie1_ipc_wp(unsigned ch, const struct pcie1_mhi_ring_state *ring)
+{
+    __builtin_arm_dsb(0xf);
+    return pcie1_ctx_wp((vm_offset_t)&pcie1_chan_ctx[ch].wp, PCIE1_STAGE2B_POOL_PA + ring->off +
+        (uint64_t)ring->write_index * sizeof(struct pcie1_mhi_tre));
+}
+
+static int
+pcie1_ipc_start(void)
+{
+    int error;
+    if (pcie1_ipc_started) return 0;
+    bzero((void *)(pcie1_stage2b_kva + PCIE1_IPC_ULRING_OFF), 0x2000u);
+    pcie1_dma_clean_invalidate(pcie1_stage2b_kva + PCIE1_IPC_ULRING_OFF, 0x2000u);
+    pcie1_ipc_ul = (struct pcie1_mhi_ring_state){ PCIE1_IPC_ULRING_OFF, PCIE1_MHI_RING_ENTRIES, 0, 0 };
+    pcie1_ipc_dl = (struct pcie1_mhi_ring_state){ PCIE1_IPC_DLRING_OFF, PCIE1_MHI_RING_ENTRIES, 0, 0 };
+    bzero(pcie1_ipc_full, sizeof(pcie1_ipc_full));
+    pcie1_ipc_busy = pcie1_ipc_next = 0;
+    for (unsigned ch = PCIE1_IPC_UL; ch <= PCIE1_IPC_DL; ++ch) {
+        struct pcie1_mhi_chan_ctx *ctx = &pcie1_chan_ctx[ch];
+        const uint64_t base = PCIE1_STAGE2B_POOL_PA + (ch == PCIE1_IPC_UL ? pcie1_ipc_ul.off : pcie1_ipc_dl.off);
+        pcie1_ctx_w32((vm_offset_t)&ctx->chtype, ch == PCIE1_IPC_UL ? 1u : 2u);
+        pcie1_ctx_w32((vm_offset_t)&ctx->erindex, PCIE1_IPC_ER);
+        (void)pcie1_ctx_wp((vm_offset_t)&ctx->rbase, base);
+        (void)pcie1_ctx_wp((vm_offset_t)&ctx->rlen, PCIE1_MHI_RING_ENTRIES * sizeof(struct pcie1_mhi_tre));
+        (void)pcie1_ctx_wp((vm_offset_t)&ctx->rp, base);
+        (void)pcie1_ctx_wp((vm_offset_t)&ctx->wp, base);
+        pcie1_ctx_w32((vm_offset_t)&ctx->chcfg, 1u | (PCIE1_MHI_DB_BRST_DISABLE << 8));
+    }
+    __builtin_arm_dsb(0xf);
+    if ((error = pcie1_mhi_command(PCIE1_IPC_UL, PCIE1_MHI_CMD_START)) != 0 ||
+        (error = pcie1_mhi_command(PCIE1_IPC_DL, PCIE1_MHI_CMD_START)) != 0) return error;
+    for (unsigned i = 0; i < PCIE1_MHI_RING_ENTRIES - 1u; ++i) pcie1_ipc_post(i);
+    pcie1_ipc_dl.write_index = PCIE1_MHI_RING_ENTRIES - 1u;
+    pcie1_ipc_started = true;
+    printf("SWEET PCIE1: IPCR (channels 20 and 21) open\n");
+    return pcie1_mhi_ring_doorbell(PCIE1_MHI_CHDBOFF, PCIE1_IPC_DL, pcie1_ipc_wp(PCIE1_IPC_DL, &pcie1_ipc_dl), "channel");
+}
+
+static int
+pcie1_ipcr_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+    int error = 0;
+    if (!pcie1_dma_opt_in) return EPERM;
+    if (!pcie1_prepared) return ENXIO;
+    lck_mtx_lock(&sweet_pcie1_lock);
+    if (pcie1_ipc_opened) error = EBUSY;
+    if (!error && !pcie1_mhi_ready) error = pcie1_resume_locked();
+    if (!error && !pcie1_powered()) error = ENXIO;
+    if (!error) {
+        (void)pcie1_mhi_event_poll();
+        if (pcie1_mhi_ee_value != 2 || pcie1_mhi_state_value != PCIE1_MHI_STATE_M0) error = ENXIO;
+    }
+    if (!error) error = pcie1_ipc_start();
+    if (!error) pcie1_ipc_opened = true;
+    lck_mtx_unlock(&sweet_pcie1_lock);
+    return error;
+}
+
+static int
+pcie1_ipcr_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+    lck_mtx_lock(&sweet_pcie1_lock);
+    pcie1_ipc_opened = false;
+    lck_mtx_unlock(&sweet_pcie1_lock);
+    return 0;
+}
+
+static int
+pcie1_ipcr_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+    const user_ssize_t len = uio_resid(uio);
+    int error;
+    if (len <= 0 || len > (user_ssize_t)PCIE1_IPC_UL_MAX) return EMSGSIZE;
+    lck_mtx_lock(&sweet_pcie1_lock);
+    if (!pcie1_mhi_ready || !pcie1_ipc_started || !pcie1_powered()) { error = ENXIO; goto out; }
+    for (unsigned ms = 0; ms < 2000 && pcie1_ipc_busy >= PCIE1_MHI_RING_ENTRIES - 2u; ++ms) {
+        (void)pcie1_mhi_event_poll();
+        delay(1000);
+    }
+    if (pcie1_ipc_busy >= PCIE1_MHI_RING_ENTRIES - 2u) { error = EAGAIN; goto out; }
+    const unsigned slot = pcie1_ipc_ul.write_index;
+    const vm_offset_t buf = pcie1_stage2b_kva + PCIE1_IPC_ULBUF_OFF + (vm_offset_t)slot * PCIE1_IPC_UL_MAX;
+    if ((error = uiomove((caddr_t)buf, (int)len, uio)) != 0) goto out;
+    struct pcie1_mhi_tre *tre = (struct pcie1_mhi_tre *)(pcie1_stage2b_kva + pcie1_ipc_ul.off + slot * sizeof(*tre));
+    tre->ptr = PCIE1_STAGE2B_POOL_PA + PCIE1_IPC_ULBUF_OFF + (uint64_t)slot * PCIE1_IPC_UL_MAX;
+    tre->dword0 = (uint32_t)len;
+    tre->dword1 = (PCIE1_MHI_XFER_TYPE << 16) | (1u << 9) | (1u << 8);
+    pcie1_dma_clean_invalidate(buf, (vm_size_t)round_page(len));
+    pcie1_dma_clean_invalidate((vm_offset_t)tre, sizeof(*tre));
+    pcie1_ipc_ul.write_index = (slot + 1u) % PCIE1_MHI_RING_ENTRIES;
+    pcie1_ipc_busy++;
+    error = pcie1_mhi_ring_doorbell(PCIE1_MHI_CHDBOFF, PCIE1_IPC_UL, pcie1_ipc_wp(PCIE1_IPC_UL, &pcie1_ipc_ul), "channel");
+out:
+    lck_mtx_unlock(&sweet_pcie1_lock);
+    return error;
+}
+
+/* a packet; EWOULDBLOCK: none now (it never waits) */
+static int
+pcie1_ipcr_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+    int error = 0;
+    lck_mtx_lock(&sweet_pcie1_lock);
+    if (!pcie1_mhi_ready || !pcie1_ipc_started || !pcie1_powered()) { error = ENXIO; goto out; }
+    (void)pcie1_mhi_event_poll();
+    if (pcie1_mhi_ee_value != 2) { error = ENXIO; goto out; }            /* it crashed */
+    unsigned last = pcie1_ipc_next, n = 0;
+    while (n < PCIE1_MHI_RING_ENTRIES && pcie1_ipc_full[last] && pcie1_ipc_more[last]) { last = (last + 1u) % PCIE1_MHI_RING_ENTRIES; ++n; }
+    if (n == PCIE1_MHI_RING_ENTRIES || !pcie1_ipc_full[last]) { error = EWOULDBLOCK; goto out; }
+    for (++n; n > 0; --n) {
+        const unsigned slot = pcie1_ipc_next;
+        const vm_offset_t buf = pcie1_stage2b_kva + PCIE1_IPC_DLBUF_OFF + (vm_offset_t)slot * PCIE1_MHI_PACKET_MAX;
+        pcie1_dma_clean_invalidate(buf, PCIE1_MHI_PACKET_MAX);
+        if (!error && (user_ssize_t)pcie1_ipc_len[slot] > uio_resid(uio)) error = EMSGSIZE;
+        if (!error) error = uiomove((caddr_t)buf, (int)pcie1_ipc_len[slot], uio);
+        pcie1_ipc_full[slot] = false;
+        pcie1_ipc_next = (slot + 1u) % PCIE1_MHI_RING_ENTRIES;
+        pcie1_ipc_post(pcie1_ipc_dl.write_index);                        /* the slot behind the free one is free now */
+        pcie1_ipc_dl.write_index = (pcie1_ipc_dl.write_index + 1u) % PCIE1_MHI_RING_ENTRIES;
+    }
+    (void)pcie1_mhi_ring_doorbell(PCIE1_MHI_CHDBOFF, PCIE1_IPC_DL, pcie1_ipc_wp(PCIE1_IPC_DL, &pcie1_ipc_dl), "channel");
+out:
+    lck_mtx_unlock(&sweet_pcie1_lock);
+    return error;
+}
+
+static const struct cdevsw sweet_pcie1_ipcr_cdevsw = {
+    .d_open = pcie1_ipcr_open, .d_close = pcie1_ipcr_close,
+    .d_read = pcie1_ipcr_read, .d_write = pcie1_ipcr_write, .d_ioctl = eno_ioctl,
+    .d_stop = eno_stop, .d_reset = eno_reset, .d_ttys = NULL,
+    .d_select = eno_select, .d_mmap = eno_mmap, .d_strategy = eno_strat,
+    .d_reserved_1 = eno_getc, .d_reserved_2 = eno_putc, .d_type = 0,
+};
+
 static const struct cdevsw sweet_pcie1_sahara_cdevsw = {
     .d_open = pcie1_sahara_open, .d_close = pcie1_close,
     .d_read = pcie1_sahara_read, .d_write = pcie1_sahara_write, .d_ioctl = pcie1_sahara_ioctl,
@@ -2208,6 +2466,9 @@ pcie1_make_device(void)
     } else {
         printf("SWEET PCIE1: /dev/sweetmhi_sahara ready (root-only, SBL Sahara ch2/ch3; DMA gate required)\n");
     }
+    const int ipcr = cdevsw_add(-1, &sweet_pcie1_ipcr_cdevsw);
+    if (ipcr < 0 || devfs_make_node(makedev(ipcr, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "sweetmhi_ipcr") == NULL)
+        printf("SWEET PCIE1: /dev/sweetmhi_ipcr creation failed\n");
     if (!pcie1_dma_opt_in) {
         printf("SWEET PCIE1: BHI DMA disabled by default; live RC1 SMMU bypass state must be confirmed first\n");
     }

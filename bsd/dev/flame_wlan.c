@@ -26,6 +26,7 @@
 void flame_wlan_init(void);
 void flame_sta_init(void);              /* bsd/dev/flame_sta.c */
 void redwood_net_init(void);            /* bsd/dev/redwood_net.c: its boot-args */
+void redwood_net_set_address(const uint8_t *address);
 
 /* as bsd/dev/flame_sta.c declares it (topaz_wlan_bss) */
 struct flame_wlan_bss {
@@ -46,7 +47,7 @@ void (*flame_wlan_link_hook)(bool up);
 static LCK_GRP_DECLARE(fw_grp, "flame-wlan");
 static LCK_MTX_DECLARE(fw_lock, &fw_grp);
 
-#define FW_QLEN         64
+#define FW_QLEN         256             /* 2026-12-28: 64 frames were 1 ms of 802.11ac */
 #define FW_PENDING      INT32_MIN
 static struct {
 	uint16_t type, len;
@@ -121,6 +122,7 @@ void flame_wlan_address(uint8_t address[6]);
 int flame_wlan_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t *pass, unsigned pass_len);
 int flame_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, const uint8_t pmk[32]);
 int flame_wlan_leave(void);
+void flame_wlan_join_address(const uint8_t *address);
 bool flame_wlan_joined(void);
 bool flame_wlan_transmit(const uint8_t *frame, size_t length);
 
@@ -154,6 +156,17 @@ flame_wlan_address(uint8_t address[6])
 	memcpy(address, fw_addr, 6);
 }
 
+/* the address of the next join (NULL: the phone's own); joins are made by one thread, one at a time (redwood_sta.c) */
+static uint8_t fw_join_private, fw_join_address[6];
+void
+flame_wlan_join_address(const uint8_t *address)
+{
+	fw_join_private = address != NULL;
+	if (address != NULL) {
+		memcpy(fw_join_address, address, 6);
+	}
+}
+
 static int
 fw_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, uint8_t kind, const uint8_t *key, unsigned key_len)
 {
@@ -174,6 +187,8 @@ fw_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, uint8_t ki
 	if (key_len) {
 		memcpy(j.key, key, key_len);
 	}
+	j.private_address = fw_join_private;
+	memcpy(j.address, fw_join_address, 6);
 	return fw_request(FW_JOIN, &j, sizeof(j), &fw_join_status, 40);
 }
 
@@ -200,6 +215,14 @@ bool
 flame_wlan_joined(void)
 {
 	return fw_link_up;
+}
+
+/* how it is joined: 0 802.11a/g, 1 n, 2 ac (redwood_apple80211.c) */
+unsigned flame_wlan_phy(void);
+unsigned
+flame_wlan_phy(void)
+{
+	return fw_link_up ? fw_link.phy : 0;
 }
 
 /* the network joined, as the last scan heard it (or by name alone): for a join wland made by itself */
@@ -338,8 +361,8 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		bool first = !fw_ready;
 		memcpy(fw_addr, ((const struct fw_hello *)p)->address, 6);
 		fw_ready = true;
-		printf("flame wlan: the radio is up (%02x:%02x:%02x:%02x:%02x:%02x)%s\n", fw_addr[0], fw_addr[1], fw_addr[2],
-		    fw_addr[3], fw_addr[4], fw_addr[5], first ? ": en0 for wifid" : "");
+		printf("flame wlan: the radio is up (%02x:%02x:%02x:**:**:**)%s\n", fw_addr[0], fw_addr[1], fw_addr[2],
+		    first ? ": en0 for wifid" : "");
 		if (first && flame_wlan_ready_hook != NULL) {
 			flame_wlan_ready_hook();
 		}
@@ -390,8 +413,11 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		lck_mtx_lock(&fw_lock);
 		bool changed = up != fw_link_up;
 		fw_link_up = up;
-		if (up && h.len >= sizeof(fw_link)) {
-			memcpy(&fw_link, p, sizeof(fw_link));
+		uint8_t address[6] = { 0 };
+		if (up && h.len >= FW_LINK_OLD) {
+			bzero(&fw_link, sizeof(fw_link));
+			memcpy(&fw_link, p, h.len < sizeof(fw_link) ? h.len : sizeof(fw_link));
+			memcpy(address, fw_link.address, 6);
 			fw_link_bss_heard = false;
 			for (unsigned i = 0; i < fw_nbss; i++) {
 				if (memcmp(fw_bss[i].bssid, fw_link.bssid, 6) == 0) {
@@ -402,6 +428,9 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			}
 		}
 		lck_mtx_unlock(&fw_lock);
+		if (address[0] | address[1] | address[2] | address[3] | address[4] | address[5]) {
+			redwood_net_set_address(address);       /* before the link is up: DHCP asks with it */
+		}
 		if (changed && flame_wlan_link_hook != NULL) {
 			flame_wlan_link_hook(up);
 		}

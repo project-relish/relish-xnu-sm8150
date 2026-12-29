@@ -268,6 +268,22 @@ redwood_net_link_state(bool up)
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }
 
+/*
+ * 2026-12-28: iOS's private Wi-Fi address. The radio joined with ADDRESS: en0 has it too, or ARP and DHCP would name another one than the frames
+ * come from. The controller in the registry keeps the phone's own (IOMACAddress), which is what iOS shows as the hardware's address.
+ */
+void
+redwood_net_set_address(const uint8_t *address)
+{
+	uint8_t now[ETHER_ADDR_LEN];
+
+	if (net_ifp == NULL || (ifnet_lladdr_copy_bytes(net_ifp, now, sizeof(now)) == 0 && memcmp(now, address, sizeof(now)) == 0)) {
+		return;
+	}
+	const errno_t error = ifnet_set_lladdr(net_ifp, address, ETHER_ADDR_LEN);
+	printf("net: en0 has %s address now (%d)\n", (address[0] & 2) ? "a private" : "the phone's own", error);
+}
+
 /* The interface's own thread: for a link that wants to be asked, and for the minute's line in the log. */
 static void
 net_thread(__unused void *parameter, __unused wait_result_t result)

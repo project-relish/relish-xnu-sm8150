@@ -50,6 +50,8 @@ struct redwood_sta_join {
 	int security;
 	uint8_t pmk[32];                        /* WPA2 with a passphrase: the key made of the passphrase and the name ... */
 	uint8_t passphrase[64], passphrase_length;      /* ... or, if this is not empty, the passphrase itself */
+	bool private_address;                   /* iOS's private address for this network: join with it, not with the radio's own */
+	uint8_t address[6];
 };
 
 enum redwood_sta_phase { REDWOOD_STA_OFF, REDWOOD_STA_IDLE, REDWOOD_STA_SCANNING, REDWOOD_STA_JOINING, REDWOOD_STA_JOINED };
