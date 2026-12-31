@@ -11277,6 +11277,7 @@ OSKext::consumeDeferredKextCollection(kc_kind_t type)
 #pragma mark Profile-Guided-Optimization Support
 #endif
 
+#ifdef __apple_build_version__
 // #include <InstrProfiling.h>
 extern "C" {
 uint64_t __llvm_profile_get_size_for_buffer_internal(
@@ -11303,6 +11304,11 @@ int __llvm_profile_write_buffer_internal(
 	const char *NamesBegin,
 	const char *NamesEnd);
 }
+#else
+/* Relish: these come with Xcode's clang only. A kernel built with another one hands out no profiles. */
+#define __llvm_profile_get_size_for_buffer_internal(...) ((uint64_t)0)
+#define __llvm_profile_write_buffer_internal(...) (-1)
+#endif
 
 static
 void
