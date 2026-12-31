@@ -143,6 +143,7 @@ sweet_rtc_init(void)
  */
 extern int (*PE_halt_restart)(unsigned int type);
 extern void sweet_log_sync(uint32_t ms);
+extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 static uint64_t
 sweet_psci(uint64_t fn)
@@ -156,6 +157,27 @@ sweet_psci(uint64_t fn)
 	return x0;
 }
 
+/*
+ * relish132: a power off has to say so to the PM8150 first. The bootloader leaves it at "warm reset" for when the SoC lets go of PS_HOLD
+ * (rebootbl.c), so without this a power off is a restart. As OnePlus's kernel does (qpnp-power-on.c qpnp_pon_reset_config, msm-poweroff.c):
+ * reset off, more than 10 sleep clocks, the type, reset on. Only written, never read: the keys' reader has this peripheral's read lane.
+ */
+#define PON_PS_HOLD_RST_CTL     0x085au         /* 1 warm reset, 4 shutdown, 7 hard reset */
+#define PON_PS_HOLD_RST_CTL2    0x085bu         /* bit 7: on */
+#define PS_HOLD_PA              0x0c264000u     /* sm8150.dtsi restart@c264000 */
+
+static void
+sweet_pmic_will_shut_down(void)
+{
+	int e0 = sweet_spmi_init();
+	int e1 = e0 ? -1 : sweet_spmi_write(0, PON_PS_HOLD_RST_CTL2, 0x00);
+	delay(500);
+	int e2 = e0 ? -1 : sweet_spmi_write(0, PON_PS_HOLD_RST_CTL, 0x04);
+	int e3 = e0 ? -1 : sweet_spmi_write(0, PON_PS_HOLD_RST_CTL2, 0x80);
+	delay(500);
+	printf("SWEET POWER: PM8150 set to shut down (%d %d %d %d)\n", e0, e1, e2, e3);
+}
+
 static int
 sweet_halt_restart(unsigned int type)
 {
@@ -163,11 +185,22 @@ sweet_halt_restart(unsigned int type)
 	if (type != 0 && type != 1 && type != 3) {
 		return -1;
 	}
+	if (type != 1) {
+		sweet_pmic_will_shut_down();
+	}
 	printf("SWEET POWER: %s through PSCI\n", type == 1 ? "restart" : "power off");
 	sweet_log_sync(1500);           /* relish117: on the disk, so that an ordered restart is told from a reset; was 100 ms, less than the log's second */
 	uint64_t r = sweet_psci(type == 1 ? 0x84000009ull : 0x84000008ull);
 	/* only reached if the firmware refused */
 	printf("SWEET POWER: PSCI %s returned %#llx\n", type == 1 ? "SYSTEM_RESET" : "SYSTEM_OFF", (unsigned long long)r);
+	if (type != 1) {        /* as OnePlus's kernel: let go of PS_HOLD */
+		vm_offset_t hold = ml_io_map(PS_HOLD_PA, 0x1000);
+		if (hold) {
+			*(volatile uint32_t *)hold = 0;
+			__asm__ volatile ("dsb sy" : : : "memory");
+			delay(1000000);
+		}
+	}
 	return -1;
 }
 

@@ -167,6 +167,7 @@ sweet_spmi_write(unsigned sid, unsigned addr, uint8_t value)
 		                                                                               * the front sensor's VANA switch */
 		allowed |= sid == 5 && per == 0xbd && reg >= 0x41 && reg <= 0x47;
 	}
+	allowed |= sid == 0 && (addr == 0x085a || addr == 0x085b);      /* relish132: what the PM8150 does when PS_HOLD drops (sweet_rtc.c, power off) */
 	if (!sp_ready) {
 		return ENXIO;
 	}

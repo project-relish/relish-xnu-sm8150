@@ -2611,6 +2611,17 @@ sweet_ufs_size_bytes(void)
 	return su.ready ? (su.rootfile ? su.rootfile_bytes : su.root_n * UFS_BLOCK) : 0;
 }
 
+/* relish132: for apfs-grow, which has APFS take the room of a root file that was made larger. */
+static int
+sysctl_sweet_root_bytes SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint64_t bytes = sweet_ufs_size_bytes();
+	return SYSCTL_OUT(req, &bytes, sizeof(bytes));
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_root_bytes, CTLTYPE_QUAD | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_sweet_root_bytes, "QU", "size of the disk the root lies on (partition or root file), in bytes");
+
 /*
  * 2026-12-07 (APFS root): byte I/O on the root device (the ufsroot partition, or the root file through its extent
  * map) for SweetAPFSDisk (iokit/Kernel/arm/SweetAPFSTest.cpp), kernel buffers only. Same path as

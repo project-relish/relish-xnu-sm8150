@@ -2861,6 +2861,17 @@ vnode_rele_internal(vnode_t vp, int fmode, int dont_reenter, int locked)
 	}
 
 	if (fmode & FWRITE) {
+#if defined(ARM64_BOARD_CONFIG_SWEET)
+		/*
+		 * relish132: the root is mounted read-write from the start (rootrw=1, vfs_mountroot), which stock iOS never does: nobody counted
+		 * the root disk's vnode as open for writing, but APFS closes it so when it is unmounted. That was a panic at the end of every
+		 * shutdown on an APFS root, after the volume was unmounted: the phone restarted instead of turning off.
+		 */
+		if (vp->v_type == VBLK && vp->v_writecount <= 0) {
+			printf("SWEET VFS: block device closed for writing that was not counted as open for it (the root disk at shutdown)\n");
+			vp->v_writecount = 1;
+		}
+#endif
 		if (--vp->v_writecount < 0) {
 			panic("vnode_rele_ext: vp %p writecount -ve : %d.  v_tag = %d, v_type = %d, v_flag = %x.", vp, vp->v_writecount, vp->v_tag, vp->v_type, vp->v_flag);
 		}
