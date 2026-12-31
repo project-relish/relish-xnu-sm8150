@@ -1305,8 +1305,8 @@ typec_error_recovery(const char *why)
 	count_reset();
 	pd_log("Type-C error recovery %u (%s)", pd.recoveries, why);
 	phy_diag(why);
-	if (pd.recoveries > 2) {
-		set_state(PD_OFF, "2 error recoveries did not help: PD off until the dock is unplugged");
+	if (pd.recoveries > 3) {
+		set_state(PD_OFF, "3 error recoveries did not help: PD off until the dock is unplugged");
 		phy_off();
 		return;
 	}
@@ -1319,7 +1319,7 @@ typec_error_recovery(const char *why)
 	pd.owns = true;
 	vbus(false);
 	(void)wr_logged(TC_MODE_CFG, (uint8_t)(mode | 1u), "Type-C port disabled (error recovery)");
-	IOSleep(150);
+	IOSleep(pd.recoveries >= 3 ? 3000 : 150);        /* relish120: the last one long enough for a dock with a charge of its own to lose power */
 	(void)wr_logged(TC_MODE_CFG, (uint8_t)(mode & ~1u), "Type-C port enabled again");
 	pd.owns = false;                                 /* SweetBattery turns VBUS on again when the dock attaches */
 	unsigned keep = pd.recoveries;

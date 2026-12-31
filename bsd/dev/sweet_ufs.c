@@ -2211,11 +2211,165 @@ sweet_log_position(void)
 	return os_atomic_load(&sweet_log_total, relaxed);
 }
 
+#define SWEET_TRY_MAGIC         0x31595254u     /* "TRY1" */
+#define SWEET_TRY_TEXT          3500u
 struct sweet_log_header {
 	char magic[8];
 	uint32_t version, size;
 	uint64_t total, seq;
+	/* relish117 (sweet_try): nothing else reads past seq */
+	uint32_t try_magic, try_n, try_open, try_len;
+	char try_text[SWEET_TRY_TEXT];
 };
+_Static_assert(sizeof(struct sweet_log_header) <= UFS_BLOCK, "one block");
+
+/*
+ * relish117: macOS resets the phone a second or two after WindowServer's first frame, without a panic (2026-12-29). The kernel looks for the cause
+ * itself: a macOS boot that does not reach 90 s has failed, and the next one leaves something out (sweet_try_skips). The number, whether the last
+ * boot was still under way when it ended, and the last lines of each failed boot are kept in the log's header block, which iOS hands on
+ * unchanged. kern.sweet_try shows it; writing N starts at N again (0: nothing left out, the looking is off).
+ */
+#define SWEET_TRY_MAX           4u
+#define SWEET_TRY_OK_S          90u
+static uint32_t sweet_try_n = 0, sweet_try_open, sweet_try_len; /* relish128: 0, nothing left out: what reset macOS was an instruction (MakeInc.def) */
+static char sweet_try_text[SWEET_TRY_TEXT];
+static const char *const sweet_try_what[SWEET_TRY_MAX + 1] = {
+	"nothing left out", "no hardware cursor on the panel", "no GPU copies nor hardware cursor on the panel",
+	"no /dev/pmem (no Wi-Fi, sound, Bluetooth)", "no GPU copies on the panel, no /dev/pmem",
+};
+/* what: 1 the panel's hardware cursor, 2 its GPU copies, 3 /dev/pmem */
+bool sweet_try_skips(int what);
+bool
+sweet_try_skips(int what)
+{
+#if XNU_TARGET_OS_OSX
+	switch (what) {
+	case 1: return sweet_try_n == 1 || sweet_try_n == 2 || sweet_try_n == 4;
+	case 2: return sweet_try_n == 2 || sweet_try_n == 4;
+	case 3: return sweet_try_n >= 3;
+	}
+#else
+#pragma unused(what)
+#endif
+	return false;
+}
+
+/* a line that is on the disk before what comes after it: for steps that may take the phone down. macOS's first minutes only, 60 at most. */
+void sweet_log_sync(uint32_t ms);
+/* relish125: the steps on the disk in a running macOS, too */
+static int sweet_mark_on;
+SYSCTL_INT(_kern, OID_AUTO, sweet_marks, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_mark_on, 0, "macOS: note the steps of the display's GPU path on the disk (60 a start)");
+void sweet_mark(const char *what, uint64_t a, uint64_t b);
+void
+sweet_mark(const char *what, uint64_t a, uint64_t b)
+{
+#if XNU_TARGET_OS_OSX
+	static uint32_t _Atomic n;
+	if ((sweet_try_open || sweet_mark_on) && os_atomic_inc(&n, relaxed) <= 60) {
+		printf("SWEET MARK: %s %#llx %#llx\n", what, a, b);
+		sweet_log_sync(1000);           /* relish125: 200 ms were not always enough while macOS starts */
+	}
+#else
+#pragma unused(what, a, b)
+#endif
+}
+
+static void
+sweet_try_add(const char *s, uint32_t n)
+{
+	if (n > SWEET_TRY_TEXT - 1) {
+		s += n - (SWEET_TRY_TEXT - 1);
+		n = SWEET_TRY_TEXT - 1;
+	}
+	if (sweet_try_len + n > SWEET_TRY_TEXT - 1) {           /* the oldest goes */
+		const uint32_t cut = sweet_try_len + n - (SWEET_TRY_TEXT - 1);
+		memmove(sweet_try_text, sweet_try_text + cut, sweet_try_len - cut);
+		sweet_try_len -= cut;
+	}
+	memcpy(sweet_try_text + sweet_try_len, s, n);
+	sweet_try_len += n;
+	sweet_try_text[sweet_try_len] = 0;
+}
+
+/* the header of the boot before, and the end of its log */
+static void
+sweet_try_begin(const struct sweet_log_header *h, const char *log, uint32_t len)
+{
+	char line[160];
+	if (h != NULL && h->try_magic == SWEET_TRY_MAGIC && h->try_n <= SWEET_TRY_MAX && h->try_len < SWEET_TRY_TEXT) {
+		sweet_try_n = h->try_n;
+		sweet_try_open = h->try_open != 0;
+		sweet_try_len = h->try_len;
+		memcpy(sweet_try_text, h->try_text, h->try_len);
+		if (sweet_try_open && sweet_try_n != 0) {
+			const uint32_t tail = MIN(len, 700u);
+			int k = snprintf(line, sizeof(line), "\n== macOS try %u FAILED (%s); its last lines:\n", sweet_try_n, sweet_try_what[sweet_try_n]);
+			sweet_try_add(line, (uint32_t)k);
+			sweet_try_add(log + len - tail, tail);
+			sweet_try_n = sweet_try_n < SWEET_TRY_MAX ? sweet_try_n + 1 : 1;
+		}
+	}
+	sweet_try_open = 0;
+#if XNU_TARGET_OS_OSX
+	sweet_try_open = sweet_try_n != 0;
+	printf("SWEET TRY: macOS try %u: %s\n", sweet_try_n, sweet_try_what[sweet_try_n]);
+#endif
+}
+
+/* the log's thread, every second: macOS has been up long enough */
+static void
+sweet_try_tick(void)
+{
+	uint64_t ns = 0;
+	if (!sweet_try_open) {
+		return;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);         /* the clock starts with the boot loader's: not later than this kernel */
+	static uint64_t first;
+	if (first == 0) {
+		first = ns;
+	}
+	if (ns - first >= SWEET_TRY_OK_S * NSEC_PER_SEC) {
+		char line[128];
+		sweet_try_open = 0;
+		int k = snprintf(line, sizeof(line), "\n== macOS try %u OK, up %u s (%s)\n", sweet_try_n, SWEET_TRY_OK_S, sweet_try_what[sweet_try_n]);
+		sweet_try_add(line, (uint32_t)k);
+		printf("SWEET TRY: macOS try %u is up for %u s: it stays this way\n", sweet_try_n, SWEET_TRY_OK_S);
+	}
+}
+
+static int
+sysctl_sweet_try SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	if (req->newptr != USER_ADDR_NULL) {
+		char c[4] = "";
+		int err = SYSCTL_IN(req, c, MIN(req->newlen, sizeof(c) - 1));
+		if (err != 0) {
+			return err;
+		}
+		if (c[0] < '0' || c[0] > '0' + (int)SWEET_TRY_MAX) {
+			return EINVAL;
+		}
+		sweet_try_n = (uint32_t)(c[0] - '0');
+		sweet_try_open = 0;             /* from the next macOS boot on */
+		sweet_try_len = 0;
+		printf("SWEET TRY: the next macOS boot is try %u\n", sweet_try_n);
+		sweet_log_sync(1500);
+		return 0;
+	}
+	char *s = kalloc_data(SWEET_TRY_TEXT + 256, Z_WAITOK | Z_ZERO);
+	if (s == NULL) {
+		return ENOMEM;
+	}
+	snprintf(s, SWEET_TRY_TEXT + 256, "macOS try %u (%s)%s\n%s", sweet_try_n, sweet_try_what[sweet_try_n], sweet_try_open ? ", not judged yet" : "",
+	    sweet_try_text);
+	int err = SYSCTL_OUT(req, s, strlen(s) + 1);
+	kfree_data(s, SWEET_TRY_TEXT + 256);
+	return err;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_try, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_try, "A",
+    "relish117: what macOS leaves out to stay up, and how its boots ended");
 
 static uint64_t _Atomic sweet_log_flushed;
 static bool sweet_log_running;
@@ -2267,12 +2421,19 @@ sweet_log_write_pending(uint64_t total)
 			pos += (uint64_t)(blk + n) * UFS_BLOCK - off;
 		}
 		if (!error) {
-			struct sweet_log_header h = {
-				.magic = { 'S', 'W', 'E', 'E', 'T', 'L', 'O', 'G' },
-				.version = 1, .size = SWEET_LOG_SIZE, .total = total, .seq = ++sweet_log_wr_seq,
-			};
+			static struct sweet_log_header h;       /* sweet_ufs_lock is held */
+			memcpy(h.magic, "SWEETLOG", 8);
+			h.version = 1;
+			h.size = SWEET_LOG_SIZE;
+			h.total = total;
+			h.seq = ++sweet_log_wr_seq;
+			h.try_magic = SWEET_TRY_MAGIC;
+			h.try_n = sweet_try_n;
+			h.try_open = sweet_try_open;
+			h.try_len = sweet_try_len;
 			bzero(bounce, UFS_BLOCK);
-			memcpy(bounce, &h, sizeof(h));
+			memcpy(bounce, &h, offsetof(struct sweet_log_header, try_text));
+			memcpy((char *)bounce + offsetof(struct sweet_log_header, try_text), sweet_try_text, sweet_try_len);
 			error = ufs_write_blocks(base, 1);
 		}
 		if (!error) {
@@ -2294,6 +2455,7 @@ sweet_log_thread(__unused void *arg, __unused wait_result_t wr)
 	    su.log_base ? su.log_base : su.first_block + su.nblocks - SWEET_LOG_BLOCKS,
 	    su.log_base ? "LUN tail, below the boot menu block" : "end of the root partition");
 	for (;;) {
+		sweet_try_tick();
 		(void)tsleep(&sweet_log_chan, PZERO, "sweetlog", hz * (int)sweet_log_secs);
 		uint64_t total = os_atomic_load(&sweet_log_total, relaxed);
 		if (total == sweet_log_wr_flushed) {
@@ -2343,13 +2505,14 @@ sweet_log_read_prev(void)
 {
 	uint64_t base = su.log_base ? su.log_base : su.first_block + su.nblocks - SWEET_LOG_BLOCKS;
 	void *bounce = (void *)(su.dma + DMA_BOUNCE);
-	struct sweet_log_header h;
+	static struct sweet_log_header h;               /* once, before the writer starts */
 	lck_mtx_lock(&sweet_ufs_lock);
 	int error = ufs_read_blocks(base, 1);
 	memcpy(&h, bounce, sizeof(h));
 	if (error || memcmp(h.magic, "SWEETLOG", 8) != 0 || h.size != SWEET_LOG_SIZE || h.total == 0) {
 		lck_mtx_unlock(&sweet_ufs_lock);
 		printf("SWEET LOG: no previous log on disk (error %d)\n", error);
+		sweet_try_begin(NULL, NULL, 0);
 		return;
 	}
 	uint32_t want = (uint32_t)MIN(h.total, (uint64_t)SWEET_LOG_PREV_MAX);
@@ -2373,11 +2536,13 @@ sweet_log_read_prev(void)
 			kfree_data(buf, want + 1);
 		}
 		printf("SWEET LOG: previous log not read (error %d)\n", error);
+		sweet_try_begin(&h, "", 0);
 		return;
 	}
 	sweet_log_prev = buf;
 	sweet_log_prev_len = want;
 	printf("SWEET LOG: previous boot's last %u KiB kept (sysctl kern.sweet_log_prev)\n", want >> 10);
+	sweet_try_begin(&h, buf, want);
 }
 
 static int

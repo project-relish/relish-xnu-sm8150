@@ -912,16 +912,24 @@ SweetHIDPointer::start(IOService *provider)
 	return true;
 }
 
-void
-SweetHIDPointer::point(IOFixed nx, IOFixed ny, int px, int py, bool down, bool was)
+/* how the desktop lies on the panel: boot-arg sweetfb_rot (default 1, landscape), as SweetFramebuffer.cpp */
+static int
+sweet_hid_rot(void)
 {
-	/* 2026-11-22: the screen is turned by boot-arg sweetfb_rot (SweetFramebuffer.cpp, default 1): so is the pointer */
 	static int rot = -1;
 	if (rot < 0) {
 		uint32_t r = 1;
 		(void)PE_parse_boot_argn("sweetfb_rot", &r, sizeof(r));
 		rot = (r == 0 || r == 3) ? (int)r : 1;
 	}
+	return rot;
+}
+
+void
+SweetHIDPointer::point(IOFixed nx, IOFixed ny, int px, int py, bool down, bool was)
+{
+	/* 2026-11-22: the screen is turned by boot-arg sweetfb_rot (SweetFramebuffer.cpp, default 1): so is the pointer */
+	const int rot = sweet_hid_rot();
 	const IOFixed one = 0x10000;
 	IOFixed rx = nx, ry = ny;
 	if (rot == 1) {
@@ -966,12 +974,7 @@ SweetHIDPointer::point(IOFixed nx, IOFixed ny, int px, int py, bool down, bool w
 void
 SweetHIDPointer::toScreen(IOFixed nx, IOFixed ny, int64_t *sx, int64_t *sy)
 {
-	static int rot = -1;
-	if (rot < 0) {
-		uint32_t r = 1;
-		(void)PE_parse_boot_argn("sweetfb_rot", &r, sizeof(r));
-		rot = (r == 0 || r == 3) ? (int)r : 1;
-	}
+	const int rot = sweet_hid_rot();
 	const IOFixed one = 0x10000;
 	IOFixed rx = nx, ry = ny;
 	if (rot == 1) {
@@ -1256,8 +1259,7 @@ const struct pad_out SweetHIDPointer::sPadOut = {
 void
 SweetHIDPointer::padUnits(void)
 {
-	uint32_t rot = 1;
-	(void)PE_parse_boot_argn("sweetfb_rot", &rot, sizeof(rot));
+	const int rot = sweet_hid_rot();
 	fGesture.unit_x = PAD_PX(fScreenW) * 35 / (rot == 0 ? 71 : 154);
 	fGesture.unit_y = PAD_PX(fScreenH) * 35 / (rot == 0 ? 154 : 71);
 }
@@ -1342,6 +1344,16 @@ SweetHIDPointer::toggleMode(void)
 	fModeLatch = true;
 	tick();
 	IOLog("SWEET HID: five fingers: touch is now a %s\n", fPad ? "trackpad" : "touchscreen");
+}
+
+/* relish118: the desktop's size, the pointer's bounds, wherever it is shown */
+extern "C" void sweet_hid_set_screen(uint32_t rot, uint32_t width, uint32_t height);
+extern "C" void
+sweet_hid_set_screen(__unused uint32_t rot, uint32_t width, uint32_t height)
+{
+	if (gSweetPointer != NULL) {
+		gSweetPointer->setClamshell(true, width, height);
+	}
 }
 
 extern "C" void

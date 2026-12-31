@@ -142,6 +142,7 @@ sweet_rtc_init(void)
  * (kPEPanicRestartCPU etc. still return -1). Boot-arg sweetpower=0: as before.
  */
 extern int (*PE_halt_restart)(unsigned int type);
+extern void sweet_log_sync(uint32_t ms);
 
 static uint64_t
 sweet_psci(uint64_t fn)
@@ -163,7 +164,7 @@ sweet_halt_restart(unsigned int type)
 		return -1;
 	}
 	printf("SWEET POWER: %s through PSCI\n", type == 1 ? "restart" : "power off");
-	delay(100000);                  /* let the persistent log thread write the line (ufslogsecs) */
+	sweet_log_sync(1500);           /* relish117: on the disk, so that an ordered restart is told from a reset; was 100 ms, less than the log's second */
 	uint64_t r = sweet_psci(type == 1 ? 0x84000009ull : 0x84000008ull);
 	/* only reached if the firmware refused */
 	printf("SWEET POWER: PSCI %s returned %#llx\n", type == 1 ? "SYSTEM_RESET" : "SYSTEM_OFF", (unsigned long long)r);

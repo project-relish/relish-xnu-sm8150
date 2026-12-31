@@ -43,6 +43,7 @@ int sweet_mdpvid_ready(void);           /* 1: the SMMU bank is up and the panel'
 uint32_t sweet_mdpvid_map(unsigned slot, const uint64_t *pa4k, uint32_t n);     /* IOVA, 0: no */
 uint32_t sweet_mdpvid_stage(const struct sweet_mdpvid *v, int ui);      /* registers written; the CTL0 FLUSH bits to add */
 void sweet_mdpvid_panic(void);
+uint32_t sweet_mdp_window(unsigned first, const uint64_t *pa4k, uint32_t n);    /* relish123: ordinary memory for the display to read, in a row, from slot first on; 0: no */
 int sweet_mdp_clock(int fast);          /* 460 MHz with MMCX at NOM (1) or 345 (0); 0: done */
 int sweet_mmcx_vote(unsigned client, unsigned corner);  /* sweet_venus.c: 0 Venus, 1 the display; the higher wins */
 #ifdef __cplusplus

@@ -48,6 +48,7 @@ extern char sweet_scaler_mdp_why[96];   /* SweetM2Scaler.cpp: why the last reque
 #define INTR_WB2        (1u << 4)
 #define CLK_VIG2        0x12bcu         /* MDP top 0x2bc, bit 0 */
 #define CLK_WB2         0x13b8u         /* MDP top 0x3b8, bit 24 */
+#define CTL1            0x2200u         /* the monitor's (dpaux) */
 #define CTL2            0x2400u
 #define VIG2            0x9000u
 #define CSC             (VIG2 + 0x1a00u)
@@ -591,8 +592,40 @@ sweet_mdpwb_begin(void)
 		lck_mtx_unlock(&mw_lock);
 		return ENODEV;
 	}
+	/* relish123: a monitor on DisplayPort is drawn by the same mixer (LM2, under CTL1): the scaler's work goes to the CPU meanwhile */
+	if (mrd(CTL1 + 0xf4) != 0 && mrd(CTL1 + 0x08) != 0) {
+		lck_mtx_unlock(&mw_lock);
+		return EBUSY;
+	}
 	g_next = 0;
 	return 0;
+}
+
+/*
+ * relish123: memory from anywhere for the display to read, n 4 KiB pages in a row at the address returned (0: no). It lies where the video layer's
+ * surfaces go, from slot 0: for macOS, whose video is no layer of its own.
+ */
+uint32_t
+sweet_mdp_window(unsigned first, const uint64_t *pa4k, uint32_t n)
+{
+	uint32_t at = 0;
+	if (n == 0 || first >= SWEET_MDPVID_SLOTS || n > VID_PAGES - (uint64_t)first * SWEET_MDPVID_PAGES) {
+		return 0;
+	}
+	if (sweet_mdpwb_begin() == 0) {
+		sweet_mdpwb_end();
+	}
+	for (unsigned slot = 0; slot * SWEET_MDPVID_PAGES < n; slot++) {
+		const uint32_t from = slot * SWEET_MDPVID_PAGES, left = n - from;
+		const uint32_t v = sweet_mdpvid_map(first + slot, pa4k + from, left > SWEET_MDPVID_PAGES ? SWEET_MDPVID_PAGES : left);
+		if (v == 0) {
+			return 0;
+		}
+		if (slot == 0) {
+			at = v;
+		}
+	}
+	return at;
 }
 
 uint32_t
@@ -939,6 +972,16 @@ sweet_mdpvid_map(unsigned slot, const uint64_t *pa4k, uint32_t n)
 	uint64_t *l3 = (uint64_t *)(g_tab + TAB_L3) + first;
 	for (uint32_t i = 0; i < SWEET_MDPVID_PAGES; i++) {
 		l3[i] = i < n ? (pa4k[i] & ~0xfffull) | R_PAGE : 0;
+	}
+	/* relish123: 64 KiB in one piece are one entry of the bank's TLB (the contiguous hint) */
+	for (uint32_t i = 0; i + 16 <= n; i += 16) {
+		bool run = (pa4k[i] & 0xffffull) == 0;
+		for (uint32_t k = 1; k < 16 && run; k++) {
+			run = pa4k[i + k] == pa4k[i] + ((uint64_t)k << 12);
+		}
+		for (uint32_t k = 0; k < 16 && run; k++) {
+			l3[i + k] |= 1ull << 52;
+		}
 	}
 	CleanPoC_DcacheRegion((vm_offset_t)l3, SWEET_MDPVID_PAGES * 8);
 	__builtin_arm_dsb(0xf);

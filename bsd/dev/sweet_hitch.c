@@ -19,6 +19,7 @@
  *   S pid name tid how count pc lr ret...                                         (stacks seen, most often first)
  *   M free wanted wanted_privileged lowest_free target                              (memory pages, now and while it was late)
  *   K tid hint event pc...           (relish59: what the main and the swapping thread were blocked on, 60 and 400 ms in)
+ *   G ms:frames ...                         (relish129, once, after the first line: frames by the time since the one before)
  *   N tid name                                                             (the kernel threads named in C and W)
  *   P pid name slide mach_header, then "img LOAD PATH" lines                      (once a process, to name addresses)
  * MIT.
@@ -81,6 +82,8 @@ static uint32_t hq_put, hq_get;
 static uint32_t h_ms = 25, h_swap_tid, h_touches, h_touches_at_swap;
 static uint64_t h_last_swap, h_last_touch;
 static uint64_t h_frames, h_late, h_kept, h_quiet, h_long, h_lost;
+static uint32_t h_hist[41];             /* relish129: frames by the whole ms since the one before; [40]: 40 and more */
+static bool h_mac;                      /* relish129: macOS: WindowServer is watched, and no touch is needed (a window moves by itself) */
 static int h_started, h_chan;
 static lck_grp_t *h_grp;
 static lck_mtx_t *h_lock;                       /* the log */
@@ -155,6 +158,7 @@ sweet_hitch_swap(uint64_t now)
 	h_frames++;
 	if (last != 0 && now > last) {
 		const uint32_t gap = us(now - last);
+		h_hist[MIN(gap / 1000u, 40u)]++;
 		if (gap >= h_ms * 1000u) {
 			h_late++;
 			if (gap > 2000000u) {
@@ -189,6 +193,11 @@ h_find(proc_t p, __unused void *arg)
 		h_sb = proc_pid(p);
 	} else if (strcmp(name, "backboardd") == 0) {
 		h_bb = proc_pid(p);
+	} else if (strcmp(name, "WindowServer") == 0) {
+		h_bb = proc_pid(p);
+		h_mac = true;
+	} else if (strcmp(name, "macos-moves") == 0) {
+		h_sb = proc_pid(p);
 	}
 	return PROC_RETURNED;
 }
@@ -667,7 +676,7 @@ h_thread_main(__unused void *arg, __unused wait_result_t wr)
 		while (hq_get != __atomic_load_n(&hq_put, __ATOMIC_ACQUIRE)) {
 			const uint64_t from = hq[hq_get % 16].from, to = hq[hq_get % 16].to;
 			__atomic_store_n(&hq_get, hq_get + 1, __ATOMIC_RELEASE);
-			if (from > h_last_touch && from - h_last_touch > near) {
+			if (!h_mac && from > h_last_touch && from - h_last_touch > near) {
 				h_quiet++;              /* nobody was touching it */
 			} else {
 				h_record(from, to);
@@ -679,7 +688,7 @@ h_thread_main(__unused void *arg, __unused wait_result_t wr)
 		}
 		now = mach_absolute_time();
 		const uint64_t last = h_last_swap, touch = h_last_touch;
-		if (touch == 0 || (now > touch && now - touch > near)) {
+		if (!h_mac && (touch == 0 || (now > touch && now - touch > near))) {
 			h_wait_ms(20);
 			continue;
 		}
@@ -760,6 +769,7 @@ sysctl_sweet_hitch SYSCTL_HANDLER_ARGS
 		h_nnamed = 0;
 		h_run++;
 		h_frames = h_late = h_kept = h_quiet = h_long = h_lost = 0;
+		bzero(h_hist, sizeof(h_hist));
 		h_last_swap = 0;
 		h_ms = v == 1 ? 25 : (uint32_t)v;
 		lck_mtx_unlock(h_lock);
@@ -787,6 +797,17 @@ sysctl_sweet_hitch_log SYSCTL_HANDLER_ARGS
 	    "lost %llu; log %u bytes%s\n", sweet_hitch_on ? "on" : "off", h_ms, h_frames, h_late, h_kept, h_quiet, h_long, h_lost,
 	    h_len, h_full ? " FULL" : "");
 	int error = SYSCTL_OUT(req, s, strlen(s));
+	/* G: ms since the frame before:frames */
+	int k = snprintf(s, sizeof(s), "G");
+	for (int i = 0; i <= 40; i++) {
+		if (h_hist[i] != 0 && k < (int)sizeof(s) - 20) {
+			k += snprintf(s + k, sizeof(s) - (size_t)k, " %d:%u", i, h_hist[i]);
+		}
+	}
+	strlcat(s, "\n", sizeof(s));
+	if (error == 0) {
+		error = SYSCTL_OUT(req, s, strlen(s));
+	}
 	if (error == 0) {
 		error = SYSCTL_OUT(req, h_log, h_len + 1);
 	}

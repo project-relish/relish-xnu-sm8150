@@ -93,7 +93,9 @@ MACHINE_FLAGS_ARM64_T8132 = -DARM64_BOARD_CONFIG_T8132			-mcpu=apple-m4
 MACHINE_FLAGS_ARM64_T8142 = -DARM64_BOARD_CONFIG_T8142 			-mcpu=apple-m4+memtag+predres2
 
 MACHINE_FLAGS_ARM64_VMAPPLE = -DARM64_BOARD_CONFIG_VMAPPLE              -march=armv8.5a+sme2
-MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET -march=armv8.2-a+crypto
+# relish127: what the Kryo 485 does not have, taken away by name: clang goes by the M1 underneath whatever -march says ("+nosha3" there changes nothing),
+# and made eor3 of a parity loop in the display's code: the kernel died on it without a word (scripts/check-cpu-insns.sh of ProjectRelish looks for them)
+MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET -march=armv8.2-a+crypto -Xclang -target-feature -Xclang -sha3 -Xclang -target-feature -Xclang -rcpc-immo -Xclang -target-feature -Xclang -flagm -Xclang -target-feature -Xclang -jsconv -Xclang -target-feature -Xclang -complxnum -Xclang -target-feature -Xclang -fp16fml
 
 
 #

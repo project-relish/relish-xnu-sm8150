@@ -104,6 +104,8 @@ struct pmem_map {
 #define PMEM_MAP_LOW    0x100000ull     /* nothing below this is ever mapped into a process */
 extern int sweet_pmem_map_user(uint64_t pa, uint64_t size, uint64_t *uaddr);
 extern void sweet_log_sync(uint32_t ms);
+extern bool sweet_try_skips(int what);         /* relish117, bsd/dev/sweet_ufs.c */
+extern void sweet_mark(const char *what, uint64_t a, uint64_t b);
 
 /* sysctl kern.sweet_log_sync=MS: write the console log to the partition now and wait up to MS (tools/pmemtest) */
 static int
@@ -408,6 +410,10 @@ pm_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 static int
 pm_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
 {
+	if (sweet_try_skips(3)) {
+		return ENXIO;
+	}
+	sweet_mark("pmem opened by pid", (uint64_t)proc_selfpid(), 0);
 	return 0;
 }
 
@@ -543,6 +549,7 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 		break;
 	}
 	case PMEM_SMC:
+		sweet_mark("pmem smc", ((struct pmem_smc *)data)->x[0], ((struct pmem_smc *)data)->x[2]);
 		pm_smc((struct pmem_smc *)data);
 		break;
 	case PMEM_LIST: {
@@ -584,6 +591,7 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 		struct pmem_rpmh *r = (struct pmem_rpmh *)data;
 		r->res[sizeof(r->res) - 1] = 0;
 		lck_mtx_unlock(&sweet_pmem_lock);       /* waits up to 100 ms; not under our lock */
+		sweet_mark(r->res, r->offset[0], r->value[0]);
 		err = sweet_rpmh_write(r->res, r->n, r->offset, r->value);
 		printf("SWEET PMEM: rpmh %s %u cmds (%#x=%u ...) -> %d\n", r->res, r->n, r->offset[0], r->value[0], err);
 		return err;

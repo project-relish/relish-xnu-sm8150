@@ -2706,9 +2706,23 @@ redwood_gpu_mapped(void)
 	}
 }
 
+/* relish124: what was taken out of the GPU's address space lately, for the report of a reset */
+#define GPU_UNMAPS      512
+static struct {
+	uint64_t at, bytes, when;
+	int pid;
+} gpu_unmaps[GPU_UNMAPS];
+static uint32_t gpu_unmaps_n;
+extern int proc_selfpid(void);
+
 void
 redwood_gpu_unmap(uint64_t address, uint64_t size)
 {
+	const uint32_t u = __atomic_fetch_add(&gpu_unmaps_n, 1, __ATOMIC_RELAXED) % GPU_UNMAPS;
+	gpu_unmaps[u].at = address;
+	gpu_unmaps[u].bytes = size;
+	gpu_unmaps[u].when = mach_absolute_time();
+	gpu_unmaps[u].pid = proc_selfpid();
 	for (uint64_t off = 0; off < size; off += 0x1000ull) {
 		uint64_t *t = be_l3_for(address + off, false);
 		if (t != NULL) {
@@ -2744,6 +2758,38 @@ be_emit(uint32_t v)
 {
 	((volatile uint32_t *)(gpumem + GPUMEM_RB))[be_wptr % RB_DWORDS] = v;
 	be_wptr++;
+}
+
+/* the last jobs: whose, and (relish124) where in the ring, so that a reset can queue them again. More than fit in the ring (13 dwords a job at least) */
+#define SWEET_GPU_HIST  1024
+static struct {
+	uint32_t fence, pid, n, dwords;
+	uint32_t ring_at, ring_n;       /* the first ring dword (counted as be_wptr) and how many, without the fence's five */
+	uint64_t iova;
+} sweet_gpu_hist[SWEET_GPU_HIST];
+
+/* gpu_be_lock held; before the fence is emitted. ring_at: be_wptr before the job's first dword */
+static void
+sweet_gpu_hist_note(uint32_t fence, const uint64_t *iova, const uint32_t *dwords, unsigned n, uint32_t ring_at)
+{
+	unsigned i = fence % SWEET_GPU_HIST;
+	sweet_gpu_hist[i].fence = fence;
+	sweet_gpu_hist[i].pid = (uint32_t)proc_selfpid();
+	sweet_gpu_hist[i].n = n;
+	sweet_gpu_hist[i].dwords = n ? dwords[0] : 0;
+	sweet_gpu_hist[i].iova = n ? iova[0] : 0;
+	sweet_gpu_hist[i].ring_at = ring_at;
+	sweet_gpu_hist[i].ring_n = be_wptr - ring_at;
+}
+
+static void
+be_emit_fence(uint32_t fence)
+{
+	be_emit(pkt7(70, 4));
+	be_emit(0x4u | 0x80000000u);                   /* CACHE_FLUSH_TS | IRQ */
+	be_emit((uint32_t)GVA_FENCEMEM);
+	be_emit((uint32_t)(GVA_FENCEMEM >> 32));
+	be_emit(fence);
 }
 
 /* Match Linux a6xx_fenced_write() for CP_RB_WPTR. The GMU can drop this
@@ -2804,6 +2850,7 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
 		lck_mtx_unlock(gpu_be_lock);
 		return 0;
 	}
+	const uint32_t ring_at = be_wptr;
 	for (uint32_t i = 0; i < count; i++) {
 		be_emit(pkt7(63, 3));
 		be_emit((uint32_t)addresses[i]);
@@ -2814,11 +2861,8 @@ redwood_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t co
 		be_seqno = 1;
 	}
 	uint32_t fence = be_seqno;
-	be_emit(pkt7(70, 4));
-	be_emit(0x4u | 0x80000000u);                   /* CACHE_FLUSH_TS | IRQ */
-	be_emit((uint32_t)GVA_FENCEMEM);
-	be_emit((uint32_t)(GVA_FENCEMEM >> 32));
-	be_emit(fence);
+	sweet_gpu_hist_note(fence, addresses, words, count, ring_at);
+	be_emit_fence(fence);
 	flush_dcache64((addr64_t)(gpumem + GPUMEM_RB), RB_SIZE, FALSE);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	(void)be_publish_wptr(be_wptr % RB_DWORDS);
@@ -2886,22 +2930,6 @@ sweet_gpu_done_fence(void)
  */
 extern int proc_selfpid(void);
 extern void proc_name(int pid, char *buf, int size);
-#define SWEET_GPU_HIST  128
-static struct {
-	uint32_t fence, pid, n, dwords;
-	uint64_t iova;
-} sweet_gpu_hist[SWEET_GPU_HIST];
-
-static void
-sweet_gpu_hist_note(uint32_t fence, const uint64_t *iova, const uint32_t *dwords, unsigned n)
-{
-	unsigned i = fence % SWEET_GPU_HIST;
-	sweet_gpu_hist[i].fence = fence;
-	sweet_gpu_hist[i].pid = (uint32_t)proc_selfpid();
-	sweet_gpu_hist[i].n = n;
-	sweet_gpu_hist[i].dwords = n ? dwords[0] : 0;
-	sweet_gpu_hist[i].iova = n ? iova[0] : 0;
-}
 
 static uint32_t sweet_gpu_hang_seen_done, sweet_gpu_hang_reported, sweet_gpu_hang_reports;
 static uint64_t sweet_gpu_hang_since;
@@ -2917,6 +2945,9 @@ static uint64_t sweet_gpu_hang_since;
  * at 0. The stuck job and every job queued behind it are dropped: the fence page gets the last queued fence, so
  * their waiters return (their pictures are whatever was drawn). If the restart fails, the backend stops taking
  * work (submits return 0: clients fail instead of the phone freezing) and the display falls back to the CPU.
+ * relish124: only the stuck job is dropped, as msm does it; those behind it are queued again. Opening Maps on macOS reset the GPU twice, and
+ * some fifty jobs of WindowServer's went with it: it took those pieces of its picture for drawn, and they stayed without the Dock. A program
+ * whose job was stuck in the last 2 s as well loses its queued ones too (each would take another half second).
  * GMU, SMMU, page tables and GPU memory are not touched.
  */
 static uint32_t sweet_gpu_recover_ms = 0xffffffffu;   /* not read yet */
@@ -2996,6 +3027,85 @@ be_ring_run_shadow(unsigned w, unsigned ms_max)
 	return false;
 }
 
+static uint32_t be_again[RB_DWORDS];
+#define GPU_RESETS      8
+static char gpu_reset_note[GPU_RESETS][256];
+
+/* gpu_be_lock held; before the ring is written anew: the jobs behind the stuck one into be_again. Returns how many dwords */
+static uint32_t
+be_keep_queued(uint32_t done, uint32_t last, uint32_t *kept, uint32_t *dropped)
+{
+	static uint32_t bad_pid;
+	static uint64_t bad_at;
+	const unsigned b = (done + 1) % SWEET_GPU_HIST;
+	const uint32_t pid = sweet_gpu_hist[b].fence == done + 1 ? sweet_gpu_hist[b].pid : 0;
+	const uint64_t now = mach_absolute_time();
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(now - bad_at, &ns);
+	const bool twice = pid != 0 && pid == bad_pid && ns < 2000000000ull;
+	bad_pid = pid;
+	bad_at = now;
+	*kept = *dropped = 0;
+	uint32_t at = 0;
+	for (uint32_t f = done + 2; (int32_t)(last - f) >= 0; f++) {
+		const unsigned i = f % SWEET_GPU_HIST;
+		const uint32_t n = sweet_gpu_hist[i].ring_n;
+		/* room: this job and its fence, and 5 dwords for each fence after it; the ring's start is taken by the CP's own (< 64) */
+		const uint64_t rest = 5ull * (last - f + 1);
+		if (sweet_gpu_hist[i].fence == f && !(twice && sweet_gpu_hist[i].pid == pid) && at + n + rest <= RB_DWORDS - 64u) {
+			for (uint32_t k = 0; k < n; k++) {
+				be_again[at++] = ((volatile uint32_t *)(gpumem + GPUMEM_RB))[(sweet_gpu_hist[i].ring_at + k) % RB_DWORDS];
+			}
+			(*kept)++;
+		} else {
+			(*dropped)++;
+			if (at + rest > RB_DWORDS - 64u) {
+				continue;       /* the last fence counts for all before it */
+			}
+		}
+		be_again[at++] = pkt7(70, 4);
+		be_again[at++] = 0x4u | 0x80000000u;    /* CACHE_FLUSH_TS | IRQ */
+		be_again[at++] = (uint32_t)GVA_FENCEMEM;
+		be_again[at++] = (uint32_t)(GVA_FENCEMEM >> 32);
+		be_again[at++] = f;
+	}
+	return at;
+}
+
+/* for kern.sweet_gpu_stuck: whose job, what it could not reach, and who had taken that away */
+static void
+gpu_reset_noted(uint32_t n, uint32_t job, uint32_t fsr, uint64_t far, uint64_t ib1, uint32_t kept, uint32_t dropped)
+{
+	char owner[32] = "?", gone[96] = "";
+	const unsigned b = job % SWEET_GPU_HIST;
+	if (sweet_gpu_hist[b].fence == job) {
+		proc_name((int)sweet_gpu_hist[b].pid, owner, sizeof(owner));
+	}
+	const uint64_t now = mach_absolute_time();
+	uint64_t up = 0;
+	absolutetime_to_nanoseconds(now, &up);
+	far &= 0xffffffffffffull;
+	if (fsr & 2u) {
+		const uint32_t last = __atomic_load_n(&gpu_unmaps_n, __ATOMIC_RELAXED);
+		strlcpy(gone, ", not unmapped lately", sizeof(gone));
+		for (uint32_t k = 1; k <= GPU_UNMAPS && k <= last; k++) {
+			const uint32_t u = (last - k) % GPU_UNMAPS;
+			if (far >= gpu_unmaps[u].at && far - gpu_unmaps[u].at < gpu_unmaps[u].bytes) {
+				char who[32] = "?";
+				uint64_t ns = 0;
+				proc_name(gpu_unmaps[u].pid, who, sizeof(who));
+				absolutetime_to_nanoseconds(now - gpu_unmaps[u].when, &ns);
+				snprintf(gone, sizeof(gone), ", unmapped %llu ms before by %s (%#llx+%#llx)", ns / 1000000ull, who, gpu_unmaps[u].at,
+				    gpu_unmaps[u].bytes);
+				break;
+			}
+		}
+	}
+	snprintf(gpu_reset_note[(n - 1) % GPU_RESETS], sizeof(gpu_reset_note[0]),
+	    "reset #%u at %llu.%03llu s: job %u of %s, FSR %#x, address %#llx%s, IB1 %#llx; %u jobs behind it queued again, %u dropped\n",
+	    n, up / 1000000000ull, up / 1000000ull % 1000ull, job, owner, fsr, far, gone, ib1, kept, dropped);
+}
+
 /* gpu_be_lock held */
 static bool
 sweet_gpu_recover_locked(uint32_t done, uint32_t last)
@@ -3010,6 +3120,10 @@ sweet_gpu_recover_locked(uint32_t done, uint32_t last)
 	uint32_t n = ++sweet_gpu_recoveries;
 	printf("SWEET GPU: RECOVER #%u: job %u stuck, queued up to %u: halting the CP and resetting the GPU core\n",
 	    n, done + 1, last);
+	const uint64_t ib1 = ((uint64_t)grd(g, 0x929) << 32) | grd(g, 0x928);
+	uint32_t kept = 0, dropped = 0;
+	const uint32_t again = be_keep_queued(done, last, &kept, &dropped);
+	gpu_reset_noted(n, done + 1, be_smmu ? rd(be_smmu, SMMU_CB1 + 0x058) : 0, be_smmu ? rd64(be_smmu, SMMU_CB1 + 0x060) : 0, ib1, kept, dropped);
 	gwr(g, 0x808, 3);                                 /* CP_SQE_CNTL: halt the SQE (msm a6xx_recover) */
 	/* msm a6xx_bus_clear_pending_transactions(gx_off = true) */
 	gwr(g, 0x0016, 1);                                /* RBBM_GBIF_HALT */
@@ -3106,8 +3220,8 @@ sweet_gpu_recover_locked(uint32_t done, uint32_t last)
 		printf("SWEET GPU: RECOVER #%u: CP_SET_SECURE_MODE(0) %s\n", n, ok ? "ran" : "FAILED");
 	}
 	be_wptr = w;
-	/* the stuck job and the ones behind it count as done */
-	*be_fence = last;
+	/* the stuck job counts as done (without a GPU: all of them) */
+	*be_fence = ok ? done + 1 : last;
 	flush_dcache64((addr64_t)(gpumem + GPUMEM_FENCEMEM), 0x1000u, FALSE);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	if (!ok) {
@@ -3115,7 +3229,36 @@ sweet_gpu_recover_locked(uint32_t done, uint32_t last)
 		printf("SWEET GPU: RECOVER #%u FAILED: GPU backend stopped (new GPU work is refused until reboot)\n", n);
 		return false;
 	}
-	printf("SWEET GPU: RECOVER #%u done: GPU running again, jobs %u..%u dropped\n", n, done + 1, last);
+	if (again != 0) {
+		for (uint32_t i = 0; i < again; i++) {
+			be_emit(be_again[i]);
+		}
+		flush_dcache64((addr64_t)(gpumem + GPUMEM_RB), RB_SIZE, FALSE);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		(void)be_publish_wptr(be_wptr % RB_DWORDS);
+	}
+	/* where they are in the ring now, should the next one be stuck too */
+	uint32_t at = w;
+	for (uint32_t f = done + 2; (int32_t)(last - f) >= 0; f++) {
+		const unsigned i = f % SWEET_GPU_HIST;
+		if (sweet_gpu_hist[i].fence != f) {
+			continue;
+		}
+		/* its place is known by the fence that follows it */
+		uint32_t e = at;
+		while (e + 4 < w + again && !(be_again[e - w] == pkt7(70, 4) && be_again[e - w + 4] == f && be_again[e - w + 2] == (uint32_t)GVA_FENCEMEM)) {
+			e++;
+		}
+		if (e + 4 < w + again) {
+			sweet_gpu_hist[i].ring_at = at;
+			sweet_gpu_hist[i].ring_n = e - at;
+			at = e + 5;
+		} else {
+			sweet_gpu_hist[i].ring_n = 0;
+		}
+	}
+	printf("SWEET GPU: RECOVER #%u done: GPU running again, job %u dropped, of those behind it %u queued again, %u dropped\n", n, done + 1, kept,
+	    dropped);
 	return true;
 }
 /*
@@ -3601,6 +3744,7 @@ sweet_gpu_submit_v2_common(const uint64_t *iova, const uint32_t *dwords, unsigne
 		*busy = true;
 		return 0;
 	}
+	const uint32_t ring_at = be_wptr;
 	be_emit(pkt7(70, 1));
 	be_emit(24u);                                   /* PC_CCU_INVALIDATE_DEPTH */
 	be_emit(pkt7(70, 1));
@@ -3615,12 +3759,8 @@ sweet_gpu_submit_v2_common(const uint64_t *iova, const uint32_t *dwords, unsigne
 		be_seqno = 1;
 	}
 	uint32_t fence = be_seqno;
-	sweet_gpu_hist_note(fence, iova, dwords, n);           /* 0176 */
-	be_emit(pkt7(70, 4));
-	be_emit(0x4u | 0x80000000u);                   /* CACHE_FLUSH_TS | IRQ */
-	be_emit((uint32_t)GVA_FENCEMEM);
-	be_emit((uint32_t)(GVA_FENCEMEM >> 32));
-	be_emit(fence);
+	sweet_gpu_hist_note(fence, iova, dwords, n, ring_at);  /* 0176 */
+	be_emit_fence(fence);
 	flush_dcache64((addr64_t)(gpumem + GPUMEM_RB), RB_SIZE, FALSE);
 	__asm__ volatile ("dsb sy" ::: "memory");
 	uint32_t publish_wptr = be_wptr % RB_DWORDS;
@@ -4317,7 +4457,7 @@ static int
 sysctl_sweet_gpu_stuck SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	const size_t cap = 128 + sizeof(gpu_stuck);
+	const size_t cap = 128 + sizeof(gpu_stuck) + sizeof(gpu_reset_note);
 	char *b = kalloc_data(cap, Z_WAITOK | Z_ZERO);
 	if (b == NULL) {
 		return ENOMEM;
@@ -4326,6 +4466,10 @@ sysctl_sweet_gpu_stuck SYSCTL_HANDLER_ARGS
 	snprintf(b, cap, "%u waits over 250 ms, %u GPU resets\n", c, sweet_gpu_recoveries);
 	for (uint32_t i = c > GPU_STUCK_N ? c - GPU_STUCK_N : 0; i < c; i++) {
 		strlcat(b, gpu_stuck[i % GPU_STUCK_N], cap);
+	}
+	const uint32_t resets = sweet_gpu_recoveries;
+	for (uint32_t i = resets > GPU_RESETS ? resets - GPU_RESETS : 0; i < resets; i++) {
+		strlcat(b, gpu_reset_note[i % GPU_RESETS], cap);
 	}
 	int error = SYSCTL_OUT(req, b, strlen(b) + 1);
 	kfree_data(b, cap);
