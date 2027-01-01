@@ -57,6 +57,8 @@ extern "C" int sweet_hid_motion(const void *bytes, size_t length);
 extern "C" void sweet_cpufreq_boost(void);
 extern "C" int sweet_display_off;               /* bsd/dev/sweet_keys.c, set by SweetFramebuffer.cpp */
 static volatile bool gSweetProximityNear;       /* the last proximity sample from slpid */
+extern "C" volatile int sweet_tenth_lux;         /* the last ambient light sample, in tenths of a lux; -1: none yet (kern.sweet_wake_lux) */
+extern "C" int sweet_tap_wake, sweet_wake_dark; /* kern.*, bsd/dev/sweet_keys.c */
 #if XNU_TARGET_OS_OSX
 static void sweet_usb_input_boost(uint64_t now);    /* below (macOS): USB mice and keyboards boost like a touch */
 #endif
@@ -465,6 +467,10 @@ private:
 	bool fDown[SWEET_TOUCH_FINGERS];
 	bool fEdge[SWEET_TOUCH_FINGERS];
 	bool fWake[SWEET_TOUCH_FINGERS];
+	bool tapWakes(int finger, bool was, bool down, int x, int y, uint64_t now);
+	bool fTapClean;                         /* the finger that is down may be the first of two taps */
+	int fTapX, fTapY;
+	uint64_t fTapDown, fTapUp;              /* when the first tap began and ended */
 	IOFixed fX[SWEET_TOUCH_FINGERS];
 	IOFixed fY[SWEET_TOUCH_FINGERS];
 };
@@ -1396,6 +1402,53 @@ SweetHIDTouch::start(IOService *provider)
 	return true;
 }
 
+/*
+ * relish141: with the display off two taps wake, not one (a pocket did too often): each short and in one place, the second soon after the first and near
+ * it, with one finger. Nothing may lie over the proximity sensor and it may not be dark around the phone. kern.sweet_tap_wake: 2 (the default), 1 one tap is
+ * enough, 0 none; kern.sweet_wake_dark: darker than so many tenths of a lux (5), 0 never mind. True: this finger coming down wakes the phone. fLock held.
+ */
+bool
+SweetHIDTouch::tapWakes(int finger, bool was, bool down, int x, int y, uint64_t now)
+{
+	const int near_px = 320, still_px = 110;        /* 16 and 5 mm */
+	uint64_t ns;
+	if (!sweet_display_off) {
+		fTapClean = false;
+		fTapUp = 0;
+		return false;
+	}
+	if (down && was) {
+		if (__builtin_abs(x - fTapX) > still_px || __builtin_abs(y - fTapY) > still_px) {
+			fTapClean = false;
+		}
+		return false;
+	}
+	if (!down) {
+		absolutetime_to_nanoseconds(now - fTapDown, &ns);
+		fTapUp = fTapClean && ns < 350 * NSEC_PER_MSEC ? now : 0;
+		fTapClean = false;
+		return false;
+	}
+	bool alone = true;
+	for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
+		alone = alone && (i == finger || !fDown[i]);
+	}
+	const bool dark = sweet_wake_dark > 0 && sweet_tenth_lux >= 0 && sweet_tenth_lux < sweet_wake_dark;
+	if (!alone || gSweetProximityNear || dark || sweet_tap_wake <= 0) {
+		fTapClean = false;
+		fTapUp = 0;
+		return false;
+	}
+	absolutetime_to_nanoseconds(now - fTapUp, &ns);
+	const bool second = fTapUp != 0 && ns < 450 * NSEC_PER_MSEC && __builtin_abs(x - fTapX) < near_px && __builtin_abs(y - fTapY) < near_px;
+	fTapClean = !second;
+	fTapUp = 0;
+	fTapX = x;
+	fTapY = y;
+	fTapDown = now;
+	return second || sweet_tap_wake == 1;
+}
+
 void
 SweetHIDTouch::touch(int finger, bool down, int x, int y)
 {
@@ -1422,25 +1475,20 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
 		IOLockUnlock(fLock);
 		return;
 	}
+#if !XNU_TARGET_OS_OSX
+	const bool wakes = tapWakes(finger, was, down, x, y, now);
+#endif
 	if (!was && down) {
 		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > fLogicalW - 1 - SWEET_TOUCH_EDGE_PX ||
 		    y < SWEET_TOUCH_EDGE_PX || y > fLogicalH - 1 - SWEET_TOUCH_EDGE_PX;
 		/*
 		 * relish63, tap to wake: with the backlight off backboardd ignores every touch ("ignoring touch event (backlight
 		 * dim/off)") but those whose event mask has the Tap bit, as Apple's controller sets it on a tap in its low-power
-		 * mode ("received tapToWake"). One finger that came down with the display off carries it until it lifts; not with
-		 * something over the proximity sensor (pocket).
+		 * mode ("received tapToWake"). The finger that wakes the phone (tapWakes) carries it until it lifts.
 		 */
 		fWake[finger] = false;
 #if !XNU_TARGET_OS_OSX
-		if (sweet_display_off && !gSweetProximityNear) {
-			fWake[finger] = true;
-			for (int i = 0; i < SWEET_TOUCH_FINGERS; i++) {
-				if (i != finger && fDown[i]) {
-					fWake[finger] = false;
-				}
-			}
-		}
+		fWake[finger] = wakes;
 #endif
 	}
 
@@ -2166,6 +2214,9 @@ sweet_hid_motion(const void *bytes, size_t length)
 	}
 	if (sample.kind == 6) {
 		gSweetProximityNear = sample.v[0] > 0.5f;
+	}
+	if (sample.kind == 5) {
+		sweet_tenth_lux = sample.v[0] >= 0.0f && sample.v[0] < 100000.0f ? (int)(sample.v[0] * 10.0f) : -1;
 	}
 	bool found = false;
 	static const UInt32 slotsByKind[7][5] = {

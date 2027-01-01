@@ -502,6 +502,98 @@ ufs_query_health(void)
 	printf("SWEET UFS: health %s\n", sweet_ufs_health);
 }
 
+/*
+ * relish137: the flash's replay protected memory (RPMB, its LUN 0xc4) for the programs in TrustZone, which keep the gatekeeper's passwords there
+ * (ios/fp/rpmb.c through /dev/pmem). What goes through here is signed by TrustZone and checked by the flash itself; this only carries it: SECURITY
+ * PROTOCOL OUT and IN with protocol 0xec, number 1, and the three descriptors that say how much fits. Nothing else can be sent this way.
+ *   op 0: descriptor idn (0 device, 2 that LUN's, 7 geometry), 1: in, 2: out
+ */
+#define UFS_RPMB_LUN    0xc4u
+int sweet_ufs_rpmb(int op, uint8_t idn, uint8_t *buf, uint32_t len);
+
+static int
+ufs_read_descriptor(uint8_t idn, uint8_t index, uint8_t *buf, uint32_t len)
+{
+	struct utrd *utrd = (struct utrd *)(su.dma + DMA_UTRL);
+	struct ucd *ucd = (struct ucd *)(su.dma + DMA_UCD);
+	const uint64_t ucd_pa = su.dma_pa + DMA_UCD;
+	const uint16_t want = 0xff;
+	bzero(utrd, sizeof(*utrd));
+	bzero(ucd, sizeof(*ucd));
+	ucd->cmd[0] = 0x16;                     /* as ufs_query_health */
+	ucd->cmd[5] = 0x01;
+	ucd->cmd[12] = 0x01;
+	ucd->cmd[13] = idn;
+	ucd->cmd[14] = index;
+	ucd->cmd[19] = (uint8_t)want;
+	utrd->dw0 = (1u << 28) | (1u << 24);
+	utrd->dw2 = 0x0f;
+	utrd->ucdba = (uint32_t)ucd_pa;
+	utrd->ucdbau = (uint32_t)(ucd_pa >> 32);
+	utrd->resp = (512u / 4) << 16 | (512u / 4);
+	dma_sync(DMA_UTRL, sizeof(*utrd));
+	dma_sync(DMA_UCD, sizeof(*ucd));
+	__builtin_arm_dsb(0xf);
+	ufs_wr(REG_UTRLDBR, 1);
+	uint64_t deadline;
+	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
+	while (ufs_rd(REG_UTRLDBR) & 1) {
+		if (mach_absolute_time() > deadline) {
+			ufs_wr(REG_UTRLCLR, ~1u);
+			return ETIMEDOUT;
+		}
+		delay(1);
+	}
+	__builtin_arm_dsb(0xf);
+	ufs_wr(REG_IS, ufs_rd(REG_IS));
+	uf_kick();
+	dma_sync(DMA_UTRL, sizeof(*utrd));
+	dma_sync(DMA_UCD, sizeof(*ucd));
+	const uint8_t *r = ucd->resp, *d = ucd->resp + 32;
+	const uint32_t seg = MIN((uint32_t)r[10] << 8 | r[11], sizeof(ucd->resp) - 32);
+	if ((utrd->dw2 & 0xff) || r[0] != 0x36 || r[6] != 0 || seg < 2 || d[1] != idn) {
+		return EIO;
+	}
+	memcpy(buf, d, MIN(seg, len));
+	return 0;
+}
+
+int
+sweet_ufs_rpmb(int op, uint8_t idn, uint8_t *buf, uint32_t len)
+{
+	static const uint8_t tur[6] = { 0x00 };
+	static bool awake;                      /* it answered since the start: its first command gets a "was restarted" */
+	int err = 0;
+	if (!su.ready || (op == 0 ? len == 0 || len > 255 || (idn != 0 && idn != 2 && idn != 7) : len == 0 || len % 512 || len > 65536) || op < 0 || op > 2) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	if (op == 0) {
+		err = ufs_read_descriptor(idn, idn == 2 ? UFS_RPMB_LUN : 0, buf, len);
+	} else {
+		const uint8_t cdb[12] = {
+			op == 1 ? 0xa2 : 0xb5, 0xec, 0x00, 0x01, 0, 0,
+			(uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len, 0, 0,
+		};
+		ufs_slot0_lun = UFS_RPMB_LUN;
+		for (int i = 0; !awake && i < 3; i++) {
+			awake = ufs_scsi(tur, sizeof(tur), 0, false) == 0;
+		}
+		if (op == 2) {
+			memcpy((void *)(su.dma + DMA_BOUNCE), buf, len);
+		}
+		err = ufs_scsi(cdb, sizeof(cdb), len, op == 2);
+		if (err) {
+			awake = false;
+		} else if (op == 1) {
+			memcpy(buf, (void *)(su.dma + DMA_BOUNCE), len);
+		}
+		ufs_slot0_lun = su.lun;
+	}
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return err;
+}
+
 /* READ(10) of count device blocks at lba into the bounce buffer. */
 static int
 ufs_read_blocks(uint64_t lba, uint32_t count)
@@ -2096,6 +2188,52 @@ sweet_ufs_sync(void)
  * describe LUN 0: they are put back before the lock is dropped, or the log would go to LUN 4's block numbers on LUN 0. OP: 0 size, 1 read, 2 write, 3 sync.
  */
 int sweet_ufs_bootb(int op, uint64_t offset, uint32_t size, void *buf, uint64_t *bytes_out);
+
+/*
+ * The boot menu's memory: one block in the unallocated space at the end of LUN 0 (relish-shim/shim/ufs.c bootmem_lba). Written only when it already is what
+ * the menu made ("SWBM"): a phone without that space gets ENXIO. For kern.sweet_next_start (sweet_recovery.c).
+ */
+int sweet_ufs_menu_block(int write, void *block);
+int
+sweet_ufs_menu_block(int write, void *block)
+{
+	if (!su.ready) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&sweet_ufs_lock);
+	uint8_t *bounce = (uint8_t *)(su.dma + DMA_BOUNCE);
+	uint64_t last = 0;
+	int err = ufs_read_blocks(1, 1);
+	if (!err) {
+		memcpy(&last, bounce + 48, 8);
+		err = memcmp(bounce, "EFI PART", 8) != 0 || last < 2048 || last > UINT32_MAX ? ENXIO : 0;
+	}
+	const uint64_t lba = last + 1 - SWEET_TAIL_MENU_BLOCKS;
+	if (!err) {
+		err = ufs_read_blocks(lba, 1);
+	}
+	if (!err && memcmp(bounce, "SWBM\1", 5) != 0) {
+		err = ENXIO;
+	}
+	if (!err && !write) {
+		memcpy(block, bounce, UFS_BLOCK);
+	} else if (!err) {
+		const uint64_t first = su.first_block, n = su.nblocks, log = su.log_base;
+		memcpy(bounce, block, UFS_BLOCK);
+		su.first_block = lba;
+		su.nblocks = 1;
+		su.log_base = 0;
+		err = ufs_write_blocks(lba, 1);
+		su.first_block = first;
+		su.nblocks = n;
+		su.log_base = log;
+		if (!err) {
+			err = ufs_sync_cache();
+		}
+	}
+	lck_mtx_unlock(&sweet_ufs_lock);
+	return err;
+}
 
 int
 sweet_ufs_bootb(int op, uint64_t offset, uint32_t size, void *buf, uint64_t *bytes_out)

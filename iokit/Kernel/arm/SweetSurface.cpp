@@ -22,7 +22,7 @@
  * into each task that creates or looks it up; mappings are counted per
  * client and dropped on release or close.
  *
- * Values, notifications, accelerators and shared events are accepted and
+ * Values (but the alpha mode), notifications, accelerators and shared events are accepted and
  * ignored (logged once per selector).
  */
 #include "SweetSurface.h"
@@ -51,6 +51,7 @@ enum {
 	kSweetSurfaceWrapClientImage    = 6,
 	kSweetSurfaceWrapClientMemory   = 7,
 	kSweetSurfaceLimits             = 13,
+	kSweetSurfaceSetValues          = 27,
 	kSweetSurfaceLookupFromPort     = 34,
 	kSweetSurfaceCreatePort         = 35,
 };
@@ -62,6 +63,7 @@ enum {
 	kSweetSurfaceTrapUnlock         = 3,
 	kSweetSurfaceTrapRelease        = 4,
 	kSweetSurfaceTrapReleaseFailed  = 5,
+	kSweetSurfaceTrapRemoveValues   = 9,
 };
 
 #define SWEET_SURFACE_RESULT_SIZE       0xa68
@@ -81,6 +83,20 @@ enum {
  * HEIC tiles into the one SecurityAgent was still copying (macOS login wallpaper: mosaic, or tiles 3 places early).
  */
 #define SWEET_SURFACE_STATE_USE         0x18    /* u32[2] in the state page */
+/*
+ * relish142: the values of IOSurfaceSetBulkAttachments2 (iOS 27.3.1 IOSurface.framework). Every reader takes them from
+ * the state page at +0x34 (0x84 bytes, IOSurfaceClientGetBulkAttachments); a writer sends selector 27 with 0xa0 bytes:
+ * the values, +0x88 their size, +0x90 a mask of the changed ones, +0x98 the surface's id. Trap 9 (id, mask) removes some.
+ * Only the alpha mode is kept (mask bit 14, one byte at +0x64: 1 straight, 2 premultiplied); the others (colour
+ * space, clean aperture, ...) are still ignored. Without it CoreAnimation took the wallpaper's picture, whose back sheets
+ * have colour with alpha 0, for a premultiplied one, and added them a second time over the lock screen's background.
+ */
+#define SWEET_SURFACE_STATE_VALUES      0x34
+#define SWEET_SURFACE_VALUES_MSG        0xa0
+#define SWEET_SURFACE_VALUES_MASK       0x90    /* u64 in the message */
+#define SWEET_SURFACE_VALUES_ID         0x98    /* u32 in the message */
+#define SWEET_SURFACE_VALUE_ALPHA       0x64    /* u8 */
+#define SWEET_SURFACE_VALUE_ALPHA_BIT   (1ull << 14)
 #define kIOSurfaceLockReadOnly          0x1
 
 static IOLock       *sweet_surface_lock;
@@ -647,6 +663,8 @@ public:
 	IOReturn trapUseCount(void *id, void *category, void *, void *, void *, void *);
 	IOReturn trapUseDecrement(void *id, void *category, void *, void *, void *, void *);
 	IOReturn useCount(uint32_t id, uint32_t category, int32_t delta);
+	IOReturn setAlphaMode(uint32_t id, uint8_t mode);
+	IOReturn trapRemoveValues(void *id, void *mask, void *, void *, void *, void *);
 	IOReturn trapLock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapUnlock(void *id, void *options, void *seedOut, void *, void *, void *);
 	IOReturn trapRelease(void *id, void *, void *, void *, void *, void *);
@@ -1383,6 +1401,21 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		sweet_surf_log_once("sel", selector);
 		return kIOReturnSuccess;
 	}
+	case kSweetSurfaceSetValues: {
+		const uint8_t *in = (const uint8_t *)args->structureInput;
+		uint64_t mask;
+		uint32_t id;
+		sweet_surf_log_once("sel", selector);
+		if (in == NULL || args->structureInputSize != SWEET_SURFACE_VALUES_MSG) {
+			return kIOReturnSuccess;        /* another system's layout: ignored, as before */
+		}
+		memcpy(&mask, in + SWEET_SURFACE_VALUES_MASK, sizeof(mask));
+		memcpy(&id, in + SWEET_SURFACE_VALUES_ID, sizeof(id));
+		if (mask & SWEET_SURFACE_VALUE_ALPHA_BIT) {
+			(void)setAlphaMode(id, in[SWEET_SURFACE_VALUE_ALPHA]);
+		}
+		return kIOReturnSuccess;
+	}
 	default:
 		/*
 		 * A call that answers with a lock result (wrap client image 6 and
@@ -1428,6 +1461,29 @@ IOSurfaceRootUserClient::useCount(uint32_t id, uint32_t category, int32_t delta)
 	ref->use[category] += delta;
 	sweet_surface_use_add(ref->surface, category, delta);
 	IOLockUnlock(fLock);
+	return kIOReturnSuccess;
+}
+
+/* Only for a surface this task has: the value is seen by every task that maps it. */
+IOReturn
+IOSurfaceRootUserClient::setAlphaMode(uint32_t id, uint8_t mode)
+{
+	IOLockLock(fLock);
+	SweetSurfaceRef *ref = findRef(id, NULL);
+	if (ref != NULL) {
+		*((volatile uint8_t *)ref->surface->state->getBytesNoCopy() + SWEET_SURFACE_STATE_VALUES + SWEET_SURFACE_VALUE_ALPHA) = mode;
+	}
+	IOLockUnlock(fLock);
+	return ref != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+}
+
+/* trap 9: IOSurfaceRemoveBulkAttachments (id, mask) */
+IOReturn
+IOSurfaceRootUserClient::trapRemoveValues(void *id, void *mask, void *, void *, void *, void *)
+{
+	if ((uint64_t)(uintptr_t)mask & SWEET_SURFACE_VALUE_ALPHA_BIT) {
+		return setAlphaMode((uint32_t)(uintptr_t)id, 0);
+	}
 	return kIOReturnSuccess;
 }
 
@@ -1580,6 +1636,11 @@ static IOExternalTrap sweet_surface_traps[] = {
 IOExternalTrap *
 IOSurfaceRootUserClient::getTargetAndTrapForIndex(IOService **targetP, UInt32 index)
 {
+	if (index == kSweetSurfaceTrapRemoveValues) {
+		static IOExternalTrap remove = { NULL, (IOTrap) & IOSurfaceRootUserClient::trapRemoveValues };
+		*targetP = this;
+		return &remove;
+	}
 	if (index >= sizeof(sweet_surface_traps) / sizeof(sweet_surface_traps[0])) {
 		sweet_surf_log_once("trap", index);
 		return NULL;

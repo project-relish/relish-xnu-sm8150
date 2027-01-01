@@ -118,6 +118,7 @@ static acm_ctx gGlobal;                 /* id all zero */
 static IOLock *gL;
 static uint64_t gSerial;
 static clock_sec_t gBioArmedAt;
+static int gBio;                        /* kern.sweet_acm_bio: a fingerprint helper is there and knows a finger */
 static volatile UInt32 gPublished;
 static uint32_t nCmds, nUnsup, nRefused, nPassOk, nPassBad, nBioOk, nBioRefused, nCtx, nPolicyYes, nPolicyNo;
 static uint32_t gLastCmd;
@@ -279,6 +280,21 @@ fresh(clock_sec_t t, clock_sec_t now)
 	return t != 0 && now - t <= ACM_TTL_S;
 }
 
+/*
+ * touchid1 (iOS 27.3.1): a requirement as ACMLib reads it (DeserializeRequirement): u32 type, u32 state (2 satisfied), u32, u32 data length, data.
+ * Type 1 is the passcode, 3 a finger or face, 7 "k of n": u32 k, u32 n, then the n requirements. 512 bytes of data cover what 1 and 3 need (coreauthd's
+ * ModuleACM knows 1, 2, 3, 7 and some others, not 4 and 5).
+ */
+#define ACM_REQ         (16 + 512)
+static uint32_t
+put_req(uint8_t *o, uint32_t type, uint32_t state)
+{
+	put32(o, type);
+	put32(o + 4, state);
+	put32(o + 12, 512);
+	return ACM_REQ;
+}
+
 /* One command. p/n = payload after the 8-byte header. Fills o (cap ocap), *olen. */
 static IOReturn
 acm_cmd(uint32_t cmd, const uint8_t *p, uint32_t n, uint8_t *o, uint32_t ocap, uint32_t *olen, char *note,
@@ -433,8 +449,20 @@ acm_cmd(uint32_t cmd, const uint8_t *p, uint32_t n, uint8_t *o, uint32_t ocap, u
 		pol[pl] = 0;
 		IOLockLock(gL);
 		c = ctx_find(p);
-		bool sat = c != NULL && (fresh(c->pass_at, now) || fresh(c->bio_at, now));
+		bool bio = c != NULL && fresh(c->bio_at, now), sat = bio || (c != NULL && fresh(c->pass_at, now));
 		IOLockUnlock(gL);
+		/*
+		 * touchid1: with a finger known, apps that ask for biometrics alone get that, and "the owner" is a finger or the passcode. Without one all
+		 * is as before (the passcode stands in for both).
+		 */
+		bool alone = false, either = false;
+		if (gBio) {
+			alone = strcmp(pol, "DeviceOwnerAuthenticationWithBiometrics") == 0 || strcmp(pol, "DeviceOwnerAuthenticationWithBiometricsOrWatch") == 0;
+			either = strcmp(pol, "DeviceOwnerAuthentication") == 0;
+			if (alone) {
+				sat = bio;
+			}
+		}
 		/*
 		 * passcode5 (iOS 27.2): Stolen Device Protection is off here (the SEPControl ratchet answer says so), so
 		 * its extra biometric step has nothing to ask: coreauthd checks 'BiometricRatchetAuthentication' on the
@@ -461,6 +489,25 @@ acm_cmd(uint32_t cmd, const uint8_t *p, uint32_t n, uint8_t *o, uint32_t ocap, u
 		}
 		bzero(o, 4 + 16 + 512);
 		put32(o, sat ? 1 : 0);
+		if (alone) {
+			*olen = 4 + put_req(o + 4, 3, sat ? 2 : 0);
+			return r;
+		}
+		if (either) {
+			const uint32_t all = 4 + 24 + 2 * ACM_REQ;
+			if (ocap < all) {
+				return ACM_ERR;
+			}
+			bzero(o + 4, all - 4);
+			put32(o + 4, 7);                /* one of these two */
+			put32(o + 8, sat ? 2 : 0);
+			put32(o + 16, all - 4 - 16);
+			put32(o + 20, 1);
+			put32(o + 24, 2);
+			put_req(o + 28 + put_req(o + 28, 3, bio ? 2 : 0), 1, sat && !bio ? 2 : 0);
+			*olen = all;
+			return r;
+		}
 		put32(o + 4, 1);                /* requirement: type 1 (passcode) */
 		put32(o + 8, sat ? 1 : 0);      /* state */
 		put32(o + 16, 512);             /* data length */
@@ -957,6 +1004,42 @@ sysctl_sweet_acm_state(__unused struct sysctl_oid *oidp, __unused void *arg1, __
 	    nPolicyNo, gLastCmd, acm_name(gLastCmd), gLastRet);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
+/*
+ * touchid1: a finger was found for this context (16 bytes, its id). Root only: relish-fpd, which has the sensor's own answer. On an iPhone the SEP does this
+ * itself; here the helper is what is trusted, as for kern.sweet_passcode_finger, and for the same reason not before the passcode was given once
+ * (relish-fpd asks kern.sweet_passcode_state).
+ */
+static int
+sysctl_sweet_acm_match(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	uint8_t id[ACM_ID];
+	if (req->newptr == USER_ADDR_NULL || req->newlen != sizeof(id)) {
+		return EINVAL;
+	}
+	int e = SYSCTL_IN(req, id, sizeof(id));
+	if (e) {
+		return e;
+	}
+	if (gL == NULL || sweet_pc_mode() == 0 || !gBio) {
+		return EPERM;
+	}
+	IOLockLock(gL);
+	acm_ctx *c = ctx_find(id);
+	unsigned long long n = 0;
+	if (c == NULL || c == &gGlobal) {
+		e = ENOENT;
+	} else {
+		c->bio_at = acm_now();
+		c->creds |= 1u << kCredBiometryMatched;
+		n = c->serial;
+		nBioOk++;
+	}
+	IOLockUnlock(gL);
+	SAY("finger for ctx #%llu%s\n", n, e ? ": no such context" : "");
+	return e;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_acm_match, CTLTYPE_OPAQUE | CTLFLAG_WR | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_acm_match, "S", "a finger was found for this ACM context");
+SYSCTL_INT(_kern, OID_AUTO, sweet_acm_bio, CTLFLAG_RW | CTLFLAG_LOCKED, &gBio, 0, "apps may ask for a finger");
 SYSCTL_PROC(_kern, OID_AUTO, sweet_acm_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0,
     sysctl_sweet_acm_state, "A", "redfin 1195: SweetACM counters");
 #endif /* SWEET */

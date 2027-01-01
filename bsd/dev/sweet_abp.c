@@ -929,32 +929,25 @@ sweet_abp_init(void)
 
 /* ---- fake boot: capabilities::bb::abm::shouldBoot() -> 0 in CommCenter ---- */
 
-/* iOS 27.2 (24B119) D73 cache: capabilities::abs::shouldBoot() in libTelephonyCapabilities */
-#define ABM_SHOULDBOOT_VA       0x1cdf873b0ULL          /* unslid cache VA */
+/*
+ * capabilities::abs::shouldBoot() in libTelephonyCapabilities, per iOS version (D73 cache): its unslid address and its
+ * instructions. Nothing is touched unless all of them are there. A new version's line comes from ProjectRelish
+ * scripts/ios/ios-patch-check.py.
+ */
 #define ABM_NWORDS              7
-#define ABM_PATCH_WORD          5                        /* 0x1cdf873c4: ldrb w0, [x8, #0x942] */
-#define ABM_INSN_RET1           0x39650900u              /* the original instruction (reads the static, = 1) */
+#define ABM_PATCH_WORD          5                        /* ldrb w0, [x8, #value]: reads the static, = 1 */
 #define ABM_INSN_RET0           0x52800000u              /* mov w0, #0 */
-static const uint32_t abm_expect[ABM_NWORDS] = {
-	0x90101188,     /* adrp x8, guard@page */
-	0x9127e108,     /* add x8, x8, #0x9f8 */
-	0x38bfc108,     /* ldaprb w8, [x8] */
-	0x36000088,     /* tbz w8, #0, +0x10 (first call: __cxa_guard) */
-	0x90101188,     /* adrp x8, value@page */
-	0x39650900,     /* ldrb w0, [x8, #0x942]   <- becomes mov w0, #0 */
-	0xd65f03c0,     /* ret */
+static const struct {
+	uint64_t va;
+	uint32_t w[ABM_NWORDS]; /* adrp x8, guard; add x8, x8, #; ldaprb w8, [x8]; tbz w8, #0, first call; adrp x8, value; ldrb w0; ret */
+} abm_known[] = {
+	{ 0x1cdf873b0ULL, { 0x90101188, 0x9127e108, 0x38bfc108, 0x36000088, 0x90101188, 0x39650900, 0xd65f03c0 } },     /* 27.2 (24B119) */
+	{ 0x1cf8353b0ULL, { 0xd00f4d68, 0x912da108, 0x38bfc108, 0x36000088, 0xd00f4d68, 0x396ac900, 0xd65f03c0 } },     /* 27.3.1 (24C101) */
 };
 
 static int abm_state;                   /* 0 never tried, 1 patched, 2 already patched, < 0 the step that failed */
 static int abm_pid;
 static uint32_t abm_count;
-
-static void
-abm_words(const char *what, const uint32_t *w)
-{
-	printf("SWEET ABP: fake boot: %s %08x %08x %08x %08x %08x %08x %08x\n", what,
-	    w[0], w[1], w[2], w[3], w[4], w[5], w[6]);
-}
 
 void
 sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
@@ -988,23 +981,21 @@ sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 		goto out;
 	}
 	uint64_t slide = cache_start - map0;
-	uint64_t fn = ABM_SHOULDBOOT_VA + slide;
-	if (copyin((user_addr_t)fn, w, sizeof(w))) {
-		printf("SWEET ABP: fake boot: pid %d: cannot read shouldBoot at 0x%llx (slide 0x%llx): refused\n", pid, fn, slide);
-		st = -3;
-		goto out;
-	}
-	bool same = true;
-	for (int i = 0; i < ABM_NWORDS; i++) {
-		if (w[i] != abm_expect[i] && !(i == ABM_PATCH_WORD && w[i] == ABM_INSN_RET0)) {
-			same = false;
+	uint64_t fn = 0;
+	uint32_t was = 0;
+	for (size_t k = 0; k < sizeof(abm_known) / sizeof(abm_known[0]) && fn == 0; k++) {
+		bool same = copyin((user_addr_t)(abm_known[k].va + slide), w, sizeof(w)) == 0;
+		for (int i = 0; same && i < ABM_NWORDS; i++) {
+			same = w[i] == abm_known[k].w[i] || (i == ABM_PATCH_WORD && w[i] == ABM_INSN_RET0);
+		}
+		if (same) {
+			fn = abm_known[k].va + slide;
+			was = abm_known[k].w[ABM_PATCH_WORD];
 		}
 	}
-	if (!same) {
-		printf("SWEET ABP: fake boot: pid %d: shouldBoot at 0x%llx (cache 0x%llx, slide 0x%llx) differs: refused\n",
-		    pid, fn, cache_start, slide);
-		abm_words("found   ", w);
-		abm_words("expected", abm_expect);
+	if (fn == 0) {
+		printf("SWEET ABP: fake boot: pid %d: shouldBoot is not where a known iOS has it (cache 0x%llx, slide 0x%llx): refused; "
+		    "ios-patch-check.py gives the line for sweet_abp.c\n", pid, cache_start, slide);
 		st = -4;
 		goto out;
 	}
@@ -1045,7 +1036,7 @@ sweet_abp_dyld_hook(void *pv, uint64_t cache_start)
 	}
 	printf("SWEET ABP: fake boot: pid %d CommCenter: shouldBoot() at 0x%llx (cache 0x%llx, slide 0x%llx) now returns 0 "
 	    "(word 0x%llx 0x%08x -> 0x%08x, private copy of page 0x%llx, cache sync %d, csflags 0x%llx)\n", pid, fn, cache_start,
-	    slide, fn + 4 * ABM_PATCH_WORD, ABM_INSN_RET1, back, pg, kr, (unsigned long long)proc_getcsflags(p));
+	    slide, fn + 4 * ABM_PATCH_WORD, was, back, pg, kr, (unsigned long long)proc_getcsflags(p));
 	st = 1;
 out:
 	abm_state = st;

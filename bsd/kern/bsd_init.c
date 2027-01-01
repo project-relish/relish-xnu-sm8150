@@ -1013,6 +1013,10 @@ bsd_init(void)
 	}
 
 #if defined(ARM64_BOARD_CONFIG_SWEET)
+	extern bool sweet_recovery_on(void);
+	if (sweet_recovery_on()) {
+		goto sweet_root_ready;          /* a RAM disk: nothing of iOS's to prepare (bsd/dev/sweet_recovery.c) */
+	}
 	/* 2026-12-07: APFS root read-only -> read-write before launchd (see sweet_apfs_root_rw) */
 	sweet_apfs_root_rw("before devfs");
 #endif
@@ -1131,17 +1135,23 @@ bsd_init(void)
 			}
 		}
 	}
+sweet_root_ready:
 	/* Wall clock from the PM8150 RTC + our offset file on the root (0133). */
 	extern void sweet_rtc_init(void);
 	sweet_rtc_init();
 	extern void sweet_power_init(void);
 	sweet_power_init();      /* iOS 27.2: shutdown/restart through PSCI (bsd/dev/sweet_rtc.c) */
+	if (sweet_recovery_on()) {
+		goto sweet_devices_ready;       /* no radios */
+	}
 	extern void sweet_pmem_init(void);
 	sweet_pmem_init();       /* 0138: /dev/pmem with sweetpmem=1 (bsd/dev/sweet_pmem.c) */
 	extern void flame_wlan_init(void);
 	flame_wlan_init();       /* 0139: /dev/wlan, en0 + Apple80211 for wifid (bsd/dev/flame_wlan.c) */
 	extern void sweet_btuart_init(void);
 	sweet_btuart_init();     /* 0220: Bluetooth kernel controls for BlueTool / bluetoothd and btbridge */
+sweet_devices_ready:
+	;
 #endif
 
 

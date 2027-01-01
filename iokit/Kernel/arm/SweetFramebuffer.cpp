@@ -41,6 +41,7 @@ extern "C" void sweet_hitch_swap(uint64_t now);
 
 extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void sweet_bootpic_draw(uintptr_t base, uint32_t rowbytes, uint32_t width, uint32_t height);
+extern "C" bool sweet_recovery_on(void);
 extern "C" void sweet_bootpic_stop(void);       /* osfmk/console/sweet_bootpic.c */
 extern "C" uint32_t redwood_gpu_last(void);                                     /* bsd/dev/sweet_gpu.c */
 extern "C" bool redwood_gpu_ready(void);
@@ -277,6 +278,9 @@ enum {
 #define SWEET_FB_VSYNC_US               16667
 extern "C" int sweet_quiet;             /* kern.sweet_quiet (bsd/dev/sweet_sleep.c): bit 1, no panel refresh while off */
 extern "C" int sweet_panel(int what);   /* the panel's sleep (same file): 0 in, 1 out but dark, 2 light */
+#if !XNU_TARGET_OS_OSX
+extern "C" void sweet_fp_screen(int off);        /* bsd/dev/sweet_fp.c */
+#endif
 extern "C" void sweet_mdss_rest(int rest);      /* the display controller's (bsd/dev/sweet_mdpwb.c) */
 extern "C" int sweet_mdss_resting;
 extern "C" void sweet_gpu_power(int on);        /* its sleep (same file) */
@@ -1707,6 +1711,9 @@ AppleCLCD::start(IOService *provider)
 {
 	PE_Video video;
 
+	if (sweet_recovery_on()) {            /* recovery (bsd/dev/sweet_recovery.c) draws on the panel itself */
+		return false;
+	}
 	if (!IOService::start(provider)) {
 		return false;
 	}
@@ -7582,8 +7589,41 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			const uint8_t *in = (const uint8_t *)args->structureInput;
 			memcpy(rec, in, 0x50);
 			memcpy(rec + 0x50, in + 0x98, sizeof(rec) - 0x50);
+		} else if (args->structureInputSize == 0x830) {
+			/*
+			 * iOS 27.3 (24C101 IOMobileFramebuffer, its kern_Swap functions beside 24B119's): 0x40 more bytes before the
+			 * swap id (id +0xd8, surface ids +0xdc, rects +0xec/+0x14c, masks +0x18c/+0x190), and from 27.2's +0x2cc
+			 * on 0x60 more. Read as the iOS 16 record every frame had no layers: a black screen (2026-12-31).
+			 */
+			const uint8_t *in = (const uint8_t *)args->structureInput;
+			memcpy(rec, in, 0x50);
+			memcpy(rec + 0x50, in + 0xd8, 0x284 - 0x50);
+			memcpy(rec + 0x284, in + 0x284 + 0xa8, sizeof(rec) - 0x284);
 		} else {
-			memcpy(rec, args->structureInput, sizeof(rec));
+			/*
+			 * A length not seen before (the next iOS): what the display needs follows the swap id in the same order in
+			 * every version so far, so the id is looked for. At +0x50 (iOS 16) this is a plain copy.
+			 */
+			const uint8_t *in = (const uint8_t *)args->structureInput;
+			uint32_t at = 0x50;
+			IOLockLock(fFB->fLock);
+			const uint32_t newest = fFB->fSwapID;
+			IOLockUnlock(fFB->fLock);
+			if (newest != 0 && get32(in, at) != newest) {
+				for (uint32_t o = 0x54; o <= 0x180 && o + sizeof(rec) - 0x50 <= args->structureInputSize; o += 4) {
+					if (get32(in, o) == newest) {
+						at = o;
+						break;
+					}
+				}
+			}
+			static uint32_t told;
+			if (told != args->structureInputSize) {
+				told = args->structureInputSize;
+				IOLog("SWEET FB: swap record of %u bytes, not known; its id is at 0x%x\n", told, at);
+			}
+			memcpy(rec, in, 0x50);
+			memcpy(rec + 0x50, in + at, sizeof(rec) - 0x50);
 		}
 		fFB->swap(rec);
 		break;
@@ -7674,6 +7714,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				sweet_display_off = off;
 			}
 #else
+			if (off) {
+				sweet_fp_screen(1);     /* the fingerprint sensor's ring and light go first (sweet_fp.c) */
+			}
 			sweet_display_off = off;
 #endif
 #if !XNU_TARGET_OS_OSX
@@ -7706,6 +7749,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 #if !XNU_TARGET_OS_OSX
 			if (panelDark) {
 				(void)sweet_panel(2);
+			}
+			if (!off) {
+				sweet_fp_screen(0);
 			}
 #endif
 #if XNU_TARGET_OS_OSX

@@ -31,6 +31,7 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern void sweet_hid_key(int key, int down);
+extern void sweet_recovery_event(uint32_t type, uint32_t a, uint32_t down, int32_t x, int32_t y);        /* sweet_recovery.c */
 extern unsigned sweet_hid_ringer(int silent);
 extern int sweet_hid_type(const char *text, size_t length);
 extern int sweet_hid_motion(const void *bytes, size_t length);
@@ -121,6 +122,13 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_hid_motion, CTLTYPE_OPAQUE | CTLFLAG_WR | CTL
 int sweet_display_off;
 SYSCTL_INT(_kern, OID_AUTO, sweet_display_off, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_display_off, 0,
 	"SWEET FB: the display is off");
+
+/* relish141: what wakes the phone from a pocket or a bag, and what does not (SweetHID.cpp; raise to wake: slpid) */
+int sweet_tap_wake = 2, sweet_wake_dark = 5;
+volatile int sweet_tenth_lux = -1;
+SYSCTL_INT(_kern, OID_AUTO, sweet_wake_lux, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATILE(int *, &sweet_tenth_lux), 0, "the light around the phone, in tenths of a lux; -1: not known");
+SYSCTL_INT(_kern, OID_AUTO, sweet_tap_wake, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_tap_wake, 0, "display off: taps that wake, 2, 1 or 0");
+SYSCTL_INT(_kern, OID_AUTO, sweet_wake_dark, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_wake_dark, 0, "no tap or raise wakes below so many tenths of a lux, 0: any");
 
 /* relish60: device motion as CoreMotion's own reports, from slpid (SweetHID.cpp, sweet_hid_motion_report) */
 static int
@@ -343,6 +351,7 @@ keys_thread(void *arg, wait_result_t result)
 				printf("SWEET KEYS: key=%d down=%d pon=%#x gpio6=%#x gpio7=%#x\n",
 				    k, state[k], pon, vup, vdn);
 				sweet_hid_key(k, state[k]);
+				sweet_recovery_event(0, (uint32_t)k, (uint32_t)state[k], 0, 0);
 			}
 		}
 		if (slider_mode) {

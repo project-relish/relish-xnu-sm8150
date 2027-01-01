@@ -18,6 +18,7 @@
  *   ioctl PMEM_LIST    allocation table, for tools that lost their state
  *   ioctl PMEM_IRQS    say which interrupts this program waits for (relish82), PMEM_WAIT waits for them,
  *                      PMEM_POKE ends such a wait from another thread
+ *   ioctl PMEM_RPMB  the flash's replay protected memory (relish137)
  *   ioctl PMEM_RPMH    one RPMh active vote: resource name, 1-4 (offset, value) commands
  *                      (ARC levels, VRM rails; bsd/dev/sweet_rpmh.c)
  *
@@ -40,6 +41,7 @@
 #include <sys/uio.h>
 #include <miscfs/devfs/devfs.h>
 #include <kern/locks.h>
+#include <kern/kalloc.h>
 #include <machine/machine_routines.h>
 #include <arm/caches_internal.h>
 #include <vm/pmap.h>
@@ -145,6 +147,14 @@ struct pmem_wait {
 #define PMEM_IRQS       _IOWR('P', 7, struct pmem_irqs)
 #define PMEM_WAIT       _IOWR('P', 8, struct pmem_wait)
 #define PMEM_POKE       _IOW('P', 9, uint32_t)
+/* relish137: the flash's protected memory, for TrustZone's programs (sweet_ufs.c, sweet_ufs_rpmb) */
+struct pmem_rpmb {
+	uint64_t uaddr;
+	uint32_t len;
+	uint16_t op, idn;
+};
+#define PMEM_RPMB       _IOW('P', 10, struct pmem_rpmb)
+extern int sweet_ufs_rpmb(int op, uint8_t idn, uint8_t *buf, uint32_t len);
 static struct pi_wait {
 	uint32_t n, edge, id[PI_IDS];
 	uint32_t pending, masked;
@@ -449,10 +459,14 @@ pm_smc_once(uint64_t x[8])
  * Qualcomm TZ returns QCOM_SCM_INTERRUPTED (1) when a non-secure interrupt
  * arrives during a call (the shim never saw it: interrupts off). Like
  * Linux's __scm_smc_do_quirk: call again with x0 = 1, the same arguments
- * and the x6 TZ handed back (ARM_SMCCC_QUIRK_QCOM_A6), on the same CPU,
+ * and the x6 TZ handed back (ARM_SMCCC_QUIRK_QCOM_A6)
  * until a final result.
+ *
+ * relish136: programs in TrustZone (the fingerprint sensor's) take up to seconds. Between two resumes this thread may be
+ * preempted and go on elsewhere, as Linux's, and the calls have a lock of their own: the Wi-Fi driver's reads and writes here go on.
  */
 #define QCOM_SCM_INTERRUPTED    1
+static LCK_MTX_DECLARE(sweet_smc_lock, &sweet_pmem_grp);
 
 static void
 pm_smc(struct pmem_smc *s)
@@ -460,9 +474,11 @@ pm_smc(struct pmem_smc *s)
 	uint64_t x[8], fn = s->x[0];
 	unsigned resumes = 0;
 	memcpy(x, s->x, sizeof(x));
-	_disable_preemption();
+	lck_mtx_lock(&sweet_smc_lock);
 	for (;;) {
+		_disable_preemption();
 		pm_smc_once(x);
+		_enable_preemption();
 		if (x[0] != QCOM_SCM_INTERRUPTED || resumes >= 100000) {
 			break;
 		}
@@ -472,9 +488,9 @@ pm_smc(struct pmem_smc *s)
 		x[6] = a6;
 		resumes++;
 	}
-	_enable_preemption();
+	lck_mtx_unlock(&sweet_smc_lock);
 	memcpy(s->x, x, 4 * sizeof(uint64_t));
-	if (resumes) {
+	if (resumes > 200) {
 		printf("SWEET PMEM: smc %llx resumed %u times -> %llx\n", fn, resumes, x[0]);
 	}
 }
@@ -527,6 +543,30 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 		sweet_pmem_post(*(uint32_t *)data);
 		return 0;
 	}
+	if (cmd == PMEM_SMC) {
+		sweet_mark("pmem smc", ((struct pmem_smc *)data)->x[0], ((struct pmem_smc *)data)->x[2]);
+		pm_smc((struct pmem_smc *)data);
+		return 0;
+	}
+	if (cmd == PMEM_RPMB) {
+		const struct pmem_rpmb *q = (const struct pmem_rpmb *)data;
+		if (q->len == 0 || q->len > 65536) {
+			return EINVAL;
+		}
+		uint8_t *b = kalloc_data(q->len, Z_WAITOK | Z_ZERO);
+		if (b == NULL) {
+			return ENOMEM;
+		}
+		err = q->op == 2 ? copyin((user_addr_t)q->uaddr, b, q->len) : 0;
+		if (err == 0) {
+			err = sweet_ufs_rpmb(q->op, (uint8_t)q->idn, b, q->len);
+		}
+		if (err == 0 && q->op != 2) {
+			err = copyout(b, (user_addr_t)q->uaddr, q->len);
+		}
+		kfree_data(b, q->len);
+		return err;
+	}
 	lck_mtx_lock(&sweet_pmem_lock);
 	switch (cmd) {
 	case PMEM_IRQS:
@@ -548,10 +588,6 @@ pm_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, __unus
 		}
 		break;
 	}
-	case PMEM_SMC:
-		sweet_mark("pmem smc", ((struct pmem_smc *)data)->x[0], ((struct pmem_smc *)data)->x[2]);
-		pm_smc((struct pmem_smc *)data);
-		break;
 	case PMEM_LIST: {
 		struct pmem_list *l = (struct pmem_list *)data;
 		bzero(l, sizeof(*l));

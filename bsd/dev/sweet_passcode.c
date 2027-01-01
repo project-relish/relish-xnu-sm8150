@@ -74,7 +74,7 @@ static uint8_t pc_salt[PC_SALT], pc_dk[PC_DK];
 static int pc_locked, pc_lock_at_load = 1;      /* mode 3: the first load after boot starts locked */
 static uint32_t pc_fails;
 static clock_sec_t pc_last_try, pc_backoff_until;
-static uint32_t pc_n_ok, pc_n_bad, pc_n_busy;
+static uint32_t pc_n_ok, pc_n_bad, pc_n_busy, pc_n_finger;
 static int pc_unlocked_event;                 /* 1196: set under the lock, sent after it */
 
 static clock_sec_t
@@ -725,6 +725,34 @@ out:
 	return e;
 }
 
+/*
+ * relish138: a finger was found by the sensor's program (relish-fpd, as root): the same as the right passcode, for the lock screen only.
+ * As on other phones the passcode itself comes first: once since the start, and again after PC_FREE_FAILS wrong ones.
+ */
+static int
+pc_finger(void)
+{
+	int m = sweet_pc_mode(), e = 0;
+	if (m == 0 || m == 2 || !sweet_pc_is_set()) {
+		return ENOENT;
+	}
+	lck_mtx_lock(&sweet_pc_lck);
+	if (!pc_locked) {
+		e = EALREADY;
+	} else if (pc_n_ok == 0 || pc_fails >= PC_FREE_FAILS || pc_backoff_left() > 0) {
+		e = EAUTH;
+	} else {
+		pc_locked = 0;
+		pc_n_finger++;
+	}
+	lck_mtx_unlock(&sweet_pc_lck);
+	SAY("a finger -> %s\n", e == 0 ? "unlocked" : e == EALREADY ? "was not locked" : "the passcode is needed first");
+	if (e == 0) {
+		pc_notify("unlocked by a finger");
+	}
+	return e;
+}
+
 void
 sweet_pc_lock(void)
 {
@@ -843,6 +871,46 @@ SYSCTL_PROC(_kern, OID_AUTO, sweet_passcode_notify, CTLTYPE_INT | CTLFLAG_RW | C
     sysctl_sweet_passcode_notify, "I", "redfin 1196: 1 = send a keybag status event, 2 = lock now (mode != 0)");
 
 static int
+sysctl_sweet_passcode_finger(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int v = 0, changed = 0;
+	int e = sysctl_io_number(req, 0, sizeof(int), &v, &changed);
+	if (e || !changed) {
+		return e;
+	}
+	return v == 1 ? pc_finger() : EINVAL;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_passcode_finger, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+    sysctl_sweet_passcode_finger, "I", "relish138: 1 (root) = the fingerprint sensor found a finger it knows: unlock");
+
+/* is this the passcode? Wrong ones count as on the lock screen. Nothing to read */
+static int
+sysctl_sweet_passcode_check(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	uint8_t pw[PC_MAXLEN];
+	int e;
+	if (req->newptr == USER_ADDR_NULL) {
+		return SYSCTL_OUT(req, "", 1);
+	}
+	if (req->newlen == 0 || req->newlen > sizeof(pw)) {
+		return EINVAL;
+	}
+	if (!sweet_pc_is_set()) {
+		return ENOENT;
+	}
+	e = SYSCTL_IN(req, pw, req->newlen);
+	if (e == 0) {
+		e = sweet_pc_check_kbuf(pw, (uint32_t)req->newlen, 0);
+	}
+	bzero(pw, sizeof(pw));
+	return e;
+}
+SYSCTL_PROC(_kern, OID_AUTO, sweet_passcode_check, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
+    sysctl_sweet_passcode_check, "A", "relish138: write the passcode (root): 0 right, EAUTH wrong, EBUSY wait");
+
+static int
 sysctl_sweet_passcode_state(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
@@ -853,9 +921,9 @@ sysctl_sweet_passcode_state(__unused struct sysctl_oid *oidp, __unused void *arg
 		(void)sweet_pc_is_set();
 	}
 	lck_mtx_lock(&sweet_pc_lck);
-	snprintf(b, sizeof(b), "mode=%d pinned=%d stored=%s%s locked=%d fails=%u backoff=%u iter=%u ok=%u bad=%u busy=%u events=%u",
+	snprintf(b, sizeof(b), "mode=%d pinned=%d stored=%s%s locked=%d fails=%u backoff=%u iter=%u ok=%u bad=%u busy=%u events=%u finger=%u",
 	    m, pc_pinned, st[pc_stored], m == 0 ? "(ignored)" : "", m != 0 && m != 2 && pc_locked, pc_fails,
-	    pc_backoff_left(), pc_iter, pc_n_ok, pc_n_bad, pc_n_busy, pc_n_notify);
+	    pc_backoff_left(), pc_iter, pc_n_ok, pc_n_bad, pc_n_busy, pc_n_notify, pc_n_finger);
 	lck_mtx_unlock(&sweet_pc_lck);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
